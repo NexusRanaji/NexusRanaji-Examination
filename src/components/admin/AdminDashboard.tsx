@@ -116,8 +116,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [newDivName, setNewDivName] = useState('');
   const [newDivClassId, setNewDivClassId] = useState('');
   const [newDivRoom, setNewDivRoom] = useState('');
-  const [newSubName, setNewSubName] = useState('');
-  const [newSubCode, setNewSubCode] = useState('');
+  const [newSubName, setNewSubName] = useState('Mathematics');
+  const [newSubCode, setNewSubCode] = useState('MATH');
   const [subjectPreset, setSubjectPreset] = useState('Mathematics');
 
   const SUBJECT_PRESETS = [
@@ -247,6 +247,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setNewClassLevel('10');
         await fetchData();
         setStatusMessage({ type: 'success', text: res.data?.message || 'New Class created successfully!' });
+      } else {
+        setStatusMessage({ type: 'error', text: res.data?.error || 'Failed to create class.' });
       }
     } catch (err: any) {
       console.error('Failed to create class:', err);
@@ -277,6 +279,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setNewDivRoom('');
         await fetchData();
         setStatusMessage({ type: 'success', text: res.data?.message || 'Division added successfully!' });
+      } else {
+        setStatusMessage({ type: 'error', text: res.data?.error || 'Failed to add division.' });
       }
     } catch (err: any) {
       console.error('Failed to add division:', err);
@@ -286,21 +290,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleAddSubject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newSubName.trim() || !newSubCode.trim()) {
+    const effectiveName = subjectPreset === 'Other / Custom' ? newSubName.trim() : (newSubName.trim() || subjectPreset);
+    if (!effectiveName || !newSubCode.trim()) {
       setStatusMessage({ type: 'error', text: 'Both Subject Name and Subject Code (e.g. SCI-101) are required.' });
       return;
     }
     try {
       setStatusMessage(null);
       const res = await apiClient.post('/api/admin/subjects', {
-        name: newSubName.trim(),
+        name: effectiveName,
         code: newSubCode.trim().toUpperCase(),
       });
       if (res.ok) {
-        setNewSubName('');
-        setNewSubCode('');
+        setSubjectPreset('Mathematics');
+        setNewSubName('Mathematics');
+        setNewSubCode('MATH');
         await fetchData();
         setStatusMessage({ type: 'success', text: res.data?.message || 'Subject created successfully!' });
+      } else {
+        setStatusMessage({ type: 'error', text: res.data?.error || 'Failed to create subject.' });
       }
     } catch (err: any) {
       console.error('Failed to create subject:', err);
@@ -418,6 +426,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setStatusMessage({
           type: 'success',
           text: `Successfully linked ${teacher.name} to the new class & subject allocation!`,
+        });
+      } else {
+        setStatusMessage({
+          type: 'error',
+          text: res.data?.error || 'Failed to assign teacher.',
         });
       }
     } catch (err: any) {

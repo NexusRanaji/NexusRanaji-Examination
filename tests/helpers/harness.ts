@@ -37,23 +37,22 @@ export async function getFreePort(): Promise<number> {
 export async function startTestServer(customEnv: Record<string, string> = {}): Promise<TestServer> {
   const port = await getFreePort();
   const projectRoot = process.cwd();
-  const originalDb = path.join(projectRoot, 'data/nexus_school_db.json');
 
-  // Create isolated temp DB file
+  // Create isolated temp DB path (do not copy user's local nexus_school_db.json so tests run deterministically)
   const tempDbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-test-'));
-  const tempDbPath = path.join(tempDbDir, 'nexus_test_db.json');
-  if (fs.existsSync(originalDb)) {
-    fs.copyFileSync(originalDb, tempDbPath);
-  }
+  const tempDbPath = customEnv.DB_FILE || path.join(tempDbDir, 'nexus_test_db.json');
 
   const jwtSecret = customEnv.JWT_SECRET || 'nexus_super_test_jwt_secret_32_characters_minimum_len!';
+
+  const entryScript = customEnv.TEST_SERVER_ENTRY || 'server.ts';
+  const spawnArgs = entryScript.endsWith('.js') ? [entryScript] : ['--import', 'tsx', entryScript];
 
   // Cross-platform spawn without ENOENT or space path truncation on Windows:
   // Using process.execPath with --import tsx directly launches Node with tsx loader via CreateProcessW (shell: false)
   let startupError = '';
   const child: ChildProcess = spawn(
     process.execPath,
-    ['--import', 'tsx', 'server.ts'],
+    spawnArgs,
     {
       cwd: projectRoot,
       env: {
@@ -61,6 +60,8 @@ export async function startTestServer(customEnv: Record<string, string> = {}): P
         PORT: String(port),
         JWT_SECRET: jwtSecret,
         DB_FILE: tempDbPath,
+        DATABASE_URL: '',
+        DISABLE_CLOUD_DB: 'true',
         NODE_ENV: 'test',
         DISABLE_HMR: 'true',
         ...customEnv,

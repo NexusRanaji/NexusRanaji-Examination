@@ -135,25 +135,13 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
     setTimeout(() => setCopiedField(null), 2000);
   };
 
-  const getInstitutionalDefaultPassword = (role: string) => {
-    switch (role) {
-      case 'superadmin': return 'Admin@Nexus2025!';
-      case 'teacher': return 'NexusTeacher#2025';
-      case 'parent': return 'ParentPass#2025';
-      case 'student':
-      default:
-        return 'StudentPass#101';
-    }
-  };
-
   const handleOpenEdit = (user: UserCredential) => {
     setEditingUser(user);
     setEditName(user.name);
     setEditRole(user.role);
     setEditUsername(user.username || '');
-    // Pre-populate the current exact institutional password so admin sees current credentials
-    const currentPass = user.password || (user as any).rawPassword || getInstitutionalDefaultPassword(user.role);
-    setEditPassword(currentPass);
+    // Leave password empty by default so editing profile fields never overwrites the existing bcrypt hash
+    setEditPassword('');
     setShowEditPassword(false);
     setEditEmail(user.email || '');
     setEditPhone(user.phone || '');
@@ -430,8 +418,8 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                 const studentDiv = divisions.find((d) => d.id === u.divisionId);
                 const linkedParent = users.find((p) => p.id === u.parentId);
                 const isPasswordVisible = showAllPasswords || !!visiblePasswords[u.id];
-                const defaultRolePass = getInstitutionalDefaultPassword(u.role);
-                const passwordText = u.password || (u as any).rawPassword || defaultRolePass;
+                const knownPassword = u.password || (u as any).rawPassword || '';
+                const hasKnownPassword = Boolean(knownPassword);
                 const usernameText = u.username || (u.email ? u.email.split('@')[0] : u.name.toLowerCase().replace(/\s+/g, ''));
 
                 return (
@@ -534,35 +522,47 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
 
                     {/* Password Column with Reveal Toggle & Copy */}
                     <td className="px-5 py-3.5">
-                      <div className="flex items-center gap-1.5">
-                        <span className={`font-mono text-xs px-2 py-1 rounded-lg border select-all ${
-                          isPasswordVisible
-                            ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 font-semibold'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700 tracking-widest'
-                        }`}>
-                          {isPasswordVisible ? passwordText : '••••••••'}
-                        </span>
+                      {hasKnownPassword ? (
+                        <div className="flex items-center gap-1.5">
+                          <span className={`font-mono text-xs px-2 py-1 rounded-lg border select-all ${
+                            isPasswordVisible
+                              ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 font-semibold'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700 tracking-widest'
+                          }`}>
+                            {isPasswordVisible ? knownPassword : '••••••••'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => togglePasswordVisibility(u.id)}
+                            title={isPasswordVisible ? 'Hide Password' : 'Show Password'}
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                          >
+                            {isPasswordVisible ? <EyeOff className="w-3.5 h-3.5 text-amber-600" /> : <Eye className="w-3.5 h-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(knownPassword, `pwd-${u.id}`)}
+                            title="Copy Password"
+                            className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                          >
+                            {copiedField === `pwd-${u.id}` ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-500" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      ) : (
                         <button
                           type="button"
-                          onClick={() => togglePasswordVisibility(u.id)}
-                          title={isPasswordVisible ? 'Hide Password' : 'Show Password'}
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
+                          onClick={() => handleOpenEdit(u)}
+                          title="Password is encrypted with bcrypt. Click to set a new password."
+                          className="inline-flex items-center gap-1.5 font-mono text-[11px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:border-amber-500 hover:text-amber-600 dark:hover:text-amber-400 transition-colors cursor-pointer"
                         >
-                          {isPasswordVisible ? <EyeOff className="w-3.5 h-3.5 text-amber-600" /> : <Eye className="w-3.5 h-3.5" />}
+                          <KeyRound className="w-3 h-3" />
+                          <span>Encrypted (Reset)</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard(passwordText, `pwd-${u.id}`)}
-                          title="Copy Password"
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                        >
-                          {copiedField === `pwd-${u.id}` ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
+                      )}
                     </td>
 
                     {/* Mobile Contact */}
@@ -740,11 +740,10 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Email Address <span className="text-rose-500">*</span>
+                      Email Address <span className="text-slate-400 font-normal">(Optional)</span>
                     </label>
                     <input
                       type="email"
-                      required
                       value={editEmail}
                       onChange={(e) => setEditEmail(e.target.value)}
                       className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500"
@@ -753,11 +752,10 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      Mobile Contact Number <span className="text-rose-500">*</span>
+                      Mobile Contact Number <span className="text-slate-400 font-normal">(Optional)</span>
                     </label>
                     <input
                       type="tel"
-                      required
                       value={editPhone}
                       onChange={(e) => setEditPhone(e.target.value)}
                       className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 font-mono"
@@ -790,7 +788,7 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Password <span className="text-rose-500">*</span>
+                        Reset Password <span className="text-slate-400 font-normal">(Optional)</span>
                       </label>
                       <button
                         type="button"

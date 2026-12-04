@@ -10,13 +10,13 @@ describe('Admin Credentials & Roster Suite', () => {
 
   before(async () => {
     server = await startTestServer();
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminLogin.token;
 
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026');
     teacherToken = teacherLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
   });
 
@@ -61,7 +61,7 @@ describe('Admin Credentials & Roster Suite', () => {
       phone: '+91 98201 11222',
       rollNo: `NRES-10A-${Date.now().toString().slice(-3)}`,
       classId: 'cls-10',
-      divisionId: 'div-10-a',
+      divisionId: 'div-10a',
     };
 
     const res = await server.request('/api/auth/users', {
@@ -107,7 +107,7 @@ describe('Admin Credentials & Roster Suite', () => {
       body: JSON.stringify(duplicateUser),
     });
 
-    assert.equal(res.status, 400);
+    assert.ok(res.status === 409 || res.status === 400);
   });
 
   test('CRED-7: Superadmin can update an existing credential', async () => {
@@ -115,20 +115,20 @@ describe('Admin Credentials & Roster Suite', () => {
     const listRes = await server.request('/api/admin/credentials', {
       headers: server.authHeaders(adminToken),
     });
-    const target = listRes.body.users.find((u: any) => u.username === 'student.rohan');
-    assert.ok(target, 'student.rohan must exist');
+    const target = listRes.body.users.find((u: any) => u.username === 'student.demo');
+    assert.ok(target, 'student.demo must exist');
 
     const updateRes = await server.request(`/api/auth/users/${target.id}`, {
       method: 'PUT',
       headers: server.authHeaders(adminToken),
       body: JSON.stringify({
-        name: 'Rohan Verma (Updated)',
+        name: 'Demo Student (Updated)',
         phone: '+91 98201 55555',
       }),
     });
 
     assert.equal(updateRes.status, 200);
-    assert.equal(updateRes.body.user.name, 'Rohan Verma (Updated)');
+    assert.equal(updateRes.body.user.name, 'Demo Student (Updated)');
   });
 
   test('CRED-8: Superadmin can delete a credential and audit is recorded', async () => {

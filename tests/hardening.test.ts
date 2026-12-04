@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { startTestServer, TestServer } from './helpers/harness.ts';
 
 const BURNED_OLD_SECRET = 'nexus_super_secret_jwt_key_at_least_32_characters_long_2025_prod_secure';
@@ -41,6 +42,9 @@ describe('Server Hardening & Health Endpoint Suite', () => {
           NODE_ENV: 'production',
           JWT_SECRET: 'too-short',
           PORT: '59999',
+          DB_FILE: path.join(os.tmpdir(), `nexus-harden3-${Date.now()}.json`),
+          DISABLE_CLOUD_DB: 'true',
+          DATABASE_URL: '',
         },
         shell: false,
         stdio: 'ignore',

@@ -12,20 +12,33 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
   before(async () => {
     server = await startTestServer();
 
-    // Authenticate primary superadmin (Dr. R. K. Deshmukh)
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    // Authenticate primary superadmin
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminLogin.token;
 
-    // Authenticate Teacher 1 (teacher.sharma)
-    const t1Login = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    // Authenticate Teacher 1 (teacher.demo)
+    const t1Login = await server.login('teacher.demo', 'Teacher@Nexus2026');
     teacherToken1 = t1Login.token;
 
-    // Authenticate Teacher 2 (teacher.meera)
-    const t2Login = await server.login('teacher.meera', 'NexusTeacher#2025');
+    // Create and authenticate Teacher 2 dynamically for cross-teacher isolation tests
+    const t2User = `teacher.sec2.${Date.now()}`;
+    const t2Pass = 'TeacherSec2#2026';
+    await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: 'Secondary Teacher',
+        role: 'teacher',
+        username: t2User,
+        password: t2Pass,
+        employeeId: `NRES-FAC-SEC-${Date.now().toString().slice(-4)}`,
+      }),
+    });
+    const t2Login = await server.login(t2User, t2Pass);
     teacherToken2 = t2Login.token;
 
-    // Authenticate Student (student.aarav)
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    // Authenticate Student (student.demo)
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
   });
 

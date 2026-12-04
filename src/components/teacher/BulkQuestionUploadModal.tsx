@@ -73,9 +73,13 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [passingScore, setPassingScore] = useState(40);
   const [publishNow, setPublishNow] = useState(true);
-  const [startTime, setStartTime] = useState(new Date().toISOString().slice(0, 16));
+  const toLocalDateTimeStr = (d: Date) => {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const [startTime, setStartTime] = useState(toLocalDateTimeStr(new Date()));
   const [endTime, setEndTime] = useState(
-    new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString().slice(0, 16)
+    toLocalDateTimeStr(new Date(Date.now() + 2 * 60 * 60 * 1000))
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -410,6 +414,9 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
 
       const res = await apiClient.post('/api/teacher/bulk-questions', payload);
       const data = res.data;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to upload questions');
+      }
 
       setSuccessMessage(data.message || 'Questions uploaded and test scheduled successfully!');
       setTimeout(() => {

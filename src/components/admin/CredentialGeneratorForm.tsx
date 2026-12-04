@@ -77,12 +77,15 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
   // Filter divisions for selected class
   const classDivisions = divisions.filter((d) => d.classId === classId);
 
-  // When the selected class changes, reset divisionId to the first division of the new class.
-  // This keeps state in sync with the visible <select> selection.
+  // When classes load asynchronously or selected class changes, keep classId and divisionId in sync.
   useEffect(() => {
+    if (!classId && classes.length > 0) {
+      setClassId(classes[0].id);
+      return;
+    }
     const firstDiv = divisions.find((d) => d.classId === classId);
     setDivisionId(firstDiv?.id || '');
-  }, [classId, divisions]);
+  }, [classId, classes, divisions]);
 
   // Deduplicate existing parents list (kept for prop compatibility — not used for display)
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -116,8 +119,8 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
       setStatusMessage({ type: 'error', text: 'Username / ID * is compulsory. Please enter or generate one.' });
       return;
     }
-    if (!password.trim()) {
-      setStatusMessage({ type: 'error', text: 'Password * is compulsory.' });
+    if (!password.trim() || password.trim().length < 8) {
+      setStatusMessage({ type: 'error', text: 'Password * must be at least 8 characters long.' });
       return;
     }
     if (role === 'student') {

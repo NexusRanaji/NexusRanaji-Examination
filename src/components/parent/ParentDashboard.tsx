@@ -226,9 +226,12 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
         setShowNewTicketModal(false);
         setTicketSubject('');
         setTicketMessage('');
+      } else {
+        showToast(res.data?.error || 'Failed to submit support inquiry.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to create ticket:', err);
+      showToast(err?.message || 'Network error while submitting support inquiry.');
     } finally {
       setIsSubmittingTicket(false);
     }
@@ -277,9 +280,12 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
         setSelectedTicket(res.data.ticket);
         setTickets((prev) => prev.map((t) => (t.id === ticketId ? res.data.ticket : t)));
         showToast('Reply added to thread.');
+      } else {
+        showToast(res.data?.error || 'Failed to add reply.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Network error sending reply.');
     }
   };
 

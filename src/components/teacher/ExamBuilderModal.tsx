@@ -31,6 +31,13 @@ interface ExamBuilderModalProps {
   onExamSaved: () => void;
 }
 
+function toLocalDateTimeInput(input: Date | string): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   isOpen,
   onClose,
@@ -43,11 +50,9 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   currentTeacherName,
   onExamSaved,
 }) => {
-  if (!isOpen) return null;
-
   const now = new Date();
-  const defaultStart = now.toISOString().slice(0, 16);
-  const defaultEnd = new Date(now.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 16);
+  const defaultStart = toLocalDateTimeInput(now);
+  const defaultEnd = toLocalDateTimeInput(new Date(now.getTime() + 3 * 60 * 60 * 1000));
 
   // Exam Meta State
   const [title, setTitle] = useState(examToEdit?.title || '');
@@ -55,8 +60,8 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   const [classId, setClassId] = useState(examToEdit?.classId || classes[0]?.id || '');
   const [divisionId, setDivisionId] = useState(examToEdit?.divisionId || divisions[0]?.id || '');
   const [subjectId, setSubjectId] = useState(examToEdit?.subjectId || subjects[0]?.id || '');
-  const [startTime, setStartTime] = useState(examToEdit?.startTime ? examToEdit.startTime.slice(0, 16) : defaultStart);
-  const [endTime, setEndTime] = useState(examToEdit?.endTime ? examToEdit.endTime.slice(0, 16) : defaultEnd);
+  const [startTime, setStartTime] = useState(examToEdit?.startTime ? toLocalDateTimeInput(examToEdit.startTime) : defaultStart);
+  const [endTime, setEndTime] = useState(examToEdit?.endTime ? toLocalDateTimeInput(examToEdit.endTime) : defaultEnd);
   const [durationMinutes, setDurationMinutes] = useState(examToEdit?.durationMinutes || 30);
   const [passingScore, setPassingScore] = useState(examToEdit?.passingScore || 50);
 
@@ -86,6 +91,8 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   const [bankDrawerOpen, setBankDrawerOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  if (!isOpen) return null;
 
   // Add Question
   const handleAddQuestion = (type: QuestionType = 'single') => {
@@ -152,7 +159,14 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
     }
     setErrorMessage('');
     const nextOptions = q.options.filter((o) => o.id !== optId);
-    handleUpdateQuestion(qIndex, { options: nextOptions });
+    let nextCorrect = q.correctAnswer;
+    if (Array.isArray(nextCorrect)) {
+      nextCorrect = nextCorrect.filter((id) => id !== optId);
+      if (nextCorrect.length === 0 && nextOptions[0]) nextCorrect = [nextOptions[0].id];
+    } else if (nextCorrect === optId && nextOptions[0]) {
+      nextCorrect = nextOptions[0].id;
+    }
+    handleUpdateQuestion(qIndex, { options: nextOptions, correctAnswer: nextCorrect });
   };
 
   // Import from Centralized Question Bank
@@ -173,8 +187,12 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   ];
 
   const handleSave = async (status: 'draft' | 'published') => {
-    if (!title) {
+    if (!title.trim()) {
       setErrorMessage('Please provide an exam title.');
+      return;
+    }
+    if (new Date(endTime).getTime() <= new Date(startTime).getTime()) {
+      setErrorMessage('End time must be after the start time.');
       return;
     }
     if (questions.length === 0) {

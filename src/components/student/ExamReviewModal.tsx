@@ -27,18 +27,19 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
   examId,
   studentId,
 }) => {
-  if (!isOpen) return null;
-
   const [reviewData, setReviewData] = useState<any | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen) return;
     const fetchReview = async () => {
       try {
         setLoading(true);
         setError(null);
-        const res = await apiClient.get(`/api/exams/${examId}/review`);
+        const res = await apiClient.get(`/api/exams/${examId}/review`, {
+          params: studentId ? { studentId } : undefined,
+        });
 
         if (!res.ok) {
           throw new Error(res.data?.error || 'Failed to fetch review');
@@ -53,7 +54,9 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
     };
 
     fetchReview();
-  }, [examId, studentId]);
+  }, [isOpen, examId, studentId]);
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6 bg-slate-950/80 backdrop-blur-md overflow-y-auto animate-in fade-in duration-150">

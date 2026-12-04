@@ -11,16 +11,29 @@ describe('Faculty Portal & Exam Workflow Suite', () => {
 
   before(async () => {
     server = await startTestServer();
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
-    teacherToken = teacherLogin.token;
-
-    const teacher2Login = await server.login('teacher.meera', 'NexusTeacher#2025');
-    teacher2Token = teacher2Login.token;
-
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026');
+    teacherToken = teacherLogin.token;
+
+    const t2User = `teacher.fac2.${Date.now()}`;
+    const t2Pass = 'TeacherFac2#2026';
+    await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: 'Secondary Faculty',
+        role: 'teacher',
+        username: t2User,
+        password: t2Pass,
+        employeeId: `NRES-FAC-2-${Date.now().toString().slice(-4)}`,
+      }),
+    });
+    const teacher2Login = await server.login(t2User, t2Pass);
+    teacher2Token = teacher2Login.token;
+
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
   });
 
@@ -378,8 +391,8 @@ describe('Faculty Portal & Exam Workflow Suite', () => {
       method: 'POST',
       headers: server.authHeaders(teacherToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        examId: 'exam-cls10-phy1',
+        studentId: 'usr-student-demo',
+        examId: 'exam-live-1',
         reason: 'Legitimate medical leave documented',
       }),
     });

@@ -9,10 +9,10 @@ describe('Notices & System Reset Suite', () => {
 
   before(async () => {
     server = await startTestServer();
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
   });
 

@@ -10,13 +10,13 @@ describe('Parent Helpdesk Tickets Suite', () => {
 
   before(async () => {
     server = await startTestServer();
-    const parentLogin = await server.login('parent.sharma', 'ParentPass#2025');
+    const parentLogin = await server.login('parent.demo', 'Parent@Nexus2026');
     parentToken = parentLogin.token;
 
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026');
     teacherToken = teacherLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
   });
 
@@ -52,8 +52,8 @@ describe('Parent Helpdesk Tickets Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: 'Inquiry Regarding Physics Mid-Term Evaluation',
         category: 'academic',
         message: 'Dear Sir, could you please clarify the grading criteria for question 4?',

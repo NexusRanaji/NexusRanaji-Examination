@@ -268,9 +268,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       if (res.ok) {
         showToast('Assessment has been published and is now visible to students!');
         fetchAllData();
+      } else {
+        showToast(res.data?.error || 'Failed to publish exam.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Network error publishing exam.');
     }
   };
 
@@ -365,9 +368,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setNewBankExplanation('');
         setNewBankImageUrl('');
         fetchAllData();
+      } else {
+        showToast(res.data?.error || 'Failed to save question.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Error saving question.');
     }
   };
 
@@ -395,9 +401,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setMatDescription('');
         setMatUrl('');
         fetchAllData();
+      } else {
+        showToast(res.data?.error || 'Failed to publish study material.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Error uploading study material.');
     }
   };
 
@@ -413,9 +422,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setSelectedTicket(res.data.ticket);
         showToast('Reply dispatched to parent.');
         fetchAllData();
+      } else {
+        showToast(res.data?.error || 'Failed to dispatch reply.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Error sending ticket reply.');
     }
   };
 
@@ -431,9 +443,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
         setSelectedTicket(res.data.ticket);
         showToast(`Ticket status changed to ${status}`);
         fetchAllData();
+      } else {
+        showToast(res.data?.error || 'Failed to update ticket status.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      showToast(err?.message || 'Error updating ticket status.');
     }
   };
 
@@ -1372,49 +1387,55 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       )}
 
       {/* Google Forms-Style Exam Builder Modal */}
-      <ExamBuilderModal
-        isOpen={builderOpen}
-        onClose={() => setBuilderOpen(false)}
-        examToEdit={editingExam}
-        classes={classes}
-        divisions={divisions}
-        subjects={subjects}
-        questionBank={questionBank}
-        currentTeacherId={currentUser.id}
-        currentTeacherName={currentUser.name}
-        onExamSaved={() => {
-          fetchAllData();
-          showToast('Exam saved successfully!');
-        }}
-      />
+      {builderOpen && (
+        <ExamBuilderModal
+          isOpen={builderOpen}
+          onClose={() => setBuilderOpen(false)}
+          examToEdit={editingExam}
+          classes={classes}
+          divisions={divisions}
+          subjects={subjects}
+          questionBank={questionBank}
+          currentTeacherId={currentUser.id}
+          currentTeacherName={currentUser.name}
+          onExamSaved={() => {
+            fetchAllData();
+            showToast('Exam saved successfully!');
+          }}
+        />
+      )}
 
       {/* AI Automatic Quiz Generator Modal */}
-      <AIQuizGeneratorModal
-        isOpen={aiQuizOpen}
-        onClose={() => setAiQuizOpen(false)}
-        subjects={subjects}
-        classes={classes}
-        onSaveQuestions={handleSaveAIQuiz}
-      />
+      {aiQuizOpen && (
+        <AIQuizGeneratorModal
+          isOpen={aiQuizOpen}
+          onClose={() => setAiQuizOpen(false)}
+          subjects={subjects}
+          classes={classes}
+          onSaveQuestions={handleSaveAIQuiz}
+        />
+      )}
 
       {/* Bulk Excel Question Upload & Auto-Scheduler Modal */}
-      <BulkQuestionUploadModal
-        isOpen={bulkUploadOpen}
-        onClose={() => setBulkUploadOpen(false)}
-        classes={classes}
-        divisions={divisions}
-        subjects={subjects}
-        teacherId={currentUser.id}
-        onUploadSuccess={(createdExam) => {
-          fetchAllData();
-          if (createdExam) {
-            showToast(`Exam "${createdExam.title}" scheduled successfully!`);
-            setActiveTab('exams');
-          } else {
-            showToast('Questions uploaded into Question Bank successfully!');
-          }
-        }}
-      />
+      {bulkUploadOpen && (
+        <BulkQuestionUploadModal
+          isOpen={bulkUploadOpen}
+          onClose={() => setBulkUploadOpen(false)}
+          classes={classes}
+          divisions={divisions}
+          subjects={subjects}
+          teacherId={currentUser.id}
+          onUploadSuccess={(createdExam) => {
+            fetchAllData();
+            if (createdExam) {
+              showToast(`Exam "${createdExam.title}" scheduled successfully!`);
+              setActiveTab('exams');
+            } else {
+              showToast('Questions uploaded into Question Bank successfully!');
+            }
+          }}
+        />
+      )}
 
       {/* Centralized Confirmation Modal */}
       <ConfirmModal

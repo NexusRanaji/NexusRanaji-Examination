@@ -228,7 +228,11 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
       } else if (nextCount >= 3) {
         setWarningLevel(3);
         setWarningModalOpen(true);
-        handleForceAutoSubmit('Academic Malpractice: 3 window blur violations detected. Exam auto-submitted.');
+        handleForceAutoSubmit('Academic Malpractice: 3 window blur violations detected. Exam auto-submitted.', {
+          violationCount: nextCount,
+          cheatingFlagged: true,
+          blurTimestamps: [...blurTimestamps, nowIso],
+        });
       }
     };
 
@@ -276,18 +280,26 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
   };
 
   // Safe Submit Logic with Idempotency Key
-  const handleForceAutoSubmit = async (reason?: string) => {
+  const handleForceAutoSubmit = async (
+    reason?: string,
+    overrideCheating?: { violationCount: number; cheatingFlagged: boolean; blurTimestamps: string[] }
+  ) => {
     if (hasAutoSubmittedRef.current) return;
     hasAutoSubmittedRef.current = true;
     setIsTimerRunning(false);
     setIsSubmitting(true);
+    setErrorMessage(null);
 
     try {
+      const effectiveCount = overrideCheating?.violationCount ?? violationCount;
+      const effectiveFlagged = overrideCheating?.cheatingFlagged ?? (effectiveCount >= 3);
+      const effectiveTimestamps = overrideCheating?.blurTimestamps ?? blurTimestamps;
+
       const cheatingLog = {
-        violationCount: violationCount >= 3 ? violationCount : violationCount,
-        cheatingFlagged: violationCount >= 3,
-        blurTimestamps,
-        reason: reason || (violationCount >= 3 ? 'Exceeded allowed focus blur strikes' : 'Standard submission'),
+        violationCount: effectiveCount,
+        cheatingFlagged: effectiveFlagged,
+        blurTimestamps: effectiveTimestamps,
+        reason: reason || (effectiveFlagged ? 'Exceeded allowed focus blur strikes' : 'Standard submission'),
       };
 
       const key = typeof idempotencyKeyRef.current === 'function' ? (idempotencyKeyRef.current as any)() : idempotencyKeyRef.current;
@@ -299,7 +311,15 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
       );
 
       const data = res.data;
-      setSubmissionResult(data.result);
+      if (!res.ok) {
+        throw new Error(data?.error || 'Submission could not be recorded. Please retry.');
+      }
+
+      const resultPayload = data.result || data.submission;
+      if (!resultPayload) {
+        throw new Error('Unexpected response from grading engine. Please contact your teacher.');
+      }
+      setSubmissionResult(resultPayload);
 
       // Clean up session storage after confirmed submission
       try {
@@ -309,7 +329,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         // Ignore
       }
 
-      if (data.result.passed && !data.result.cheatingFlagged) {
+      if (resultPayload.passed && !resultPayload.cheatingFlagged) {
         confetti({
           particleCount: 120,
           spread: 70,
@@ -491,6 +511,26 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         >
           <WifiOff className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>You are currently offline. Answers are safely autosaved to your browser and will synchronize when reconnected.</span>
+        </div>
+      )}
+
+      {/* Submission Error Banner */}
+      {errorMessage && (
+        <div
+          role="alert"
+          className="bg-rose-600 text-white font-semibold text-xs px-4 py-2.5 flex items-center justify-between gap-3 shadow-md shrink-0"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{errorMessage}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorMessage(null)}
+            className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[11px] font-bold cursor-pointer"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 

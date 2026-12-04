@@ -6,6 +6,10 @@ const { Pool } = pg;
 
 // Read .env if present in root
 function loadEnvFile() {
+  const skipCloudDb =
+    process.env.DISABLE_CLOUD_DB === 'true' ||
+    (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_POSTGRES !== 'true');
+
   try {
     const envPath = path.resolve(process.cwd(), '.env');
     if (fs.existsSync(envPath)) {
@@ -17,8 +21,9 @@ function loadEnvFile() {
         const eqIdx = trimmed.indexOf('=');
         if (eqIdx > 0) {
           const key = trimmed.substring(0, eqIdx).trim();
+          if (skipCloudDb && key === 'DATABASE_URL') continue;
           const val = trimmed.substring(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
-          if (!process.env[key]) {
+          if (process.env[key] === undefined) {
             process.env[key] = val;
           }
         }
@@ -26,15 +31,17 @@ function loadEnvFile() {
     }
 
     // Secondary fallback: check data/supabase_config.json if .env is missing or deleted
-    const configPath = path.resolve(process.cwd(), 'data/supabase_config.json');
-    if (!process.env.DATABASE_URL && fs.existsSync(configPath)) {
-      try {
-        const conf = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-        if (conf.databaseUrl) {
-          process.env.DATABASE_URL = conf.databaseUrl;
-          console.log('[DB] Loaded database URL from data/supabase_config.json');
-        }
-      } catch {}
+    if (!skipCloudDb && !process.env.DATABASE_URL) {
+      const configPath = path.resolve(process.cwd(), 'data/supabase_config.json');
+      if (fs.existsSync(configPath)) {
+        try {
+          const conf = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+          if (conf.databaseUrl) {
+            process.env.DATABASE_URL = conf.databaseUrl;
+            console.log('[DB] Loaded database URL from data/supabase_config.json');
+          }
+        } catch {}
+      }
     }
   } catch (err: any) {
     console.warn('[DB] Could not load .env file:', err.message);
@@ -46,7 +53,11 @@ declare global {
   var _nexusPgPool: pg.Pool | undefined;
 }
 
-let connectionString = process.env.DATABASE_URL || '';
+const isCloudDbDisabled =
+  process.env.DISABLE_CLOUD_DB === 'true' ||
+  (process.env.NODE_ENV === 'test' && process.env.ALLOW_TEST_POSTGRES !== 'true');
+
+let connectionString = isCloudDbDisabled ? '' : (process.env.DATABASE_URL || '');
 
 /**
  * Robust sanitizer and validator for Supabase & PostgreSQL connection strings

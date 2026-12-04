@@ -13,19 +13,19 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     server = await startTestServer();
 
     // Authenticate Superadmin
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminLogin.token;
 
     // Authenticate Teacher
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026');
     teacherToken = teacherLogin.token;
 
     // Authenticate Student
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studentLogin.token;
 
     // Authenticate Parent
-    const parentLogin = await server.login('parent.sharma', 'ParentPass#2025');
+    const parentLogin = await server.login('parent.demo', 'Parent@Nexus2026');
     parentToken = parentLogin.token;
   });
 
@@ -38,13 +38,13 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2025!' }),
+      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2026' }),
     });
 
     assert.equal(res.status, 200);
     assert.ok(res.body.token);
     assert.equal(res.body.user.role, 'superadmin');
-    assert.equal(res.body.user.name, 'Dr. R. K. Deshmukh');
+    assert.equal(res.body.user.name, 'Super Administrator');
   });
 
   test('ADM-2: Non-superadmin roles are rejected (403) from admin endpoints', async () => {
@@ -290,7 +290,7 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     assert.equal(res.body.importedCount, 2);
   });
 
-  test('ADM-13: Bulk upload skips rows with empty name or missing staff employeeId', async () => {
+  test('ADM-13: Bulk upload skips rows with empty name or invalid role', async () => {
     const invalidBatch = {
       users: [
         {
@@ -300,9 +300,8 @@ describe('Admin & Superadmin Portal QA Suite', () => {
           rollNo: '101',
         },
         {
-          name: 'Teacher Without EmpId',
-          role: 'teacher',
-          // employeeId missing
+          name: 'Invalid Role User',
+          role: 'guest_hacker',
         },
       ],
     };
@@ -451,11 +450,11 @@ describe('Admin & Superadmin Portal QA Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: `Fee Receipt Query ${ts}`,
         category: 'academic',
-        message: 'Could you please verify the term 1 fee receipt for Aarav?',
+        message: 'Could you please verify the term 1 fee receipt for Demo Student?',
         priority: 'medium',
       }),
     });

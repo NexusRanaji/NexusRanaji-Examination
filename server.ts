@@ -1278,7 +1278,7 @@ interface AIConversationThread {
 let aiThreads: AIConversationThread[] = [
   {
     id: 'thread-seed-aarav-1',
-    userId: 'usr-stud-1',
+    userId: 'usr-student-demo',
     title: 'Newton’s Second Law & Momentum',
     roleId: 'academic_tutor',
     subject: 'Physics',
@@ -1302,7 +1302,7 @@ let aiThreads: AIConversationThread[] = [
   },
   {
     id: 'thread-seed-aarav-2',
-    userId: 'usr-stud-1',
+    userId: 'usr-student-demo',
     title: 'Quadratic Formula Derivation',
     roleId: 'academic_tutor',
     subject: 'Mathematics',
@@ -1453,8 +1453,8 @@ let loginAudits: any[] = [
   {
     id: 'log-1',
     timestamp: new Date(Date.now() - 15 * 60 * 1000).toISOString(),
-    userId: 'usr-admin-1',
-    userName: 'Dr. R. K. Deshmukh',
+    userId: 'usr-admin',
+    userName: 'Super Administrator',
     role: 'superadmin',
     identifier: 'admin',
     ipAddress: '192.168.1.104',
@@ -1464,10 +1464,10 @@ let loginAudits: any[] = [
   {
     id: 'log-2',
     timestamp: new Date(Date.now() - 32 * 60 * 1000).toISOString(),
-    userId: 'usr-teach-1',
-    userName: 'Prof. Vikram Sharma',
+    userId: 'usr-teacher-demo',
+    userName: 'Faculty Teacher',
     role: 'teacher',
-    identifier: 'teacher.sharma',
+    identifier: 'teacher.demo',
     ipAddress: '192.168.1.112',
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
     status: 'Success',
@@ -1475,10 +1475,10 @@ let loginAudits: any[] = [
   {
     id: 'log-3',
     timestamp: new Date(Date.now() - 55 * 60 * 1000).toISOString(),
-    userId: 'usr-stud-1',
-    userName: 'Aarav Sharma',
+    userId: 'usr-student-demo',
+    userName: 'Demo Student',
     role: 'student',
-    identifier: 'NRES-10A-01',
+    identifier: '1',
     ipAddress: '192.168.1.189',
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/121.0',
     status: 'Success',
@@ -1497,10 +1497,10 @@ let loginAudits: any[] = [
   {
     id: 'log-5',
     timestamp: new Date(Date.now() - 110 * 60 * 1000).toISOString(),
-    userId: 'usr-parent-1',
-    userName: 'Mr. Rajesh Sharma',
+    userId: 'usr-parent-demo',
+    userName: 'Demo Parent',
     role: 'parent',
-    identifier: 'parent.sharma',
+    identifier: 'parent.demo',
     ipAddress: '192.168.1.144',
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_3)',
     status: 'Success',
@@ -1535,9 +1535,9 @@ let cheatingAudits: any[] = [
   {
     id: 'cht-3',
     timestamp: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     examId: 'exam-up-1',
     examTitle: 'Standard 10 Mathematics: Trigonometry & Quadratic Roots',
     violationCount: 1,
@@ -1639,10 +1639,10 @@ let appNotifications: any[] = [
   {
     id: 'notif-1',
     title: 'New Exam Result: Mathematics Unit Assessment 1',
-    message: 'Results have been published! Aarav Sharma scored 46/50 (92% - Grade A1 Outstanding) with zero integrity infractions.',
+    message: 'Results have been published! Demo Student scored 46/50 (92% - Grade A1 Outstanding) with zero integrity infractions.',
     category: 'result',
     targetRole: 'all',
-    targetUserId: 'usr-stud-1',
+    targetUserId: 'usr-student-demo',
     linkTab: 'exams',
     linkId: 'ex-math-101',
     metadata: {
@@ -1650,7 +1650,7 @@ let appNotifications: any[] = [
       totalMarks: 50,
       percentage: 92,
       subjectName: 'Mathematics',
-      teacherName: 'Prof. Vikram Sharma',
+      teacherName: 'Faculty Teacher',
       urgency: 'normal',
     },
     timestamp: new Date(Date.now() - 35 * 60 * 1000).toISOString(),
@@ -1674,12 +1674,12 @@ let appNotifications: any[] = [
   {
     id: 'notif-3',
     title: 'Teacher Announcement: Physics Revision Notes Uploaded',
-    message: 'Prof. Vikram Sharma published comprehensive revision notes and solved 5-year board exemplars in the Study Notes section.',
+    message: 'Faculty Teacher published comprehensive revision notes and solved 5-year board exemplars in the Study Notes section.',
     category: 'announcement',
     targetRole: 'all',
     linkTab: 'materials',
     metadata: {
-      teacherName: 'Prof. Vikram Sharma',
+      teacherName: 'Faculty Teacher',
       subjectName: 'Science & Physics',
     },
     timestamp: new Date(Date.now() - 5 * 60 * 60 * 1000).toISOString(),
@@ -1687,11 +1687,11 @@ let appNotifications: any[] = [
   },
   {
     id: 'notif-4',
-    title: 'Ward Result Alert: Aarav Sharma Scored 92%',
+    title: 'Ward Result Alert: Demo Student Scored 92%',
     message: 'Mathematics Mid-Term evaluated. Performance standing: Diamond Scholar Tier I. Answer sheet and question analysis now available.',
     category: 'result',
     targetRole: 'parent',
-    targetUserId: 'usr-stud-1',
+    targetUserId: 'usr-student-demo',
     linkTab: 'submissions',
     linkId: 'ex-math-101',
     metadata: {
@@ -1753,8 +1753,8 @@ let exams: any[] = [
     className: 'Standard 10 (SSC)',
     divisionId: 'div-10a',
     divisionName: 'Division A',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     status: 'published',
     startTime: oneHourAgo,
     endTime: twoHoursAhead, // Currently OPEN & Active!
@@ -1881,8 +1881,8 @@ let exams: any[] = [
     className: 'Standard 10 (SSC)',
     divisionId: 'div-10a',
     divisionName: 'Division A',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     status: 'published',
     startTime: tomorrowStart,
     endTime: tomorrowEnd,
@@ -1918,8 +1918,8 @@ let exams: any[] = [
     className: 'Standard 9',
     divisionId: 'div-9a',
     divisionName: 'Division A',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     status: 'draft',
     startTime: tomorrowStart,
     endTime: tomorrowEnd,
@@ -1988,8 +1988,8 @@ let exams: any[] = [
     className: 'Standard 8',
     divisionId: 'div-8b',
     divisionName: 'Division B',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     status: 'completed',
     startTime: yesterdayStart,
     endTime: yesterdayEnd,
@@ -2067,9 +2067,9 @@ let submissions: any[] = [
     examId: 'exam-diag-math',
     examTitle: 'Diagnostic Assessment: Arithmetic Progressions & Linear Equations',
     subjectName: 'Mathematics',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     classId: 'cls-10',
     divisionId: 'div-10a',
     answers: {},
@@ -2110,9 +2110,9 @@ let submissions: any[] = [
     examId: 'exam-chem-1',
     examTitle: 'Unit Test: Chemical Reactions, Acids & Bases',
     subjectName: 'Physics & Applied Science',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     classId: 'cls-10',
     divisionId: 'div-10a',
     answers: {},
@@ -2153,9 +2153,9 @@ let submissions: any[] = [
     examId: 'exam-civics-1',
     examTitle: 'Unit Assessment: Federalism & Democratic Governance',
     subjectName: 'Social Studies & Civics',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     classId: 'cls-10',
     divisionId: 'div-10a',
     answers: {},
@@ -2196,9 +2196,9 @@ let submissions: any[] = [
     examId: 'exam-trig-1',
     examTitle: 'Weekly Quiz: Trigonometric Identities & Heights and Distances',
     subjectName: 'Mathematics',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     classId: 'cls-10',
     divisionId: 'div-10a',
     answers: {},
@@ -2239,9 +2239,9 @@ let submissions: any[] = [
     examId: 'exam-past-1',
     examTitle: 'Unit Test 1: Shakespearean Drama & Grammar Foundations',
     subjectName: 'English Literature & Composition',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
-    studentRollNo: 'NRES-10A-01',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
+    studentRollNo: '1',
     classId: 'cls-10',
     divisionId: 'div-10a',
     answers: {
@@ -2305,8 +2305,8 @@ let studyMaterials: any[] = [
     className: 'Standard 10 (SSC)',
     divisionId: 'div-10a',
     divisionName: 'Division A',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     type: 'file',
     url: 'https://images.unsplash.com/photo-1635070041078-e363dbe005cb?w=800&auto=format&fit=crop&q=80',
     fileName: 'Std10_Physics_Quick_Derivations_v2.pdf',
@@ -2323,8 +2323,8 @@ let studyMaterials: any[] = [
     className: 'Standard 10 (SSC)',
     divisionId: 'div-10a',
     divisionName: 'Division A',
-    teacherId: 'usr-teach-1',
-    teacherName: 'Prof. Vikram Sharma',
+    teacherId: 'usr-teacher-demo',
+    teacherName: 'Faculty Teacher',
     type: 'link',
     url: 'https://phet.colorado.edu/en/simulations/circuit-construction-kit-dc',
     createdAt: '2025-02-18T11:00:00Z',
@@ -2353,10 +2353,10 @@ let studyMaterials: any[] = [
 let supportTickets: any[] = [
   {
     id: 'tkt-101',
-    parentId: 'usr-parent-1',
-    parentName: 'Mr. Rajesh Sharma',
-    studentId: 'usr-stud-1',
-    studentName: 'Aarav Sharma',
+    parentId: 'usr-parent-demo',
+    parentName: 'Demo Parent',
+    studentId: 'usr-student-demo',
+    studentName: 'Demo Student',
     studentClass: 'Standard 10 (SSC) - Division A',
     subject: 'Request regarding upcoming Board Practical Schedule & Model Papers',
     category: 'General Query',
@@ -2368,10 +2368,10 @@ let supportTickets: any[] = [
     replies: [
       {
         id: 'rep-1',
-        senderId: 'usr-teach-1',
-        senderName: 'Prof. Vikram Sharma',
+        senderId: 'usr-teacher-demo',
+        senderName: 'Faculty Teacher',
         senderRole: 'teacher',
-        message: 'Dear Mr. Sharma, yes, all questions in the active and upcoming tests strictly conform to the Maharashtra SSC pattern. Complete answer keys and explanations unlock automatically as soon as the test time window concludes.',
+        message: 'Dear Demo Parent, yes, all questions in the active and upcoming tests strictly conform to the Maharashtra SSC pattern. Complete answer keys and explanations unlock automatically as soon as the test time window concludes.',
         timestamp: '2025-03-02T11:15:00Z',
       },
     ],
@@ -2552,10 +2552,20 @@ function applyLoadedState(loaded: any) {
 function saveStateToDisk() {
   const payload = getSystemStatePayload();
   try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+    const stateDir = path.dirname(STATE_FILE);
+    if (!fs.existsSync(stateDir)) {
+      fs.mkdirSync(stateDir, { recursive: true });
     }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(payload, null, 2), 'utf-8');
+    const serialized = JSON.stringify(payload, null, 2);
+    const tmpFile = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpFile, serialized, 'utf-8');
+    try {
+      fs.renameSync(tmpFile, STATE_FILE);
+    } catch {
+      // Windows fallback if destination is briefly locked by an external reader
+      fs.writeFileSync(STATE_FILE, serialized, 'utf-8');
+      try { fs.unlinkSync(tmpFile); } catch {}
+    }
   } catch (err: any) {
     console.error('Failed to save state to disk:', err.message);
   }
@@ -2593,6 +2603,7 @@ async function initCloudDatabasePersistence() {
       const cloudPayload = await loadStateFromPostgres();
       if (cloudPayload) {
         applyLoadedState(cloudPayload);
+        ensureHashedPasswords();
         console.log('✅ [DB] Successfully hydrated persistent examination state from Supabase PostgreSQL!');
       } else {
         console.log('[DB] No previous state in Supabase. Initializing database with current system records...');
@@ -3054,14 +3065,14 @@ app.post('/api/auth/change-password', requireAuth, (req, res) => {
   const newHash = bcrypt.hashSync(newPassword, 12);
   const now = new Date().toISOString();
   req.user.password = newHash;
-  req.user.rawPassword = newPassword;
+  delete req.user.rawPassword;
   req.user.mustChangePassword = false;
   req.user.passwordChangedAt = now;
 
   const targetIdx = users.findIndex((u) => u.id === req.user.id);
   if (targetIdx !== -1) {
     users[targetIdx].password = newHash;
-    users[targetIdx].rawPassword = newPassword;
+    delete users[targetIdx].rawPassword;
     users[targetIdx].mustChangePassword = false;
     users[targetIdx].passwordChangedAt = now;
   }
@@ -3227,11 +3238,12 @@ app.post(['/api/admin/create-credential', '/api/auth/users', '/api/admin/credent
     phone: finalPhone || undefined,
     username: cleanUsername,
     password: hashedPassword,
-    rawPassword,
     mustChangePassword: false,
     createdAt: new Date().toISOString(),
     bonusPoints: role === 'student' ? 100 : undefined,
   };
+
+  let createdParentInfo: { id: string; name: string; username: string; password: string } | null = null;
 
   if (role === 'superadmin') {
     newUser.employeeId = finalEmployeeId;
@@ -3247,15 +3259,19 @@ app.post(['/api/admin/create-credential', '/api/auth/users', '/api/admin/credent
 
     if (!resolvedParentId && pName && pPhone.length >= 7) {
       // Try to find existing parent by normalised phone number (never create duplicates)
-      const existingParent = users.find(
-        (u) => u.role === 'parent' && u.phone && u.phone.replace(/\D/g, '').includes(pPhone)
-      );
+      const pLast10 = pPhone.length > 10 ? pPhone.slice(-10) : pPhone;
+      const existingParent = users.find((u) => {
+        if (u.role !== 'parent' || !u.phone) return false;
+        const uDigits = u.phone.replace(/\D/g, '');
+        const uLast10 = uDigits.length > 10 ? uDigits.slice(-10) : uDigits;
+        return uDigits.includes(pPhone) || pPhone.includes(uDigits) || (pLast10.length >= 7 && uLast10 === pLast10);
+      });
       if (existingParent) {
         resolvedParentId = existingParent.id;
       } else {
         // Create a new parent account with minimal info
         const cleanParentName = pName;
-        const parentBase = `parent.${cleanParentName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}`;
+        const parentBase = `parent.${cleanParentName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10) || 'guardian'}`;
         let parentUsername = parentBase;
         let attempts = 0;
         while (users.some((x) => x.username && x.username.toLowerCase() === parentUsername.toLowerCase()) && attempts < 15) {
@@ -3272,13 +3288,18 @@ app.post(['/api/admin/create-credential', '/api/auth/users', '/api/admin/credent
           phone: req.body.parentPhone || parentPhone || pPhone,
           username: parentUsername,
           password: parentHashed,
-          rawPassword: parentRawPass,
           mustChangePassword: false,
           createdAt: new Date().toISOString(),
           childrenIds: [],
         };
         users.push(newParent);
         resolvedParentId = parentNewId;
+        createdParentInfo = {
+          id: parentNewId,
+          name: cleanParentName,
+          username: parentUsername,
+          password: parentRawPass,
+        };
       }
     }
 
@@ -3310,6 +3331,7 @@ app.post(['/api/admin/create-credential', '/api/auth/users', '/api/admin/credent
     temporaryPassword: rawPassword,
     rawPassword,
     username: cleanUsername,
+    ...(createdParentInfo ? { parentCreated: createdParentInfo } : {}),
   });
 });
 
@@ -3440,7 +3462,6 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
       phone: (u.phone || u['Phone Number'] || '').trim() || undefined,
       username: cleanUsername,
       password: defaultPassword,
-      rawPassword: rawPass,
       mustChangePassword: false,
       createdAt: new Date().toISOString(),
       bonusPoints: role === 'student' ? 100 : undefined,
@@ -3459,7 +3480,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
     }
 
     users.push(newUser);
-    createdList.push(newUser);
+    createdList.push({ user: newUser, rawPass });
   });
 
   saveStateToDisk();
@@ -3467,10 +3488,10 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
   res.status(201).json({
     message: `Processed bulk credentials: ${createdList.length} created, ${skippedDuplicates.length} skipped`,
     importedCount: createdList.length,
-    users: createdList.map((u) => ({
+    users: createdList.map(({ user: u, rawPass }) => ({
       ...publicUser(u),
-      password: u.rawPassword,
-      rawPassword: u.rawPassword,
+      password: rawPass,
+      rawPassword: rawPass,
     })),
     skippedDuplicates,
   });
@@ -3519,11 +3540,16 @@ app.put(['/api/admin/credentials/:id', '/api/auth/users/:id'], requireAuth, requ
     ...(bonusPoints !== undefined && { bonusPoints: Number(bonusPoints) }),
   };
 
+  let updatedPlainPassword: string | undefined;
   if (password && typeof password === 'string' && password.trim().length > 0) {
     const cleanPwd = password.trim();
+    if (cleanPwd.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    }
     updatedUser.password = bcrypt.hashSync(cleanPwd, 12);
-    updatedUser.rawPassword = cleanPwd;
+    delete updatedUser.rawPassword;
     updatedUser.mustChangePassword = false;
+    updatedPlainPassword = cleanPwd;
   }
   delete updatedUser.avatarUrl;
 
@@ -3549,13 +3575,11 @@ app.put(['/api/admin/credentials/:id', '/api/auth/users/:id'], requireAuth, requ
   users[index] = updatedUser;
   saveStateToDisk();
 
-  const activePassword = updatedUser.rawPassword || (password && password.trim()) || current.rawPassword || SEED_PASSWORDS[updatedUser.username] || getRoleDefaultPassword(updatedUser.role);
   return res.json({ 
     message: 'User credential updated successfully', 
     user: {
       ...publicUser(updatedUser),
-      password: activePassword,
-      rawPassword: activePassword,
+      ...(updatedPlainPassword ? { password: updatedPlainPassword, rawPassword: updatedPlainPassword } : {}),
     } 
   });
 });
@@ -5367,13 +5391,28 @@ app.post('/api/teacher/students', requireAuth, requireRole('teacher', 'superadmi
     return res.status(403).json({ error: 'You are only authorized to register students into classes assigned to your faculty profile.' });
   }
 
+  if (password !== undefined && password !== null && String(password).trim().length > 0 && String(password).trim().length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
   const studentId = `usr-stud-${Date.now().toString().slice(-5)}`;
-  const studUsername = (username || `student.${name.toLowerCase().replace(/[^a-z0-9]/g, '')}`).trim();
-  const studPassword = (password || 'StudentPass#101').trim();
+  const studBase = `student.${name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'user'}`;
+  let studUsername = (username || studBase).trim();
+  if (!username) {
+    let attempts = 0;
+    while (users.some((x) => x.username && x.username.toLowerCase() === studUsername.toLowerCase()) && attempts < 15) {
+      studUsername = `${studBase}${Math.floor(100 + Math.random() * 900)}`;
+      attempts++;
+    }
+  } else if (users.some((x) => x.username && x.username.toLowerCase() === studUsername.toLowerCase())) {
+    return res.status(409).json({ error: `Username "${studUsername}" is already taken.` });
+  }
+  const studPassword = (password || '').trim() || generateSecureTemporaryPassword();
   const studEmail = (email || `${studUsername}@student.nexusrana.edu`).trim();
 
   let parentId: string | undefined = undefined;
   let newParentUser: any = null;
+  let newParentPassword: string | undefined = undefined;
 
   // Case 1: Link to existing parent
   if (existingParentId) {
@@ -5388,7 +5427,14 @@ app.post('/api/teacher/students', requireAuth, requireRole('teacher', 'superadmi
   } 
   // Case 2: Simultaneously create a new parent
   else if (parentName && parentPhone) {
-    const parentUsername = `parent.${parentName.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const parentBase = `parent.${parentName.toLowerCase().replace(/[^a-z0-9]/g, '') || 'guardian'}`;
+    let parentUsername = parentBase;
+    let pAttempts = 0;
+    while (users.some((x) => x.username && x.username.toLowerCase() === parentUsername.toLowerCase()) && pAttempts < 15) {
+      parentUsername = `${parentBase}${Math.floor(100 + Math.random() * 900)}`;
+      pAttempts++;
+    }
+    newParentPassword = generateSecureTemporaryPassword();
     parentId = `usr-parent-${Date.now().toString().slice(-5)}`;
     newParentUser = {
       id: parentId,
@@ -5397,7 +5443,7 @@ app.post('/api/teacher/students', requireAuth, requireRole('teacher', 'superadmi
       email: (parentEmail || `${parentUsername}@parent.nexusrana.edu`).trim(),
       role: 'parent',
       username: parentUsername,
-      password: bcrypt.hashSync('ParentPass#2025', 10),
+      password: bcrypt.hashSync(newParentPassword, 10),
       childrenIds: [studentId],
       createdAt: new Date().toISOString(),
       avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(parentName)}`,
@@ -5415,7 +5461,6 @@ app.post('/api/teacher/students', requireAuth, requireRole('teacher', 'superadmi
     role: 'student',
     username: studUsername,
     password: hashedStudentPassword,
-    rawPassword: studPassword,
     rollNo: rollNo || `NRES-${Date.now().toString().slice(-4)}`,
     classId,
     divisionId: divisionId || (divisions.find((d) => d.classId === classId)?.id || 'div-10a'),
@@ -5440,8 +5485,8 @@ app.post('/api/teacher/students', requireAuth, requireRole('teacher', 'superadmi
     },
     parent: newParentUser ? {
       ...publicUser(newParentUser),
-      password: 'ParentPass#2025',
-      rawPassword: 'ParentPass#2025',
+      password: newParentPassword,
+      rawPassword: newParentPassword,
     } : null,
   });
 });
@@ -5478,9 +5523,23 @@ app.post('/api/teacher/parents', requireAuth, requireRole('teacher', 'superadmin
     }
   }
 
+  if (password !== undefined && password !== null && String(password).trim().length > 0 && String(password).trim().length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+  }
+
   const parentId = `usr-parent-${Date.now().toString().slice(-5)}`;
-  const parentUsername = (username || `parent.${name.toLowerCase().replace(/[^a-z0-9]/g, '')}`).trim();
-  const parentPassword = (password || 'ParentPass#2025').trim();
+  const parentBase = `parent.${name.toLowerCase().replace(/[^a-z0-9]/g, '') || 'guardian'}`;
+  let parentUsername = (username || parentBase).trim();
+  if (!username) {
+    let attempts = 0;
+    while (users.some((x) => x.username && x.username.toLowerCase() === parentUsername.toLowerCase()) && attempts < 15) {
+      parentUsername = `${parentBase}${Math.floor(100 + Math.random() * 900)}`;
+      attempts++;
+    }
+  } else if (users.some((x) => x.username && x.username.toLowerCase() === parentUsername.toLowerCase())) {
+    return res.status(409).json({ error: `Username "${parentUsername}" is already taken.` });
+  }
+  const parentPassword = (password || '').trim() || generateSecureTemporaryPassword();
   const parentEmail = (email || `${parentUsername}@parent.nexusrana.edu`).trim();
   const hashedParentPassword = bcrypt.hashSync(parentPassword, 10);
 
@@ -5492,7 +5551,6 @@ app.post('/api/teacher/parents', requireAuth, requireRole('teacher', 'superadmin
     role: 'parent',
     username: parentUsername,
     password: hashedParentPassword,
-    rawPassword: parentPassword,
     childrenIds: validStudents.map((s) => s.id),
     createdAt: new Date().toISOString(),
     avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name)}`,
@@ -5582,13 +5640,17 @@ app.put('/api/teacher/users/:id', requireAuth, requireRole('teacher', 'superadmi
     };
     if (password && typeof password === 'string' && password.trim().length > 0) {
       const cleanPwd = password.trim();
+      if (cleanPwd.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
       updated.password = bcrypt.hashSync(cleanPwd, 12);
-      updated.rawPassword = cleanPwd;
+      delete updated.rawPassword;
       updated.passwordChangedAt = new Date().toISOString();
       updated.mustChangePassword = false;
     }
 
     users[index] = updated;
+    saveStateToDisk();
     return res.json({ message: 'Student updated successfully', user: publicUser(updated) });
   }
 
@@ -5634,13 +5696,17 @@ app.put('/api/teacher/users/:id', requireAuth, requireRole('teacher', 'superadmi
     };
     if (password && typeof password === 'string' && password.trim().length > 0) {
       const cleanPwd = password.trim();
+      if (cleanPwd.length < 8) {
+        return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+      }
       updated.password = bcrypt.hashSync(cleanPwd, 12);
-      updated.rawPassword = cleanPwd;
+      delete updated.rawPassword;
       updated.passwordChangedAt = new Date().toISOString();
       updated.mustChangePassword = false;
     }
 
     users[index] = updated;
+    saveStateToDisk();
     return res.json({ message: 'Parent updated successfully', user: publicUser(updated) });
   }
 
@@ -6643,7 +6709,7 @@ app.get('/api/database/status', requireAuth, requireRole('superadmin'), async (r
   });
 });
 
-app.post('/api/database/connect', (req, res) => {
+app.post('/api/database/connect', requireAuth, requireRole('superadmin'), (req, res) => {
   return res.status(403).json({
     error: 'Runtime database configuration is disabled in production. Database connection is managed via environment variables (DATABASE_URL) only.'
   });

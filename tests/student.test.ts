@@ -12,17 +12,17 @@ describe('Student Portal & Examination Workflow Suite', () => {
   before(async () => {
     server = await startTestServer();
 
-    // Authenticate Student Aarav (Class 10A)
-    const studAuth = await server.login('student.aarav', 'StudentPass#101');
+    // Authenticate Demo Student (Class 10A)
+    const studAuth = await server.login('student.demo', 'Student@Nexus2026');
     studentToken = studAuth.token;
     studentUser = studAuth.user;
 
-    // Authenticate Teacher Sharma for exam authoring
-    const teachAuth = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    // Authenticate Faculty Teacher for exam authoring
+    const teachAuth = await server.login('teacher.demo', 'Teacher@Nexus2026');
     teacherToken = teachAuth.token;
 
     // Authenticate Admin for system-wide authoring
-    const adminAuth = await server.login('admin', 'Admin@Nexus2025!');
+    const adminAuth = await server.login('admin', 'Admin@Nexus2026');
     adminToken = adminAuth.token;
   });
 
