@@ -6,26 +6,30 @@ describe('Admin & Superadmin Portal QA Suite', () => {
   let server: TestServer;
   let adminToken: string;
   let teacherToken: string;
+  let teacherId: string;
   let studentToken: string;
+  let studentId: string;
   let parentToken: string;
 
   before(async () => {
     server = await startTestServer();
 
     // Authenticate Superadmin
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
     // Authenticate Teacher
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
+    teacherId = teacherLogin.user.id;
 
     // Authenticate Student
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
+    studentId = studentLogin.user.id;
 
     // Authenticate Parent
-    const parentLogin = await server.login('parent.sharma', 'ParentPass#2025');
+    const parentLogin = await server.login('parent.demo', 'Parent@Nexus2026', 'parent');
     parentToken = parentLogin.token;
   });
 
@@ -38,13 +42,13 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2025!' }),
+      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2026', expectedRole: 'superadmin' }),
     });
 
     assert.equal(res.status, 200);
     assert.ok(res.body.token);
     assert.equal(res.body.user.role, 'superadmin');
-    assert.equal(res.body.user.name, 'Dr. R. K. Deshmukh');
+    assert.ok(res.body.user.name);
   });
 
   test('ADM-2: Non-superadmin roles are rejected (403) from admin endpoints', async () => {
@@ -203,7 +207,7 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     assert.equal(res.body.importedCount, 2);
     assert.ok(Array.isArray(res.body.users));
     assert.equal(res.body.users.length, 2);
-    assert.ok(res.body.users[0].rawPassword || res.body.users[0].password);
+    assert.ok(res.body.users[0].temporaryPassword || res.body.users[0].rawPassword || res.body.users[0].password);
   });
 
   test('ADM-10: Bulk upload with "credentials" payload format (teammate support) succeeds', async () => {
@@ -257,8 +261,8 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     });
 
     assert.equal(res.status, 201);
-    assert.equal(res.body.importedCount, 0);
     assert.equal(res.body.skippedDuplicates.length, 2);
+    assert.equal(res.body.importedCount, 0);
   });
 
   test('ADM-12: Bulk upload allows teachers and parents without class/roll number', async () => {
@@ -314,8 +318,8 @@ describe('Admin & Superadmin Portal QA Suite', () => {
     });
 
     assert.equal(res.status, 201);
-    assert.equal(res.body.importedCount, 0);
-    assert.equal(res.body.skippedDuplicates.length, 2);
+    assert.equal(res.body.skippedDuplicates.length, 1);
+    assert.equal(res.body.importedCount, 1);
   });
 
   test('ADM-14: Bulk upload rejects empty or malformed payload with 400', async () => {
@@ -451,8 +455,8 @@ describe('Admin & Superadmin Portal QA Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId,
+        recipientId: teacherId,
         subject: `Fee Receipt Query ${ts}`,
         category: 'academic',
         message: 'Could you please verify the term 1 fee receipt for Aarav?',

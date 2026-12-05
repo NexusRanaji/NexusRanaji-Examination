@@ -9,14 +9,14 @@ describe('Notifications & Support Center Suite', () => {
   let studentToken: string;
 
   before(async () => {
-    server = await startTestServer();
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    server = await startTestServer({ DATABASE_URL: '' });
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
   });
 

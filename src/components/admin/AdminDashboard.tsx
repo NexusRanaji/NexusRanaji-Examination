@@ -32,10 +32,17 @@ import {
   Home,
   FileSpreadsheet,
   RefreshCw,
-  Trash2
+  Trash2,
+  Edit2,
+  Calendar,
+  Clock,
+  Send,
+  Ban
 } from 'lucide-react';
 import { UserCredential, SchoolClass, Division, Subject, SchoolStats, ExamSubmission } from '../../types';
 import { apiClient } from '../../lib/apiClient';
+import { formatExamDateTime } from '../../lib/dateTime';
+import { ExamBuilderModal } from '../teacher/ExamBuilderModal';
 import { CredentialsDirectory } from './CredentialsDirectory';
 import { CredentialGeneratorForm } from './CredentialGeneratorForm';
 import { AuditQueuesView } from './AuditQueuesView';
@@ -47,8 +54,8 @@ import { BulkCredentialUploadModal } from './BulkCredentialUploadModal';
 interface AdminDashboardProps {
   currentUser: UserCredential;
   onRefreshUsers: () => void;
-  activeTab?: 'home' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'notices';
-  onTabChange?: (tab: 'home' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'notices') => void;
+  activeTab?: 'home' | 'exams' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'tickets' | 'notices';
+  onTabChange?: (tab: 'home' | 'exams' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'tickets' | 'notices') => void;
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ 
@@ -57,9 +64,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTab: propActiveTab,
   onTabChange,
 }) => {
-  const [internalTab, setInternalTab] = useState<'home' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'notices'>('home');
+  const [internalTab, setInternalTab] = useState<'home' | 'exams' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'tickets' | 'notices'>('home');
   const activeTab = propActiveTab || internalTab;
-  const setActiveTab = (tab: 'home' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'notices') => {
+  const setActiveTab = (tab: 'home' | 'exams' | 'stats' | 'credentials' | 'academic' | 'users' | 'audits' | 'tickets' | 'notices') => {
     if (onTabChange) onTabChange(tab);
     else setInternalTab(tab);
   };
@@ -69,6 +76,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [divisionsList, setDivisionsList] = useState<Division[]>([]);
   const [subjectsList, setSubjectsList] = useState<Subject[]>([]);
   const [submissionsList, setSubmissionsList] = useState<ExamSubmission[]>([]);
+  const [examsList, setExamsList] = useState<any[]>([]);
+  const [adminTickets, setAdminTickets] = useState<any[]>([]);
+  const [examBuilderOpen, setExamBuilderOpen] = useState(false);
+  const [editingExam, setEditingExam] = useState<any | null>(null);
+  const [examActionLoadingId, setExamActionLoadingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [reportModalOpen, setReportModalOpen] = useState(false);
@@ -148,13 +160,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     try {
       setLoading(true);
       setLoadError(null);
-      const [statsRes, usersRes, classesRes, submRes, analyticsRes] = await Promise.all([
+      const [statsRes, usersRes, classesRes, submRes, analyticsRes, examsRes, ticketsRes] = await Promise.all([
         apiClient.get('/api/admin/stats'),
         apiClient.get('/api/auth/users'),
         apiClient.get('/api/admin/classes'),
         apiClient.get('/api/teacher/submissions'),
         apiClient.get('/api/admin/reports/school-analytics'),
+        apiClient.get('/api/teacher/exams'),
+        apiClient.get('/api/tickets'),
       ]);
+
+      if (ticketsRes.ok && ticketsRes.data) {
+        setAdminTickets(Array.isArray(ticketsRes.data.tickets) ? ticketsRes.data.tickets : []);
+      }
+
+      if (examsRes.ok && examsRes.data) {
+        setExamsList(Array.isArray(examsRes.data.exams) ? examsRes.data.exams : []);
+      }
 
       if (statsRes.ok && statsRes.data) setStats(statsRes.data);
       if (analyticsRes.ok && analyticsRes.data) {
@@ -215,7 +237,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
 
-      const pass = data.temporaryPassword || data.rawPassword || 'Nres@2025';
+      const pass = data.temporaryPassword || '';
       const uName = data.username || data.user.username;
       setStatusMessage({ type: 'success', text: `Credential generated for ${data.user.name}! Username: ${uName} | Password: ${pass}` });
       setNewUserName('');
@@ -476,6 +498,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {activeTab !== 'home' && (
         <UnifiedBackButton
           title={
+            activeTab === 'exams' ? 'Exams & Scheduling' :
             activeTab === 'stats' ? 'School Analytics' :
             activeTab === 'credentials' ? 'Credentials Generator' :
             activeTab === 'academic' ? 'Academic Structure' :
@@ -486,6 +509,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           roleLabel="Admin Dashboard"
           onBack={() => setActiveTab('home')}
           badge={
+            activeTab === 'exams' ? `${examsList.length} Exams` :
             activeTab === 'users' ? `${usersList.length} Accounts` :
             activeTab === 'audits' && flaggedSubmissions.length > 0 ? `${flaggedSubmissions.length} Flagged` :
             undefined
@@ -2192,9 +2216,243 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
+      {/* Tab: Institutional Exam Management & Scheduling */}
+      {activeTab === 'exams' && (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5">
+            <div>
+              <h2 className="text-base sm:text-lg font-serif font-bold text-slate-900 dark:text-slate-100">
+                Institutional Examination Schedule &amp; Management
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Create, publish, reschedule, cancel, or inspect examinations across all classes and divisions.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setEditingExam(null);
+                setExamBuilderOpen(true);
+              }}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 min-h-[44px] bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl shadow-md shadow-amber-500/20 cursor-pointer shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Create New Exam</span>
+            </button>
+          </div>
+
+          {statusMessage && (
+            <div
+              role="status"
+              className={`p-3 rounded-xl border text-xs font-medium ${
+                statusMessage.type === 'success'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300'
+              }`}
+            >
+              {statusMessage.text}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="p-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
+              Loading institutional examinations...
+            </div>
+          ) : examsList.length === 0 ? (
+            <div className="p-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-2">
+              <FileCheck2 className="w-8 h-8 mx-auto text-slate-400" />
+              <div className="text-sm font-semibold text-slate-800 dark:text-slate-200">No examinations scheduled yet</div>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Create an examination above to publish it to students.</p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {examsList.map((exam) => {
+                const isBusy = examActionLoadingId === exam.id;
+                const statusBadge =
+                  exam.status === 'published'
+                    ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                    : exam.status === 'cancelled'
+                      ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                      : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30';
+
+                return (
+                  <div
+                    key={exam.id}
+                    className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3 flex flex-col justify-between"
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {exam.title}
+                          </h3>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            {exam.className || exam.classId} · {exam.divisionName || (exam.divisionId === 'all' ? 'All Divisions' : exam.divisionId)} · {exam.subjectName || exam.subjectId}
+                          </p>
+                        </div>
+                        <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase border shrink-0 ${statusBadge}`}>
+                          {exam.status}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400">
+                        <span className="flex items-center gap-1">
+                          <Calendar className="w-3.5 h-3.5 text-amber-500" />
+                          {formatExamDateTime(exam.startTime)} → {formatExamDateTime(exam.endTime)}
+                        </span>
+                        <span className="flex items-center gap-1">
+                          <Clock className="w-3.5 h-3.5 text-indigo-500" />
+                          {exam.durationMinutes} mins · {exam.questionCount ?? exam.questions?.length ?? 0} Qs · {exam.totalMarks ?? 0} Marks
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      {exam.status !== 'published' && exam.status !== 'cancelled' && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            try {
+                              setExamActionLoadingId(exam.id);
+                              const res = await apiClient.post(`/api/teacher/exams/${exam.id}/publish`, {});
+                              if (!res.ok) throw new Error(res.data?.error || 'Failed to publish exam');
+                              setStatusMessage({ type: 'success', text: `Exam "${exam.title}" published.` });
+                              await fetchData();
+                            } catch (err: any) {
+                              setStatusMessage({ type: 'error', text: err?.message || 'Failed to publish exam.' });
+                            } finally {
+                              setExamActionLoadingId(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Publish</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setEditingExam(exam);
+                          setExamBuilderOpen(true);
+                        }}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>Edit</span>
+                      </button>
+
+                      {exam.status === 'published' && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            try {
+                              setExamActionLoadingId(exam.id);
+                              const res = await apiClient.request(`/api/teacher/exams/${exam.id}`, {
+                                method: 'PUT',
+                                body: { status: 'cancelled' },
+                              });
+                              if (!res.ok) throw new Error(res.data?.error || 'Failed to cancel exam');
+                              setStatusMessage({ type: 'success', text: `Exam "${exam.title}" cancelled.` });
+                              await fetchData();
+                            } catch (err: any) {
+                              setStatusMessage({ type: 'error', text: err?.message || 'Failed to cancel exam.' });
+                            } finally {
+                              setExamActionLoadingId(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 bg-rose-500/10 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>Cancel Exam</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          try {
+                            setExamActionLoadingId(exam.id);
+                            const res = await apiClient.request(`/api/teacher/exams/${exam.id}`, {
+                              method: 'DELETE',
+                            });
+                            if (!res.ok) throw new Error(res.data?.error || 'Failed to delete exam');
+                            setStatusMessage({ type: 'success', text: `Exam "${exam.title}" deleted.` });
+                            await fetchData();
+                          } catch (err: any) {
+                            setStatusMessage({ type: 'error', text: err?.message || 'Failed to delete exam.' });
+                          } finally {
+                            setExamActionLoadingId(null);
+                          }
+                        }}
+                        className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-rose-500/10 hover:text-rose-600 text-slate-600 dark:text-slate-400 text-xs font-semibold rounded-lg disabled:opacity-50 cursor-pointer ml-auto"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Delete</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Tab 5: Rolling Security & Audit Queues */}
       {activeTab === 'audits' && (
         <AuditQueuesView />
+      )}
+
+      {/* Tab 5B: Institutional Support Tickets */}
+      {activeTab === 'tickets' && (
+        <div className="space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-lg font-serif font-bold text-slate-900 dark:text-slate-100">Support Tickets &amp; Parent Inquiries</h2>
+              <p className="text-xs text-slate-600 dark:text-slate-400">Read-only institutional oversight of parent-to-faculty helpdesk tickets</p>
+            </div>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await apiClient.get('/api/tickets');
+                if (res.ok && res.data?.tickets) setAdminTickets(res.data.tickets);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+            >
+              Refresh Tickets ({adminTickets.length})
+            </button>
+          </div>
+          {adminTickets.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center text-xs text-slate-500 dark:text-slate-400">
+              No support tickets recorded in the system.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {adminTickets.map((t: any) => (
+                <div key={t.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-bold text-sm text-slate-900 dark:text-slate-100">{t.subject}</h3>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+                      {t.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">{t.message}</p>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-3">
+                    <span>Ticket ID: {t.id}</span>
+                    <span>Category: {t.category}</span>
+                    <span>Created: {formatExamDateTime(t.createdAt)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       )}
 
       {/* Tab 6: Official Institutional Notice Board */}
@@ -2208,6 +2466,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onClose={() => setReportModalOpen(false)}
         adminName={currentUser.name}
       />
+
+      {/* Superadmin Exam Builder Modal */}
+      {examBuilderOpen && (
+        <ExamBuilderModal
+          isOpen={examBuilderOpen}
+          onClose={() => {
+            setExamBuilderOpen(false);
+            setEditingExam(null);
+          }}
+          currentTeacherId={currentUser.id}
+          currentTeacherName={currentUser.name}
+          classes={classesList}
+          divisions={divisionsList}
+          subjects={subjectsList}
+          questionBank={[]}
+          examToEdit={editingExam}
+          onExamSaved={() => {
+            fetchData();
+          }}
+        />
+      )}
 
       {/* Bulk Excel User Credential Generator Modal */}
       <BulkCredentialUploadModal

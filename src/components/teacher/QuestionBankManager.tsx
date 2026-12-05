@@ -14,13 +14,23 @@ import {
   Layers, 
   FileText,
   ChevronRight,
-  FileSpreadsheet
+  FileSpreadsheet,
+  Edit3
 } from 'lucide-react';
 import { Question, SchoolClass, Subject, QuestionType } from '../../types';
 import { apiClient } from '../../lib/apiClient';
 import { DualImageUploader } from '../common/DualImageUploader';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { MathRenderer } from '../common/MathRenderer';
+import {
+  CanonicalQuestionType,
+  NUMERICAL_ANSWER_TOLERANCE,
+  QUESTION_TYPE_LABELS,
+  isObjectiveQuestionType,
+  normalizeQuestionPoints,
+  normalizeQuestionType,
+  safeOptionsArray,
+} from '../../lib/questionTypes';
 
 interface QuestionBankManagerProps {
   questions: Question[];
@@ -64,7 +74,10 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
     { id: 'opt-4', text: '' },
   ]);
   const [formCorrectAnswer, setFormCorrectAnswer] = useState<string | string[]>('opt-1');
+  const [formTolerance, setFormTolerance] = useState<number>(NUMERICAL_ANSWER_TOLERANCE);
   const [formImageUrl, setFormImageUrl] = useState<string>('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSavingQuestion, setIsSavingQuestion] = useState(false);
 
   // Delete Confirmation Modal State
   const [questionToDelete, setQuestionToDelete] = useState<Question | null>(null);
@@ -97,6 +110,7 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
   // Handle open modal for creation
   const handleOpenCreateModal = () => {
     setEditingQuestion(null);
+    setFormError(null);
     setFormClassId(classes[0]?.id || 'cls-10');
     setFormSubjectId(subjects[0]?.id || 'sub-phy');
     setFormChapterName('Chapter 1: Foundations & Core Principles');
@@ -104,6 +118,7 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
     setFormText('');
     setFormPoints(10);
     setFormExplanation('');
+    setFormTolerance(NUMERICAL_ANSWER_TOLERANCE);
     setFormOptions([
       { id: 'opt-1', text: '' },
       { id: 'opt-2', text: '' },
@@ -113,6 +128,97 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
     setFormCorrectAnswer('opt-1');
     setFormImageUrl('');
     setIsModalOpen(true);
+  };
+
+  const handleOpenEditModal = (q: Question) => {
+    const canonical = normalizeQuestionType(q.type, 'single') || 'single';
+    const existingOpts = safeOptionsArray(q.options);
+    setEditingQuestion(q);
+    setFormError(null);
+    setFormClassId(q.classId || classes[0]?.id || 'cls-10');
+    setFormSubjectId(q.subjectId || subjects[0]?.id || 'sub-phy');
+    setFormChapterName(q.chapterName || 'General Chapter');
+    setFormType(canonical);
+    setFormText(q.text || '');
+    setFormPoints(normalizeQuestionPoints(q, 10));
+    setFormExplanation(q.explanation || '');
+    setFormTolerance(typeof q.tolerance === 'number' && Number.isFinite(q.tolerance) ? q.tolerance : NUMERICAL_ANSWER_TOLERANCE);
+    setFormImageUrl(q.imageUrl || '');
+
+    if (canonical === 'true_false') {
+      setFormOptions(
+        existingOpts.length === 2
+          ? existingOpts
+          : [
+              { id: 'opt-true', text: 'True' },
+              { id: 'opt-false', text: 'False' },
+            ]
+      );
+      setFormCorrectAnswer(String(q.correctAnswer || 'opt-true'));
+    } else if (canonical === 'single' || canonical === 'multi') {
+      const padded =
+        existingOpts.length >= 2
+          ? existingOpts
+          : [
+              ...existingOpts,
+              ...[1, 2, 3, 4].slice(existingOpts.length).map((n) => ({ id: `opt-${n}`, text: '' })),
+            ];
+      setFormOptions(padded);
+      if (canonical === 'multi') {
+        setFormCorrectAnswer(
+          Array.isArray(q.correctAnswer)
+            ? q.correctAnswer.map(String)
+            : q.correctAnswer
+              ? [String(q.correctAnswer)]
+              : ['opt-1']
+        );
+      } else {
+        setFormCorrectAnswer(String(q.correctAnswer || padded[0]?.id || 'opt-1'));
+      }
+    } else {
+      setFormOptions([
+        { id: 'opt-1', text: '' },
+        { id: 'opt-2', text: '' },
+        { id: 'opt-3', text: '' },
+        { id: 'opt-4', text: '' },
+      ]);
+      setFormCorrectAnswer(q.correctAnswer !== undefined && q.correctAnswer !== null ? String(q.correctAnswer) : '');
+    }
+    setIsModalOpen(true);
+  };
+
+  const handleChangeFormType = (nextType: CanonicalQuestionType) => {
+    setFormType(nextType);
+    setFormError(null);
+    if (nextType === 'true_false') {
+      setFormOptions([
+        { id: 'opt-true', text: 'True' },
+        { id: 'opt-false', text: 'False' },
+      ]);
+      setFormCorrectAnswer('opt-true');
+    } else if (nextType === 'multi') {
+      if (formOptions.length < 2) {
+        setFormOptions([
+          { id: 'opt-1', text: '' },
+          { id: 'opt-2', text: '' },
+          { id: 'opt-3', text: '' },
+          { id: 'opt-4', text: '' },
+        ]);
+      }
+      setFormCorrectAnswer(Array.isArray(formCorrectAnswer) ? formCorrectAnswer : [formOptions[0]?.id || 'opt-1']);
+    } else if (nextType === 'single') {
+      if (formOptions.length < 2) {
+        setFormOptions([
+          { id: 'opt-1', text: '' },
+          { id: 'opt-2', text: '' },
+          { id: 'opt-3', text: '' },
+          { id: 'opt-4', text: '' },
+        ]);
+      }
+      setFormCorrectAnswer(Array.isArray(formCorrectAnswer) ? (formCorrectAnswer[0] || 'opt-1') : (formOptions[0]?.id || 'opt-1'));
+    } else {
+      setFormCorrectAnswer(Array.isArray(formCorrectAnswer) ? '' : String(formCorrectAnswer || ''));
+    }
   };
 
   // Delete Question from Repository (Safe ConfirmModal)
@@ -141,27 +247,39 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
   // Save Question (POST or PUT to Question Bank)
   const handleSaveQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formText.trim()) return;
+    if (!formText.trim()) {
+      setFormError('Question prompt text is required.');
+      return;
+    }
 
-    const payload = {
-      text: formText.trim(),
-      type: formType,
-      options: formType === 'true_false'
+    const canonical = normalizeQuestionType(formType, 'single') || 'single';
+    const cleanedOptions =
+      canonical === 'true_false'
         ? [
             { id: 'opt-true', text: 'True' },
             { id: 'opt-false', text: 'False' },
           ]
-        : formOptions.filter((o) => o.text.trim().length > 0),
+        : isObjectiveQuestionType(canonical)
+          ? formOptions.filter((o) => o.text.trim().length > 0)
+          : [];
+
+    const payload: any = {
+      text: formText.trim(),
+      type: canonical,
+      options: cleanedOptions,
       correctAnswer: formCorrectAnswer,
       points: Number(formPoints),
       explanation: formExplanation,
-      imageUrl: formImageUrl || undefined,
+      imageUrl: formImageUrl || '',
       subjectId: formSubjectId,
       classId: formClassId,
       chapterName: formChapterName || 'General Chapter',
+      ...(canonical === 'numerical' ? { tolerance: Number(formTolerance) } : {}),
     };
 
     try {
+      setIsSavingQuestion(true);
+      setFormError(null);
       const url = editingQuestion 
         ? `/api/teacher/question-bank/${editingQuestion.id}`
         : '/api/teacher/question-bank';
@@ -182,11 +300,16 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
         onQuestionsUpdated();
       } else {
         const errMsg = (res.data && res.data.error) || 'Failed to save question';
+        setFormError(errMsg);
         onShowToast(errMsg);
       }
     } catch (err: any) {
       console.error(err);
-      onShowToast(err?.data?.error || err?.message || 'Network error saving question.');
+      const msg = err?.data?.error || err?.message || 'Network error saving question.';
+      setFormError(msg);
+      onShowToast(msg);
+    } finally {
+      setIsSavingQuestion(false);
     }
   };
 
@@ -352,13 +475,27 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                        {QUESTION_TYPE_LABELS[normalizeQuestionType(q.type, 'single') || 'single'] || q.type}
+                      </span>
                       <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
-                        {q.points} Marks
+                        {normalizeQuestionPoints(q, 10)} Marks
                       </span>
                       <button
+                        type="button"
+                        onClick={() => handleOpenEditModal(q)}
+                        className="p-1 text-slate-400 hover:text-amber-500 rounded-lg transition-colors cursor-pointer"
+                        title="Edit Question"
+                        aria-label={`Edit question ${idx + 1}`}
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setQuestionToDelete(q)}
                         className="p-1 text-slate-400 hover:text-rose-500 rounded-lg transition-colors cursor-pointer"
                         title="Delete Question and remove linked storage image"
+                        aria-label={`Delete question ${idx + 1}`}
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -389,34 +526,47 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                       </div>
                     )}
 
-                    {/* Options list */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                      {q.options?.map((opt) => {
-                        const isCorrect = Array.isArray(q.correctAnswer)
-                          ? q.correctAnswer.includes(opt.id)
-                          : q.correctAnswer === opt.id;
+                    {/* Options list or Non-Objective Key */}
+                    {isObjectiveQuestionType(normalizeQuestionType(q.type, 'single')) ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        {safeOptionsArray(q.options).map((opt) => {
+                          const isCorrect = Array.isArray(q.correctAnswer)
+                            ? q.correctAnswer.map(String).includes(opt.id)
+                            : String(q.correctAnswer) === opt.id;
 
-                        return (
-                          <div
-                            key={opt.id}
-                            className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
-                              isCorrect
-                                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-800 dark:text-emerald-200 font-medium'
-                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
-                            }`}
-                          >
-                            <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 ${
-                              isCorrect ? 'bg-emerald-500 text-white' : 'bg-slate-200 dark:bg-slate-800'
-                            }`}>
-                              {isCorrect ? '✓' : '•'}
-                            </span>
-                            <div className="flex-1 min-w-0">
-                              <MathRenderer content={opt.text} inline />
+                          return (
+                            <div
+                              key={opt.id}
+                              className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                                isCorrect
+                                  ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-800 dark:text-emerald-200 font-medium'
+                                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
+                              }`}
+                            >
+                              <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold shrink-0 ${
+                                isCorrect ? 'bg-emerald-500 text-white' : 'bg-slate-200 dark:bg-slate-800'
+                              }`}>
+                                {isCorrect ? '✓' : '•'}
+                              </span>
+                              <div className="flex-1 min-w-0">
+                                <MathRenderer content={opt.text} inline />
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
-                    </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-900 dark:text-emerald-200">
+                        <strong className="uppercase text-[10px] mr-2">
+                          {normalizeQuestionType(q.type, 'single') === 'subjective' ? 'Rubric:' : 'Expected Answer:'}
+                        </strong>
+                        <span className="font-mono">
+                          {q.correctAnswer !== undefined && q.correctAnswer !== null && String(q.correctAnswer).trim() !== ''
+                            ? String(q.correctAnswer)
+                            : 'Evaluated manually by teacher'}
+                        </span>
+                      </div>
+                    )}
 
                     {q.explanation && (
                       <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-white/60 dark:bg-slate-900/60 p-2.5 rounded-xl border border-slate-200/60 dark:border-slate-800/60">
@@ -442,7 +592,7 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                   Question Repository Authoring
                 </span>
                 <h3 className="text-lg font-serif font-bold text-slate-900 dark:text-slate-100 mt-0.5">
-                  Add New Question to Bank
+                  {editingQuestion ? 'Edit Question in Bank' : 'Add New Question to Bank'}
                 </h3>
               </div>
               <button
@@ -453,9 +603,15 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
               </button>
             </div>
 
+            {formError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs">
+                {formError}
+              </div>
+            )}
+
             <form onSubmit={handleSaveQuestion} className="space-y-4">
-              {/* Directory Target Selection */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {/* Directory Target & Question Type Selection */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                     Standard / Class
@@ -489,6 +645,23 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                     ))}
                   </select>
                 </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                    Question Type
+                  </label>
+                  <select
+                    value={normalizeQuestionType(formType, 'single') || 'single'}
+                    onChange={(e) => handleChangeFormType(e.target.value as CanonicalQuestionType)}
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                  >
+                    {Object.entries(QUESTION_TYPE_LABELS).map(([val, label]) => (
+                      <option key={val} value={val}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               {/* Chapter Name & Marks */}
@@ -513,8 +686,8 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                   </label>
                   <input
                     type="number"
-                    min={1}
-                    max={50}
+                    min={0}
+                    max={100}
                     value={formPoints}
                     onChange={(e) => setFormPoints(Number(e.target.value))}
                     className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none font-mono"
@@ -545,41 +718,103 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                 onToast={onShowToast}
               />
 
-              {/* Options Configuration */}
-              <div className="space-y-2">
-                <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                  Multiple Choice Options (Select the correct answer button)
-                </label>
+              {/* Options or Non-Objective Answer Key Configuration */}
+              {isObjectiveQuestionType(normalizeQuestionType(formType, 'single')) ? (
                 <div className="space-y-2">
-                  {formOptions.map((opt, idx) => (
-                    <div key={opt.id} className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setFormCorrectAnswer(opt.id)}
-                        className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs cursor-pointer transition-colors ${
-                          formCorrectAnswer === opt.id
-                            ? 'bg-emerald-500 text-white shadow-sm'
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500 hover:bg-slate-300'
-                        }`}
-                        title="Click to mark as correct option"
-                      >
-                        {formCorrectAnswer === opt.id ? '✓' : String.fromCharCode(65 + idx)}
-                      </button>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                    {formType === 'multi'
+                      ? 'Multiple Choice Options (Click all correct options)'
+                      : 'Answer Options (Select the correct answer button)'}
+                  </label>
+                  <div className="space-y-2">
+                    {formOptions.map((opt, idx) => {
+                      const isKey =
+                        formType === 'multi'
+                          ? Array.isArray(formCorrectAnswer) && formCorrectAnswer.includes(opt.id)
+                          : formCorrectAnswer === opt.id;
+                      return (
+                        <div key={opt.id} className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (formType === 'multi') {
+                                const curr = Array.isArray(formCorrectAnswer) ? formCorrectAnswer : [];
+                                setFormCorrectAnswer(
+                                  curr.includes(opt.id) ? curr.filter((x) => x !== opt.id) : [...curr, opt.id]
+                                );
+                              } else {
+                                setFormCorrectAnswer(opt.id);
+                              }
+                            }}
+                            className={`w-7 h-7 rounded-xl flex items-center justify-center font-bold text-xs cursor-pointer transition-colors ${
+                              isKey
+                                ? 'bg-emerald-500 text-white shadow-sm'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-500 hover:bg-slate-300'
+                            }`}
+                            title="Click to mark as correct option"
+                          >
+                            {isKey ? '✓' : String.fromCharCode(65 + idx)}
+                          </button>
+                          <input
+                            type="text"
+                            disabled={formType === 'true_false'}
+                            placeholder={`Option ${String.fromCharCode(65 + idx)}`}
+                            value={opt.text}
+                            onChange={(e) => {
+                              const updated = [...formOptions];
+                              updated[idx] = { ...updated[idx], text: e.target.value };
+                              setFormOptions(updated);
+                            }}
+                            className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className={formType === 'numerical' ? 'sm:col-span-2' : 'sm:col-span-3'}>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                      {formType === 'subjective'
+                        ? 'Model Rubric / Reference Notes (Optional)'
+                        : formType === 'numerical'
+                          ? 'Expected Numerical Answer *'
+                          : 'Expected Exact Answer *'}
+                    </label>
+                    <input
+                      type={formType === 'numerical' ? 'number' : 'text'}
+                      step="any"
+                      required={formType !== 'subjective'}
+                      placeholder={
+                        formType === 'subjective'
+                          ? 'Key grading points for manual evaluation...'
+                          : formType === 'numerical'
+                            ? 'e.g. 9.81'
+                            : 'Expected word or short phrase...'
+                      }
+                      value={Array.isArray(formCorrectAnswer) ? formCorrectAnswer.join(', ') : formCorrectAnswer}
+                      onChange={(e) => setFormCorrectAnswer(e.target.value)}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none font-mono"
+                    />
+                  </div>
+                  {formType === 'numerical' && (
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Tolerance (±)
+                      </label>
                       <input
-                        type="text"
-                        placeholder={`Option ${String.fromCharCode(65 + idx)}`}
-                        value={opt.text}
-                        onChange={(e) => {
-                          const updated = [...formOptions];
-                          updated[idx].text = e.target.value;
-                          setFormOptions(updated);
-                        }}
-                        className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                        type="number"
+                        step="any"
+                        min={0}
+                        value={formTolerance}
+                        onChange={(e) => setFormTolerance(Number(e.target.value))}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none font-mono"
                       />
                     </div>
-                  ))}
+                  )}
                 </div>
-              </div>
+              )}
 
               {/* Explanation */}
               <div>
@@ -606,9 +841,10 @@ export const QuestionBankManager: React.FC<QuestionBankManagerProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs rounded-xl shadow-lg shadow-amber-500/20 cursor-pointer"
+                  disabled={isSavingQuestion}
+                  className="px-5 py-2.5 bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-xl shadow-lg shadow-amber-500/20 cursor-pointer"
                 >
-                  Save Question
+                  {isSavingQuestion ? 'Saving...' : editingQuestion ? 'Update Question' : 'Save Question'}
                 </button>
               </div>
             </form>

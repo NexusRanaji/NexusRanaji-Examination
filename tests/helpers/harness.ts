@@ -16,7 +16,7 @@ export interface TestServer {
     body: any;
     text: string;
   }>;
-  login: (identifier: string, password: string) => Promise<{ token: string; user: any }>;
+  login: (identifier: string, password: string, expectedRole?: string) => Promise<{ token: string; user: any }>;
   authHeaders: (token: string) => Record<string, string>;
 }
 
@@ -61,6 +61,7 @@ export async function startTestServer(customEnv: Record<string, string> = {}): P
         PORT: String(port),
         JWT_SECRET: jwtSecret,
         DB_FILE: tempDbPath,
+        DATABASE_URL: '',
         NODE_ENV: 'test',
         DISABLE_HMR: 'true',
         ...customEnv,
@@ -147,14 +148,54 @@ export async function startTestServer(customEnv: Record<string, string> = {}): P
     };
   };
 
-  const login = async (identifier: string, password: string) => {
+  const resolveExpectedRole = (identifier: string): string => {
+    const low = identifier.trim().toLowerCase();
+    if (low === 'admin' || low === 'principal' || low === 'director') return 'superadmin';
+    if (low === 'teacher' || low === 'sharma') return 'teacher';
+    if (low === 'parent') return 'parent';
+    if (low === 'student' || low === 'rohan' || low === 'aarav') return 'student';
+    try {
+      if (fs.existsSync(tempDbPath)) {
+        const db = JSON.parse(fs.readFileSync(tempDbPath, 'utf-8'));
+        const digits = low.replace(/\D/g, '');
+        const normPhone =
+          digits.length === 10 ? digits :
+          digits.length === 11 && digits.startsWith('0') ? digits.slice(1) :
+          digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : null;
+        const found = (db.users || []).find((u: any) => {
+          if (u.username && u.username.toLowerCase() === low) return true;
+          if (u.email && u.email.toLowerCase() === low) return true;
+          if (u.id && u.id.toLowerCase() === low) return true;
+          if (normPhone && u.phone) {
+            const ud = String(u.phone).replace(/\D/g, '');
+            const uNorm =
+              ud.length === 10 ? ud :
+              ud.length === 11 && ud.startsWith('0') ? ud.slice(1) :
+              ud.length === 12 && ud.startsWith('91') ? ud.slice(2) : null;
+            if (uNorm === normPhone) return true;
+          }
+          return false;
+        });
+        if (found?.role) return found.role;
+      }
+    } catch {
+      // ignore fallback read errors
+    }
+    if (low.startsWith('teacher.') || low.startsWith('tea_')) return 'teacher';
+    if (low.startsWith('parent.') || low.startsWith('par_')) return 'parent';
+    if (low.startsWith('superadmin.') || low.startsWith('sup_') || low.startsWith('admin')) return 'superadmin';
+    return 'student';
+  };
+
+  const login = async (identifier: string, password: string, expectedRole?: string) => {
+    const resolvedRole = expectedRole || resolveExpectedRole(identifier);
     const res = await request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier, password }),
+      body: JSON.stringify({ identifier, password, expectedRole: resolvedRole }),
     });
     if (res.status !== 200 || !res.body?.token) {
-      throw new Error(`Login failed for ${identifier}: ${res.status} ${JSON.stringify(res.body)}`);
+      throw new Error(`Login failed for ${identifier} (${resolvedRole}): ${res.status} ${JSON.stringify(res.body)}`);
     }
     return { token: res.body.token, user: res.body.user };
   };

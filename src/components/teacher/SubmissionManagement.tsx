@@ -20,6 +20,8 @@ import { ExamSubmission, Exam, SchoolClass, Division, Subject } from '../../type
 import { apiClient } from '../../lib/apiClient';
 import { ConfirmModal } from '../common/ConfirmModal';
 import { UserAvatar } from '../common/UserAvatar';
+import { normalizeQuestionPoints, normalizeQuestionType } from '../../lib/questionTypes';
+import { formatExamTime } from '../../lib/dateTime';
 
 interface SubmissionManagementProps {
   submissions: ExamSubmission[];
@@ -47,7 +49,61 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'flagged' | 'passed' | 'failed'>('all');
   const [inspectSubmission, setInspectSubmission] = useState<ExamSubmission | null>(null);
+  const [manualGrades, setManualGrades] = useState<Record<string, string>>({});
+  const [manualFeedback, setManualFeedback] = useState<Record<string, string>>({});
+  const [isSavingEvaluation, setIsSavingEvaluation] = useState(false);
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+
+  const handleOpenInspect = (sub: ExamSubmission) => {
+    setInspectSubmission(sub);
+    const nextGrades: Record<string, string> = {};
+    const existingGrades = (sub as any).manualGrades || {};
+    Object.entries(existingGrades).forEach(([qId, val]) => {
+      nextGrades[qId] = String(val);
+    });
+    setManualGrades(nextGrades);
+    setManualFeedback((sub as any).feedback || {});
+  };
+
+  const handleSaveManualEvaluation = async () => {
+    if (!inspectSubmission) return;
+    const linkedExam = exams.find((e) => e.id === inspectSubmission.examId);
+    const subjQuestions = (linkedExam?.questions || []).filter(
+      (q: any) => normalizeQuestionType(q.type, 'single') === 'subjective'
+    );
+    if (subjQuestions.length === 0) return;
+
+    const numericGrades: Record<string, number> = {};
+    for (const q of subjQuestions) {
+      const raw = manualGrades[q.id];
+      const num = Number(raw);
+      const maxPts = normalizeQuestionPoints(q, 1);
+      if (raw === undefined || raw === '' || !Number.isFinite(num) || num < 0 || num > maxPts) {
+        onShowToast(`Please enter valid marks between 0 and ${maxPts} for all subjective questions.`);
+        return;
+      }
+      numericGrades[q.id] = num;
+    }
+
+    try {
+      setIsSavingEvaluation(true);
+      const res = await apiClient.request(`/api/teacher/submissions/${inspectSubmission.id}/evaluate`, {
+        method: 'PATCH',
+        body: { questionGrades: numericGrades, feedback: manualFeedback },
+      });
+      if (res.ok && res.data?.submission) {
+        setInspectSubmission(res.data.submission);
+        onShowToast('Manual evaluation saved and final score updated.');
+        onSubmissionsUpdated();
+      } else {
+        onShowToast(res.data?.error || 'Failed to save manual evaluation.');
+      }
+    } catch (err: any) {
+      onShowToast(err?.data?.error || err?.message || 'Network error saving evaluation.');
+    } finally {
+      setIsSavingEvaluation(false);
+    }
+  };
 
   // Deletion & Reschedule Confirm Modal State
   const [confirmConfig, setConfirmConfig] = useState<{
@@ -83,10 +139,10 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
     const matchSubj = selectedSubjectFilter === 'all' || sub.subjectId === selectedSubjectFilter || (exam && exam.subjectId === selectedSubjectFilter);
     const matchesExam = selectedExamFilter === 'all' || sub.examId === selectedExamFilter;
     const matchesSearch = 
-      sub.studentName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      sub.studentRollNo.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      sub.examTitle.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      sub.subjectName.toLowerCase().includes(searchTerm.toLowerCase());
+      (sub.studentName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (sub.studentRollNo || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (sub.examTitle || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (sub.subjectName || '').toLowerCase().includes(searchTerm.toLowerCase());
     const matchesStatus = 
       statusFilter === 'all' ||
       (statusFilter === 'flagged' && (sub.cheatingFlagged || (sub.cheatingDetails && sub.cheatingDetails.violationCount > 0))) ||
@@ -434,12 +490,16 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
                     <td className="px-5 py-4">
                       <span
                         className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold ${
-                          sub.passed
+                          sub.evaluationStatus === 'pending_manual'
+                            ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                            : sub.passed
                             ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30'
                             : 'bg-rose-500/20 text-rose-800 dark:text-rose-300 border border-rose-500/30'
                         }`}
                       >
-                        {sub.percentage}% ({sub.passed ? 'Passed' : 'Failed'})
+                        {sub.evaluationStatus === 'pending_manual'
+                          ? `${sub.percentage}% (Pending Eval)`
+                          : `${sub.percentage}% (${sub.passed ? 'Passed' : 'Failed'})`}
                       </span>
                     </td>
 
@@ -475,7 +535,7 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
                       <div className="flex items-center justify-end gap-1.5">
                         {/* View Detailed Answers */}
                         <button
-                          onClick={() => setInspectSubmission(sub)}
+                          onClick={() => handleOpenInspect(sub)}
                           className="p-1.5 text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                           title="View Submission Details & Answers"
                         >
@@ -559,7 +619,7 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
               <div className="bg-slate-50 dark:bg-slate-950/60 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
                 <span className="text-[10px] text-slate-400 uppercase">Submitted At</span>
                 <p className="text-[11px] font-mono text-slate-700 dark:text-slate-300 mt-0.5">
-                  {new Date(inspectSubmission.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  {formatExamTime(inspectSubmission.submittedAt)}
                 </p>
               </div>
             </div>
@@ -596,6 +656,76 @@ export const SubmissionManagement: React.FC<SubmissionManagementProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Subjective Manual Evaluation Section */}
+            {(() => {
+              const linkedExam = exams.find((e) => e.id === inspectSubmission.examId);
+              const subjQuestions = (linkedExam?.questions || []).filter(
+                (q: any) => normalizeQuestionType(q.type, 'single') === 'subjective'
+              );
+              if (subjQuestions.length === 0) return null;
+
+              return (
+                <div className="space-y-3 p-4 rounded-2xl bg-amber-500/5 border border-amber-500/30">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                      Subjective Manual Evaluation
+                    </h4>
+                    <span className="text-[11px] font-mono font-bold text-amber-700 dark:text-amber-400">
+                      {inspectSubmission.evaluationStatus === 'pending_manual' ? 'Pending Evaluation' : 'Evaluated'}
+                    </span>
+                  </div>
+
+                  {subjQuestions.map((q: any, idx: number) => {
+                    const maxPts = normalizeQuestionPoints(q, 1);
+                    const studentResp = inspectSubmission.answers?.[q.id];
+                    return (
+                      <div key={q.id} className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                        <div className="font-semibold text-slate-800 dark:text-slate-200">
+                          {idx + 1}. {q.text} <span className="text-amber-600 font-mono">({maxPts} marks)</span>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 whitespace-pre-wrap">
+                          {studentResp ? String(studentResp) : 'No response submitted'}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Awarded Marks (0–{maxPts})</label>
+                            <input
+                              type="number"
+                              min={0}
+                              max={maxPts}
+                              step="any"
+                              value={manualGrades[q.id] ?? ''}
+                              onChange={(e) => setManualGrades({ ...manualGrades, [q.id]: e.target.value })}
+                              className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs font-mono outline-none"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">Feedback (Optional)</label>
+                            <input
+                              type="text"
+                              placeholder="Comments for student/parent review..."
+                              value={manualFeedback[q.id] ?? ''}
+                              onChange={(e) => setManualFeedback({ ...manualFeedback, [q.id]: e.target.value })}
+                              className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    disabled={isSavingEvaluation}
+                    onClick={handleSaveManualEvaluation}
+                    className="w-full py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-xs rounded-xl transition-colors cursor-pointer"
+                  >
+                    {isSavingEvaluation ? 'Saving Evaluation...' : 'Save Manual Evaluation & Finalize Marks'}
+                  </button>
+                </div>
+              );
+            })()}
 
             {/* Answer Map Log */}
             <div className="space-y-3">

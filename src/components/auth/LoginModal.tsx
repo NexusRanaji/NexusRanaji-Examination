@@ -4,9 +4,13 @@ import {
   Lock, 
   User, 
   AlertCircle,
-  KeyRound
+  KeyRound,
+  GraduationCap,
+  BookOpen,
+  ShieldCheck,
+  Users
 } from 'lucide-react';
-import { UserCredential } from '../../types';
+import { UserCredential, UserRole } from '../../types';
 import { setAuthSession } from '../../services/auth';
 import { apiClient } from '../../lib/apiClient';
 
@@ -21,12 +25,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({
   onClose,
   onLoginSuccess,
 }) => {
-  if (!isOpen) return null;
-
+  const [selectedRole, setSelectedRole] = useState<UserRole>('student');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  if (!isOpen) return null;
+
+  const handleRoleSelect = (role: UserRole) => {
+    setSelectedRole(role);
+    setError('');
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -42,7 +52,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     setLoading(true);
 
     try {
-      const res = await apiClient.post('/api/auth/login', { username, password });
+      const res = await apiClient.post('/api/auth/login', {
+        username: cleanUser,
+        password,
+        expectedRole: selectedRole,
+      });
       const data = res.data;
 
       if (!res.ok) {
@@ -92,6 +106,38 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         )}
 
         <form onSubmit={handleLogin} className="space-y-4">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-1.5">
+              Select Portal Role
+            </p>
+            <div className="grid grid-cols-4 gap-1.5 bg-slate-100 dark:bg-slate-950 p-1 rounded-xl border border-slate-200 dark:border-slate-800">
+              {([
+                { id: 'student', label: 'Student', icon: GraduationCap, active: 'bg-amber-500 text-slate-950' },
+                { id: 'teacher', label: 'Faculty', icon: BookOpen, active: 'bg-emerald-600 text-white' },
+                { id: 'superadmin', label: 'Admin', icon: ShieldCheck, active: 'bg-rose-600 text-white' },
+                { id: 'parent', label: 'Parent', icon: Users, active: 'bg-blue-600 text-white' },
+              ] as const).map((r) => {
+                const Icon = r.icon;
+                const isSelected = selectedRole === r.id;
+                return (
+                  <button
+                    key={r.id}
+                    type="button"
+                    onClick={() => handleRoleSelect(r.id)}
+                    className={`py-2 px-1 rounded-lg text-[10px] sm:text-xs font-bold flex flex-col items-center gap-0.5 cursor-pointer transition-all ${
+                      isSelected
+                        ? `${r.active} shadow-xs`
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    <span>{r.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div>
             <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-400 mb-1">
               Username / Institutional ID

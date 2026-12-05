@@ -17,6 +17,17 @@ import { Exam, Question, QuestionType, SchoolClass, Division, Subject } from '..
 import { apiClient } from '../../lib/apiClient';
 import { DualImageUploader } from '../common/DualImageUploader';
 import { MathRenderer } from '../common/MathRenderer';
+import { toLocalDateTimeInputValue, localDateTimeInputToIso } from '../../lib/dateTime';
+import {
+  CanonicalQuestionType,
+  NUMERICAL_ANSWER_TOLERANCE,
+  QUESTION_TYPE_LABELS,
+  isMultiSelectType,
+  isObjectiveQuestionType,
+  normalizeQuestionPoints,
+  normalizeQuestionType,
+  safeOptionsArray,
+} from '../../lib/questionTypes';
 
 interface ExamBuilderModalProps {
   isOpen: boolean;
@@ -46,19 +57,19 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
   if (!isOpen) return null;
 
   const now = new Date();
-  const defaultStart = now.toISOString().slice(0, 16);
-  const defaultEnd = new Date(now.getTime() + 3 * 60 * 60 * 1000).toISOString().slice(0, 16);
+  const defaultStart = toLocalDateTimeInputValue(now);
+  const defaultEnd = toLocalDateTimeInputValue(new Date(now.getTime() + 3 * 60 * 60 * 1000));
 
   // Exam Meta State
   const [title, setTitle] = useState(examToEdit?.title || '');
   const [description, setDescription] = useState(examToEdit?.description || '');
   const [classId, setClassId] = useState(examToEdit?.classId || classes[0]?.id || '');
-  const [divisionId, setDivisionId] = useState(examToEdit?.divisionId || divisions[0]?.id || '');
+  const [divisionId, setDivisionId] = useState(examToEdit?.divisionId || 'all');
   const [subjectId, setSubjectId] = useState(examToEdit?.subjectId || subjects[0]?.id || '');
-  const [startTime, setStartTime] = useState(examToEdit?.startTime ? examToEdit.startTime.slice(0, 16) : defaultStart);
-  const [endTime, setEndTime] = useState(examToEdit?.endTime ? examToEdit.endTime.slice(0, 16) : defaultEnd);
-  const [durationMinutes, setDurationMinutes] = useState(examToEdit?.durationMinutes || 30);
-  const [passingScore, setPassingScore] = useState(examToEdit?.passingScore || 50);
+  const [startTime, setStartTime] = useState(examToEdit?.startTime ? toLocalDateTimeInputValue(examToEdit.startTime) : defaultStart);
+  const [endTime, setEndTime] = useState(examToEdit?.endTime ? toLocalDateTimeInputValue(examToEdit.endTime) : defaultEnd);
+  const [durationMinutes, setDurationMinutes] = useState(examToEdit?.durationMinutes ?? 30);
+  const [passingScore, setPassingScore] = useState(examToEdit?.passingScore ?? 50);
 
   // Questions State (Google Forms style)
   const [questions, setQuestions] = useState<Question[]>(
@@ -89,7 +100,8 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
 
   // Add Question
   const handleAddQuestion = (type: QuestionType = 'single') => {
-    let initialOptions = [
+    const canonical = normalizeQuestionType(type, 'single') || 'single';
+    let initialOptions: Array<{ id: string; text: string }> = [
       { id: 'opt-1', text: 'Option 1' },
       { id: 'opt-2', text: 'Option 2' },
       { id: 'opt-3', text: 'Option 3' },
@@ -97,26 +109,30 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
     ];
     let defaultAns: any = 'opt-1';
 
-    if (type === 'true_false') {
+    if (canonical === 'true_false') {
       initialOptions = [
         { id: 'opt-true', text: 'True' },
         { id: 'opt-false', text: 'False' },
       ];
       defaultAns = 'opt-true';
-    } else if (type === 'multi') {
+    } else if (canonical === 'multi') {
       defaultAns = ['opt-1'];
+    } else if (!isObjectiveQuestionType(canonical)) {
+      initialOptions = [];
+      defaultAns = canonical === 'numerical' ? 0 : '';
     }
 
     const newQ: Question = {
       id: `q-${Date.now()}-${Math.random().toString().slice(2, 5)}`,
       text: '',
-      type,
+      type: canonical,
       options: initialOptions,
       correctAnswer: defaultAns,
       explanation: '',
       points: 10,
       imageUrl: '',
       inQuestionBank: false,
+      ...(canonical === 'numerical' ? { tolerance: NUMERICAL_ANSWER_TOLERANCE } : {}),
     };
 
     setQuestions([...questions, newQ]);
@@ -186,6 +202,18 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
         setErrorMessage(`Question #${i + 1} text cannot be empty.`);
         return;
       }
+      const qType = normalizeQuestionType(questions[i].type, 'single') || 'single';
+      if (isObjectiveQuestionType(qType)) {
+        const rawOpts = Array.isArray(questions[i].options) ? questions[i].options : [];
+        if (rawOpts.length < 2) {
+          setErrorMessage(`Question #${i + 1} requires at least two options.`);
+          return;
+        }
+        if (rawOpts.some((opt) => !String(opt?.text ?? '').trim())) {
+          setErrorMessage(`Question #${i + 1} contains an empty option. Fill in or remove empty options before saving.`);
+          return;
+        }
+      }
     }
 
     setIsSubmitting(true);
@@ -197,12 +225,12 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
         description,
         subjectId,
         classId,
-        divisionId,
+        divisionId: divisionId || 'all',
         teacherId: currentTeacherId,
         teacherName: currentTeacherName,
         status,
-        startTime: new Date(startTime).toISOString(),
-        endTime: new Date(endTime).toISOString(),
+        startTime: localDateTimeInputToIso(startTime),
+        endTime: localDateTimeInputToIso(endTime),
         durationMinutes: Number(durationMinutes),
         passingScore: Number(passingScore),
         questions,
@@ -310,7 +338,14 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">Target Class</label>
                   <select
                     value={classId}
-                    onChange={(e) => setClassId(e.target.value)}
+                    onChange={(e) => {
+                      const nextCls = e.target.value;
+                      setClassId(nextCls);
+                      const stillValidDiv = divisions.some((d) => d.id === divisionId && d.classId === nextCls);
+                      if (!stillValidDiv) {
+                        setDivisionId('all');
+                      }
+                    }}
                     className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
                   >
                     {classes.map((c) => (
@@ -326,6 +361,7 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                     onChange={(e) => setDivisionId(e.target.value)}
                     className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
                   >
+                    <option value="all">All Divisions (Entire Class)</option>
                     {divisions
                       .filter((d) => !classId || d.classId === classId)
                       .map((d) => (
@@ -398,7 +434,7 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                   </label>
                   <input
                     type="number"
-                    min={10}
+                    min={0}
                     max={100}
                     value={passingScore}
                     onChange={(e) => setPassingScore(Number(e.target.value))}
@@ -411,40 +447,27 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
 
           {/* Questions Section */}
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <h3 className="text-sm font-serif font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
                 <span>Examination Questions</span>
                 <span className="text-xs font-mono font-normal text-slate-500 dark:text-slate-400">
-                  ({questions.length} questions • Total {questions.reduce((sum, q) => sum + (Number(q.points) || 10), 0)} marks)
+                  ({questions.length} questions • Total {questions.reduce((sum, q) => sum + normalizeQuestionPoints(q, 10), 0)} marks)
                 </span>
               </h3>
 
               {/* Add Question Selector */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('single')}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer shadow-sm"
-                >
-                  <Plus className="w-3.5 h-3.5 text-amber-500" />
-                  Single Choice MCQ
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('multi')}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer shadow-sm"
-                >
-                  <Plus className="w-3.5 h-3.5 text-emerald-500" />
-                  Multi-Select MCQ
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleAddQuestion('true_false')}
-                  className="flex items-center gap-1 px-3 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer shadow-sm"
-                >
-                  <Plus className="w-3.5 h-3.5 text-blue-500" />
-                  True / False
-                </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['single', 'multi', 'true_false', 'short', 'numerical', 'fill_blank', 'subjective'] as CanonicalQuestionType[]).map((qt) => (
+                  <button
+                    key={qt}
+                    type="button"
+                    onClick={() => handleAddQuestion(qt)}
+                    className="flex items-center gap-1 px-2.5 py-1.5 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-[11px] font-semibold rounded-lg transition-colors cursor-pointer shadow-sm"
+                  >
+                    <Plus className="w-3 h-3 text-amber-500" />
+                    {QUESTION_TYPE_LABELS[qt].split(' (')[0]}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -463,7 +486,7 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                           {qIndex + 1}
                         </span>
                         <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                          {q.type === 'single' ? 'Single Choice MCQ' : q.type === 'multi' ? 'Multiple Selection MCQ' : 'True or False'}
+                          {QUESTION_TYPE_LABELS[normalizeQuestionType(q.type, 'single') || 'single'] || q.type}
                         </span>
                       </div>
 
@@ -500,10 +523,10 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                         <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">Marks:</span>
                         <input
                           type="number"
-                          min={1}
-                          max={50}
-                          value={q.points}
-                          onChange={(e) => handleUpdateQuestion(qIndex, { points: Number(e.target.value) })}
+                          min={0}
+                          max={100}
+                          value={normalizeQuestionPoints(q, 10)}
+                          onChange={(e) => handleUpdateQuestion(qIndex, { points: Number(e.target.value), marks: Number(e.target.value) })}
                           className="w-10 bg-transparent text-center text-xs font-mono font-bold text-amber-600 dark:text-amber-400 outline-none"
                         />
                       </div>
@@ -517,75 +540,129 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
                     label="Attach Photograph / Diagram (Direct JPG/PNG Upload or Web Link)"
                   />
 
-                  {/* Options List */}
-                  <div className="space-y-2">
-                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-                      Answer Options (Check the correct key):
-                    </div>
-
-                    {q.options.map((opt, optIndex) => {
-                      const isChecked =
-                        q.type === 'multi'
-                          ? Array.isArray(q.correctAnswer) && q.correctAnswer.includes(opt.id)
-                          : q.correctAnswer === opt.id;
-
-                      return (
-                        <div key={opt.id} className="flex items-center gap-3">
-                          <input
-                            type={q.type === 'multi' ? 'checkbox' : 'radio'}
-                            name={`correct-${q.id}`}
-                            checked={isChecked}
-                            onChange={() => {
-                              if (q.type === 'multi') {
-                                const currentArr = Array.isArray(q.correctAnswer) ? q.correctAnswer : [];
-                                const nextArr = isChecked
-                                  ? currentArr.filter((id) => id !== opt.id)
-                                  : [...currentArr, opt.id];
-                                handleUpdateQuestion(qIndex, { correctAnswer: nextArr });
-                              } else {
-                                handleUpdateQuestion(qIndex, { correctAnswer: opt.id });
+                  {/* Options or Non-Objective Answer Key */}
+                  {(() => {
+                    const canonicalQType = normalizeQuestionType(q.type, 'single') || 'single';
+                    const qOptions = Array.isArray(q.options)
+                      ? q.options.map((opt: any, optIdx: number) =>
+                          typeof opt === 'string'
+                            ? { id: opt, text: opt }
+                            : {
+                                id: opt?.id ? String(opt.id) : `opt-${optIdx + 1}`,
+                                text: opt?.text !== undefined && opt?.text !== null ? String(opt.text) : '',
                               }
-                            }}
-                            className="w-4 h-4 text-amber-500 accent-amber-500 cursor-pointer"
-                          />
+                        )
+                      : [];
+                    const isMulti = isMultiSelectType(canonicalQType);
 
-                          <input
-                            type="text"
-                            required
-                            disabled={q.type === 'true_false'}
-                            value={opt.text}
-                            onChange={(e) => {
-                              const nextOpts = [...q.options];
-                              nextOpts[optIndex] = { ...nextOpts[optIndex], text: e.target.value };
-                              handleUpdateQuestion(qIndex, { options: nextOpts });
-                            }}
-                            className="flex-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                          />
+                    if (isObjectiveQuestionType(canonicalQType)) {
+                      return (
+                        <div className="space-y-2">
+                          <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                            Answer Options (Check the correct key):
+                          </div>
 
-                          {q.type !== 'true_false' && (
+                          {qOptions.map((opt, optIndex) => {
+                            const isChecked = isMulti
+                              ? Array.isArray(q.correctAnswer) && q.correctAnswer.includes(opt.id)
+                              : q.correctAnswer === opt.id;
+
+                            return (
+                              <div key={opt.id} className="flex items-center gap-3">
+                                <input
+                                  type={isMulti ? 'checkbox' : 'radio'}
+                                  name={`correct-${q.id}`}
+                                  checked={isChecked}
+                                  onChange={() => {
+                                    if (isMulti) {
+                                      const currentArr = Array.isArray(q.correctAnswer) ? q.correctAnswer : [];
+                                      const nextArr = isChecked
+                                        ? currentArr.filter((id) => id !== opt.id)
+                                        : [...currentArr, opt.id];
+                                      handleUpdateQuestion(qIndex, { correctAnswer: nextArr });
+                                    } else {
+                                      handleUpdateQuestion(qIndex, { correctAnswer: opt.id });
+                                    }
+                                  }}
+                                  className="w-4 h-4 text-amber-500 accent-amber-500 cursor-pointer"
+                                />
+
+                                <input
+                                  type="text"
+                                  required
+                                  disabled={canonicalQType === 'true_false'}
+                                  value={opt.text}
+                                  onChange={(e) => {
+                                    const nextOpts = [...qOptions];
+                                    nextOpts[optIndex] = { ...nextOpts[optIndex], text: e.target.value };
+                                    handleUpdateQuestion(qIndex, { options: nextOpts });
+                                  }}
+                                  className="flex-1 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
+                                />
+
+                                {canonicalQType !== 'true_false' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveOption(qIndex, opt.id)}
+                                    className="text-slate-400 hover:text-rose-500 p-1 cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          })}
+
+                          {canonicalQType !== 'true_false' && (
                             <button
                               type="button"
-                              onClick={() => handleRemoveOption(qIndex, opt.id)}
-                              className="text-slate-400 hover:text-rose-500 p-1 cursor-pointer"
+                              onClick={() => handleAddOption(qIndex)}
+                              className="text-xs text-amber-600 dark:text-amber-400 hover:text-amber-500 font-medium flex items-center gap-1 pt-1 cursor-pointer"
                             >
-                              <X className="w-3.5 h-3.5" />
+                              <Plus className="w-3.5 h-3.5" />
+                              Add Option
                             </button>
                           )}
                         </div>
                       );
-                    })}
+                    }
 
-                    {q.type !== 'true_false' && (
-                      <button
-                        type="button"
-                        onClick={() => handleAddOption(qIndex)}
-                        className="text-xs text-amber-600 dark:text-amber-400 hover:text-amber-500 font-medium flex items-center gap-1 pt-1 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Add Option
-                      </button>
-                    )}
-                  </div>
+                    return (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div className={canonicalQType === 'numerical' ? 'sm:col-span-2' : 'sm:col-span-3'}>
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                            {canonicalQType === 'subjective'
+                              ? 'Model Rubric / Reference Notes (Manual Evaluation)'
+                              : canonicalQType === 'numerical'
+                                ? 'Expected Numerical Answer'
+                                : 'Expected Exact Answer'}
+                          </label>
+                          <input
+                            type={canonicalQType === 'numerical' ? 'number' : 'text'}
+                            step="any"
+                            value={Array.isArray(q.correctAnswer) ? q.correctAnswer.join(', ') : (q.correctAnswer ?? '')}
+                            onChange={(e) => handleUpdateQuestion(qIndex, { correctAnswer: e.target.value })}
+                            className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
+                          />
+                        </div>
+                        {canonicalQType === 'numerical' && (
+                          <div>
+                            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                              Tolerance (±)
+                            </label>
+                            <input
+                              type="number"
+                              step="any"
+                              min={0}
+                              value={q.tolerance ?? NUMERICAL_ANSWER_TOLERANCE}
+                              onChange={(e) => handleUpdateQuestion(qIndex, { tolerance: Number(e.target.value) })}
+                              className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* Teacher Explanation */}
                   <div>
@@ -609,7 +686,7 @@ export const ExamBuilderModal: React.FC<ExamBuilderModalProps> = ({
         {/* Modal Footer Actions */}
         <div className="px-6 py-4 border-t border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-900/90 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="text-xs text-slate-600 dark:text-slate-400">
-            Passing requirement: <strong className="text-amber-600 dark:text-amber-400">{passingScore}%</strong> • Total Marks: <strong className="text-slate-900 dark:text-slate-200">{questions.reduce((sum, q) => sum + (Number(q.points) || 10), 0)}</strong>
+            Passing requirement: <strong className="text-amber-600 dark:text-amber-400">{passingScore}%</strong> • Total Marks: <strong className="text-slate-900 dark:text-slate-200">{questions.reduce((sum, q) => sum + normalizeQuestionPoints(q, 10), 0)}</strong>
           </div>
 
           <div className="flex items-center gap-3 w-full sm:w-auto">

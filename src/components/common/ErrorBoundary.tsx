@@ -5,6 +5,7 @@ interface Props {
   children: ReactNode;
   fallbackTitle?: string;
   onReset?: () => void;
+  resetKey?: string | number;
 }
 
 interface State {
@@ -26,6 +27,12 @@ export class ErrorBoundary extends Component<Props, State> {
       hasError: true,
       error,
     };
+  }
+
+  componentDidUpdate(prevProps: Props) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, error: null });
+    }
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {

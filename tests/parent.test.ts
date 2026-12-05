@@ -8,25 +8,42 @@ describe('Parent Portal & Academic Oversight Suite', () => {
   let teacherToken: string;
   let studentToken: string;
   let adminToken: string;
+  let unlinkedStudentId: string;
 
   before(async () => {
-    server = await startTestServer();
+    server = await startTestServer({ DATABASE_URL: '' });
 
     // Authenticate parent
-    const parentLogin = await server.login('parent.sharma', 'ParentPass#2025');
+    const parentLogin = await server.login('parent.demo', 'Parent@Nexus2026', 'parent');
     parentToken = parentLogin.token;
 
     // Authenticate teacher
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
 
     // Authenticate student
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
 
     // Authenticate admin
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
+
+    // Create an unlinked student for isolation checks
+    const unlRes = await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: `Par Unlinked Student ${Date.now()}`,
+        role: 'student',
+        classId: 'cls-10',
+        divisionId: 'div-10a',
+        rollNo: `PUNL-${Date.now().toString().slice(-4)}`,
+        password: 'Unlinked@Pass2026',
+      }),
+    });
+    assert.equal(unlRes.status, 201);
+    unlinkedStudentId = unlRes.body.user.id;
   });
 
   after(async () => {
@@ -38,20 +55,20 @@ describe('Parent Portal & Academic Oversight Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'parent.sharma', password: 'ParentPass#2025' }),
+      body: JSON.stringify({ identifier: 'parent.demo', password: 'Parent@Nexus2026', expectedRole: 'parent' }),
     });
 
     assert.equal(res.status, 200);
     assert.ok(res.body.token);
     assert.equal(res.body.user.role, 'parent');
-    assert.equal(res.body.user.name, 'Mr. Rajesh Sharma');
+    assert.ok(res.body.user.name);
   });
 
   test('PAR-2: Parent login with invalid password returns 401', async () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'parent.sharma', password: 'WrongPassword#999' }),
+      body: JSON.stringify({ identifier: 'parent.demo', password: 'WrongPassword#999', expectedRole: 'parent' }),
     });
 
     assert.equal(res.status, 401);
@@ -87,8 +104,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
     assert.ok(res.body.children.length >= 1);
 
     const childIds = res.body.children.map((c: any) => c.id);
-    assert.ok(childIds.includes('usr-stud-1'), 'Linked child usr-stud-1 (Aarav Sharma) must be present');
-    assert.ok(!childIds.includes('usr-stud-2'), 'Unlinked child usr-stud-2 (Rohan Patel) must NOT be present');
+    assert.ok(childIds.includes('usr-student-demo'), 'Linked child usr-student-demo must be present');
+    assert.ok(!childIds.includes(unlinkedStudentId), 'Unlinked child must NOT be present');
   });
 
   test('PAR-7: Linked children records contain resolved class and division names', async () => {
@@ -97,27 +114,27 @@ describe('Parent Portal & Academic Oversight Suite', () => {
     });
 
     assert.equal(res.status, 200);
-    const aarav = res.body.children.find((c: any) => c.id === 'usr-stud-1');
+    const aarav = res.body.children.find((c: any) => c.id === 'usr-student-demo');
     assert.ok(aarav);
-    assert.equal(aarav.name, 'Aarav Sharma');
+    assert.ok(aarav.name);
     assert.ok(aarav.className, 'Class name must be resolved');
     assert.ok(aarav.divisionName, 'Division name must be resolved');
   });
 
   // --- 3. Academic Details & Cross-Child Access Protection ---
   test('PAR-8: Parent can fetch academic details for their linked child', async () => {
-    const res = await server.request('/api/parent/children/usr-stud-1/details', {
+    const res = await server.request('/api/parent/children/usr-student-demo/details', {
       headers: server.authHeaders(parentToken),
     });
 
     assert.equal(res.status, 200);
     assert.ok(res.body.student);
-    assert.equal(res.body.student.id, 'usr-stud-1');
+    assert.equal(res.body.student.id, 'usr-student-demo');
     assert.ok(Array.isArray(res.body.submissions));
   });
 
   test('PAR-9: Parent cannot access details of an unlinked student (403)', async () => {
-    const res = await server.request('/api/parent/children/usr-stud-2/details', {
+    const res = await server.request(`/api/parent/children/${unlinkedStudentId}/details`, {
       headers: server.authHeaders(parentToken),
     });
 
@@ -135,7 +152,7 @@ describe('Parent Portal & Academic Oversight Suite', () => {
 
   // --- 4. Recipient Discovery & Management Exclusion Policy ---
   test('PAR-11: Parent can fetch assigned subject teacher recipients for their child', async () => {
-    const res = await server.request('/api/parent/recipients?studentId=usr-stud-1', {
+    const res = await server.request('/api/parent/recipients?studentId=usr-student-demo', {
       headers: server.authHeaders(parentToken),
     });
 
@@ -150,7 +167,7 @@ describe('Parent Portal & Academic Oversight Suite', () => {
   });
 
   test('PAR-12: Recipient list strictly excludes management/superadmin per institutional policy', async () => {
-    const res = await server.request('/api/parent/recipients?studentId=usr-stud-1', {
+    const res = await server.request('/api/parent/recipients?studentId=usr-student-demo', {
       headers: server.authHeaders(parentToken),
     });
 
@@ -165,8 +182,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-2', // unlinked student
-        recipientId: 'usr-teach-1',
+        studentId: unlinkedStudentId, // unlinked student
+        recipientId: 'usr-teacher-demo',
         subject: 'Unauthorized Inquiry',
         message: 'Trying to inquire about someone else\'s child',
       }),
@@ -180,8 +197,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: '',
         message: '',
       }),
@@ -199,8 +216,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: uniqueSubject,
         category: 'Grading / Score Discrepancy',
         message: uniqueMessage,
@@ -216,8 +233,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: uniqueSubject,
         category: 'Grading / Score Discrepancy',
         message: uniqueMessage,
@@ -240,8 +257,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: 'Status Restriction Test',
         message: 'Testing parent cannot resolve their own ticket',
       }),
@@ -271,8 +288,8 @@ describe('Parent Portal & Academic Oversight Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: 'Term Assessment Review',
         message: 'Could you please provide feedback on mathematics performance?',
       }),

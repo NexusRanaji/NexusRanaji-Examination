@@ -13,6 +13,15 @@ import {
 } from 'lucide-react';
 import { MathRenderer } from '../common/MathRenderer';
 import { apiClient } from '../../lib/apiClient';
+import {
+  gradeQuestionResponse,
+  isMultiSelectType,
+  isObjectiveQuestionType,
+  normalizeQuestionType,
+  safeOptionsArray,
+  QUESTION_TYPE_LABELS,
+} from '../../lib/questionTypes';
+import { formatExamDateTime } from '../../lib/dateTime';
 
 interface ExamReviewModalProps {
   isOpen: boolean;
@@ -38,7 +47,9 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
       try {
         setLoading(true);
         setError(null);
-        const res = await apiClient.get(`/api/exams/${examId}/review`);
+        setReviewData(null);
+        const query = studentId ? `?studentId=${encodeURIComponent(studentId)}` : '';
+        const res = await apiClient.get(`/api/exams/${examId}/review${query}`);
 
         if (!res.ok) {
           throw new Error(res.data?.error || 'Failed to fetch review');
@@ -115,7 +126,7 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
                 </p>
                 {reviewData.windowClosesAt && (
                   <p className="text-[11px] text-amber-700 dark:text-amber-300/90 font-mono mt-3">
-                    Scheduled Window Close: {new Date(reviewData.windowClosesAt).toLocaleString()}
+                    Scheduled Window Close: {formatExamDateTime(reviewData.windowClosesAt)}
                   </p>
                 )}
               </div>
@@ -159,11 +170,17 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
                     </p>
                   </div>
                   <span className={`px-3 py-1 rounded-full text-xs font-bold uppercase ${
-                    reviewData.submission?.passed
+                    reviewData.submission?.evaluationStatus === 'pending_manual'
+                      ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/40'
+                      : reviewData.submission?.passed
                       ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border border-emerald-500/40'
                       : 'bg-rose-500/20 text-rose-800 dark:text-rose-300 border border-rose-500/40'
                   }`}>
-                    {reviewData.submission?.passed ? 'Passed' : 'Needs Improvement'}
+                    {reviewData.submission?.evaluationStatus === 'pending_manual'
+                      ? 'Pending Manual Evaluation'
+                      : reviewData.submission?.passed
+                      ? 'Passed'
+                      : 'Needs Improvement'}
                   </span>
                 </div>
               </div>
@@ -173,18 +190,21 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
                 {reviewData.questions?.map((q: any, qIdx: number) => {
                   const studentAns = q.studentAnswer;
                   const correctAns = q.correctAnswer;
-                  
-                  const isCorrect = q.type === 'multi'
-                    ? Array.isArray(studentAns) && Array.isArray(correctAns) &&
-                      studentAns.length === correctAns.length &&
-                      correctAns.every((v: any) => studentAns.includes(v))
-                    : studentAns === correctAns;
+                  const canonicalType = normalizeQuestionType(q.type, 'single');
+                  const normalizedOpts = safeOptionsArray(q.options);
+                  const isMulti = isMultiSelectType(q.type);
+                  const fallbackEval = gradeQuestionResponse(q, studentAns);
+                  const pendingManual = q.pendingManual ?? fallbackEval.pendingManual;
+                  const isCorrect = q.isCorrect !== undefined ? q.isCorrect : fallbackEval.isCorrect;
+                  const awardedPts = q.awardedPoints !== undefined ? q.awardedPoints : fallbackEval.awardedPoints;
 
                   return (
                     <div
                       key={q.id || qIdx}
                       className={`p-5 rounded-2xl border space-y-3.5 ${
-                        isCorrect
+                        pendingManual
+                          ? 'bg-slate-50 dark:bg-slate-950/70 border-amber-500/40'
+                          : isCorrect
                           ? 'bg-slate-50 dark:bg-slate-950/70 border-emerald-500/30'
                           : 'bg-slate-50 dark:bg-slate-950/70 border-rose-500/30'
                       }`}
@@ -192,27 +212,40 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
                       <div className="flex items-start justify-between gap-3">
                         <div className="flex items-center gap-2">
                           <span className={`w-6 h-6 rounded-md font-mono text-xs font-bold flex items-center justify-center ${
-                            isCorrect ? 'bg-emerald-500 text-slate-950' : 'bg-rose-500 text-white'
+                            pendingManual
+                              ? 'bg-amber-500 text-slate-950'
+                              : isCorrect
+                              ? 'bg-emerald-500 text-slate-950'
+                              : 'bg-rose-500 text-white'
                           }`}>
                             {qIdx + 1}
                           </span>
                           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
-                            {q.type.toUpperCase()} • {q.points} Marks
+                            {(canonicalType && QUESTION_TYPE_LABELS[canonicalType]) || String(q.type || '').toUpperCase()} • {q.points} Marks
                           </span>
                         </div>
 
                         <span className={`text-xs font-bold flex items-center gap-1 ${
-                          isCorrect ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                          pendingManual
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : isCorrect
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-rose-600 dark:text-rose-400'
                         }`}>
-                          {isCorrect ? (
+                          {pendingManual ? (
+                            <>
+                              <Clock className="w-4 h-4" />
+                              Pending Manual Review (0/{q.points})
+                            </>
+                          ) : isCorrect ? (
                             <>
                               <CheckCircle2 className="w-4 h-4" />
-                              Correct (+{q.points})
+                              Evaluated (+{awardedPts}/{q.points})
                             </>
                           ) : (
                             <>
                               <XCircle className="w-4 h-4" />
-                              Incorrect (0/{q.points})
+                              Incorrect ({awardedPts}/{q.points})
                             </>
                           )}
                         </span>
@@ -230,47 +263,77 @@ export const ExamReviewModal: React.FC<ExamReviewModalProps> = ({
                         />
                       )}
 
-                      {/* Options */}
-                      <div className="space-y-2 pt-1">
-                        {q.options?.map((opt: any) => {
-                          const isKey = q.type === 'multi'
-                            ? Array.isArray(correctAns) && correctAns.includes(opt.id)
-                            : correctAns === opt.id;
-                          
-                          const isStudentChoice = q.type === 'multi'
-                            ? Array.isArray(studentAns) && studentAns.includes(opt.id)
-                            : studentAns === opt.id;
+                      {/* Objective Options OR Non-Objective Student/Key Breakdown */}
+                      {isObjectiveQuestionType(canonicalType) && normalizedOpts.length > 0 ? (
+                        <div className="space-y-2 pt-1">
+                          {normalizedOpts.map((opt) => {
+                            const isKey = isMulti
+                              ? Array.isArray(correctAns) && correctAns.map((v: any) => String(v).trim().toLowerCase()).includes(opt.id.toLowerCase())
+                              : String(correctAns ?? '').trim().toLowerCase() === opt.id.toLowerCase();
 
-                          return (
-                            <div
-                              key={opt.id}
-                              className={`p-3 rounded-xl text-xs font-medium border flex items-center justify-between gap-2 ${
-                                isKey
-                                  ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-900 dark:text-emerald-200 font-semibold'
-                                  : isStudentChoice
-                                  ? 'bg-rose-500/15 border-rose-500/50 text-rose-900 dark:text-rose-300'
-                                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-400'
-                              }`}
-                            >
-                              <div className="flex-1 min-w-0">
-                                <MathRenderer content={opt.text} inline />
+                            const isStudentChoice = isMulti
+                              ? Array.isArray(studentAns) && studentAns.map((v: any) => String(v).trim().toLowerCase()).includes(opt.id.toLowerCase())
+                              : String(studentAns ?? '').trim().toLowerCase() === opt.id.toLowerCase();
+
+                            return (
+                              <div
+                                key={opt.id}
+                                className={`p-3 rounded-xl text-xs font-medium border flex items-center justify-between gap-2 ${
+                                  isKey
+                                    ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-900 dark:text-emerald-200 font-semibold'
+                                    : isStudentChoice
+                                    ? 'bg-rose-500/15 border-rose-500/50 text-rose-900 dark:text-rose-300'
+                                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-400'
+                                }`}
+                              >
+                                <div className="flex-1 min-w-0">
+                                  <MathRenderer content={opt.text} inline />
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {isStudentChoice && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-300">
+                                      Your Answer
+                                    </span>
+                                  )}
+                                  {isKey && (
+                                    <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500 text-slate-950 font-bold">
+                                      Correct Key
+                                    </span>
+                                  )}
+                                </div>
                               </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                {isStudentChoice && (
-                                  <span className="text-[10px] px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-300">
-                                    Your Answer
-                                  </span>
-                                )}
-                                {isKey && (
-                                  <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500 text-slate-950 font-bold">
-                                    Correct Key
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
+                          <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                            <span className="text-[10px] font-bold uppercase text-slate-400 block mb-1">Student Response</span>
+                            <p className="font-mono text-slate-900 dark:text-slate-100 whitespace-pre-wrap break-words">
+                              {studentAns !== undefined && studentAns !== null && String(studentAns).trim() !== ''
+                                ? String(studentAns)
+                                : 'No response submitted'}
+                            </p>
+                          </div>
+                          <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30">
+                            <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400 block mb-1">
+                              {canonicalType === 'subjective' ? 'Model Rubric / Reference' : 'Expected Answer'}
+                            </span>
+                            <p className="font-mono text-emerald-900 dark:text-emerald-200 whitespace-pre-wrap break-words">
+                              {correctAns !== undefined && correctAns !== null && String(correctAns).trim() !== ''
+                                ? String(correctAns)
+                                : 'Evaluated by faculty rubric'}
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      {q.teacherFeedback && (
+                        <div className="p-3 rounded-xl bg-blue-500/10 border border-blue-500/30 text-xs text-blue-900 dark:text-blue-200">
+                          <strong className="block text-[10px] uppercase mb-0.5">Teacher Feedback</strong>
+                          <span>{q.teacherFeedback}</span>
+                        </div>
+                      )}
 
                       {/* Teacher Explanation */}
                       {q.explanation && (

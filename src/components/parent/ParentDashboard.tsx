@@ -41,6 +41,7 @@ import { ExamReviewModal } from '../student/ExamReviewModal';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
+import { formatExamDateTime } from '../../lib/dateTime';
 
 const PARENT_TABS: ('home' | 'overview' | 'submissions' | 'materials' | 'helpdesk' | 'notices')[] = [
   'home',
@@ -136,7 +137,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
   };
 
   // Fetch Parent Ward / Children Profiles & Materials
-  const fetchParentData = async () => {
+  const fetchParentData = async (resetChild = false) => {
     try {
       setLoading(true);
       setLoadError(null);
@@ -147,21 +148,24 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
       ]);
 
       if (cRes.ok && cRes.data) {
-        setChildren(cRes.data.children || []);
-        if (cRes.data.children?.length > 0) {
-          const targetId = selectedChildId || cRes.data.children[0].id;
+        const nextChildren = Array.isArray(cRes.data.children) ? cRes.data.children : [];
+        setChildren(nextChildren);
+        if (nextChildren.length > 0) {
+          const targetId = resetChild ? nextChildren[0].id : (selectedChildId || nextChildren[0].id);
           setSelectedChildId(targetId);
           fetchChildDetails(targetId);
           fetchRecipients(targetId);
         }
+      } else {
+        setLoadError(cRes.data?.error || 'Failed to load linked student records.');
       }
 
       if (tRes.ok && tRes.data) {
-        setTickets(tRes.data.tickets || []);
+        setTickets(Array.isArray(tRes.data.tickets) ? tRes.data.tickets : []);
       }
 
       if (mRes.ok && mRes.data) {
-        setMaterials(mRes.data.materials || []);
+        setMaterials(Array.isArray(mRes.data.materials) ? mRes.data.materials : []);
       }
     } catch (err: any) {
       console.error('Failed to load parent dashboard:', err);
@@ -176,17 +180,28 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
       const res = await apiClient.get(`/api/parent/children/${childId}/details`);
       if (res.ok && res.data) {
         setChildData(res.data);
+      } else {
+        setLoadError(res.data?.error || 'Failed to load student academic details.');
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to load child details:', err);
+      setLoadError(err?.message || 'Network error while loading student academic details.');
     }
   };
 
   useEffect(() => {
-    fetchParentData();
+    setSelectedChildId('');
+    setChildData(null);
+    setReviewExamId(null);
+    setChildren([]);
+    setTickets([]);
+    setRecipients([]);
+    fetchParentData(true);
   }, [currentUser.id]);
 
   const handleSelectChild = (childId: string) => {
+    setReviewExamId(null);
+    setChildData(null);
     setSelectedChildId(childId);
     fetchChildDetails(childId);
     fetchRecipients(childId);
@@ -331,7 +346,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
           </div>
           <button
             type="button"
-            onClick={fetchParentData}
+            onClick={() => fetchParentData(false)}
             className="flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
           >
             <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -742,13 +757,15 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
                           {sub.subjectName}
                         </span>
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full uppercase ${
-                          sub.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border border-rose-500/30'
+                          sub.evaluationStatus === 'pending_manual'
+                            ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30'
+                            : sub.passed ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30' : 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border border-rose-500/30'
                         }`}>
-                          {sub.passed ? 'Passed' : 'Needs Improvement'}
+                          {sub.evaluationStatus === 'pending_manual' ? 'Pending Eval' : sub.passed ? 'Passed' : 'Needs Improvement'}
                         </span>
                       </div>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Date: {new Date(sub.submittedAt).toLocaleDateString()} at {new Date(sub.submittedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        {formatExamDateTime(sub.submittedAt)}
                       </span>
                     </div>
 
@@ -818,8 +835,8 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
         const filteredMaterials = materials.filter((m) => {
           const matchQuery =
             !materialSearch ||
-            m.title.toLowerCase().includes(materialSearch.toLowerCase()) ||
-            m.subjectName.toLowerCase().includes(materialSearch.toLowerCase()) ||
+            (m.title || '').toLowerCase().includes(materialSearch.toLowerCase()) ||
+            (m.subjectName || '').toLowerCase().includes(materialSearch.toLowerCase()) ||
             (m.description && m.description.toLowerCase().includes(materialSearch.toLowerCase()));
           const matchSubj = selectedMaterialSubject === 'all' || m.subjectName === selectedMaterialSubject;
           return matchQuery && matchSubj;
@@ -897,7 +914,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
                     <div className="text-xs text-slate-600 dark:text-slate-400 line-clamp-2">
                       <MathRenderer content={mat.description} inline />
                     </div>
-                    <p className="text-[11px] text-slate-500">Instructor: {mat.teacherName}</p>
+                    <p className="text-[11px] text-slate-500">Instructor: {mat.teacherName || 'Not specified'}</p>
                   </div>
 
                   <div className="pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between">

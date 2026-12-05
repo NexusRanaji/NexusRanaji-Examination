@@ -52,6 +52,7 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
     () => divisions.find((d) => d.classId === (classes[0]?.id || ''))?.id || ''
   );
   const [rollNo, setRollNo] = useState('');
+  const [parentId, setParentId] = useState('');
   const [parentName, setParentName] = useState('');
   const [parentPhone, setParentPhone] = useState('');
 
@@ -71,6 +72,13 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
     rollNo?: string;
     employeeId?: string;
     className?: string;
+    parent?: {
+      name: string;
+      username?: string;
+      phone?: string;
+      temporaryPassword?: string;
+      isNew: boolean;
+    };
   } | null>(null);
   const [copiedItem, setCopiedItem] = useState<string | null>(null);
 
@@ -84,9 +92,8 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
     setDivisionId(firstDiv?.id || '');
   }, [classId, divisions]);
 
-  // Deduplicate existing parents list (kept for prop compatibility — not used for display)
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const _uniqueParents = Array.from(new Map(existingParents.map((p) => [p.id, p])).values());
+  // Deduplicate existing parents list
+  const uniqueParents = Array.from(new Map(existingParents.map((p) => [p.id, p])).values());
 
   const generateAutoCredentials = () => {
     if (!name.trim()) return;
@@ -133,6 +140,13 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
         setStatusMessage({ type: 'error', text: 'Roll Number * is compulsory for students.' });
         return;
       }
+      if (!parentId && ((parentName.trim() && !parentPhone.trim()) || (!parentName.trim() && parentPhone.trim()))) {
+        setStatusMessage({
+          type: 'error',
+          text: 'Please provide both Parent / Guardian Name and Parent Mobile Number, or leave both empty.',
+        });
+        return;
+      }
     } else if (role === 'teacher' || role === 'superadmin') {
       if (!employeeId.trim()) {
         setStatusMessage({ type: 'error', text: 'Employee / Faculty ID * is compulsory.' });
@@ -156,8 +170,12 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
         payload.classId = classId;
         payload.divisionId = divisionId || (classDivisions[0]?.id || '');
         payload.rollNo = rollNo || `NRES-${Math.floor(100 + Math.random() * 900)}`;
-        payload.parentName = parentName.trim();
-        payload.parentPhone = parentPhone.trim();
+        if (parentId) {
+          payload.parentId = parentId;
+        } else if (parentName.trim() || parentPhone.trim()) {
+          payload.parentName = parentName.trim();
+          payload.parentPhone = parentPhone.trim();
+        }
       } else if (role === 'teacher' || role === 'superadmin') {
         payload.employeeId = employeeId || `NRES-${role === 'superadmin' ? 'ADM' : 'FAC'}-${Math.floor(100 + Math.random() * 900)}`;
       }
@@ -168,7 +186,7 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
         throw new Error(data?.error || 'Failed to create credential');
       }
 
-      const clearPassword = password.trim() || data.temporaryPassword || data.rawPassword || 'Nres@2025';
+      const clearPassword = password.trim() || data.temporaryPassword || '';
       const createdObj = {
         name: data.user.name,
         role: data.user.role,
@@ -179,11 +197,23 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
         rollNo: data.user.rollNo || rollNo.trim(),
         employeeId: data.user.employeeId || employeeId.trim(),
         className: classes.find((c) => c.id === (data.user.classId || classId))?.name,
+        parent: data.parent
+          ? {
+              name: data.parent.name,
+              username: data.parent.username,
+              phone: data.parent.phone,
+              temporaryPassword: data.parentTemporaryPassword,
+              isNew: Boolean(data.parentTemporaryPassword),
+            }
+          : undefined,
       };
       setCreatedCredential(createdObj);
 
-      // Immediately update UI list
+      // Immediately update UI list (and add auto-created parent if provisioned)
       onCredentialCreated(data.user);
+      if (data.parent && data.parentTemporaryPassword) {
+        onCredentialCreated(data.parent);
+      }
 
       setStatusMessage({
         type: 'success',
@@ -196,6 +226,7 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
       setEmail('');
       setUsername('');
       setPassword('');
+      setParentId('');
       setParentName('');
       setParentPhone('');
       setRollNo('');
@@ -454,32 +485,59 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Parent / Guardian Name
-                  </label>
-                  <input
-                    type="text"
-                    value={parentName}
-                    onChange={(e) => setParentName(e.target.value)}
-                    placeholder="e.g. Mr. Rajesh Sharma"
-                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
-                    Parent Mobile Number
-                  </label>
-                  <input
-                    type="tel"
-                    value={parentPhone}
-                    onChange={(e) => setParentPhone(e.target.value)}
-                    placeholder="e.g. 9820111000"
-                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none"
-                  />
-                </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Link Existing Parent / Guardian Account
+                </label>
+                <select
+                  value={parentId}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setParentId(val);
+                    if (val) {
+                      setParentName('');
+                      setParentPhone('');
+                    }
+                  }}
+                  className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                >
+                  <option value="">Create / Find by Parent Name &amp; Mobile (or link later)</option>
+                  {uniqueParents.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.phone || p.username || p.email})
+                    </option>
+                  ))}
+                </select>
               </div>
+
+              {!parentId && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Parent / Guardian Name
+                    </label>
+                    <input
+                      type="text"
+                      value={parentName}
+                      onChange={(e) => setParentName(e.target.value)}
+                      placeholder="e.g. Mr. Rajesh Sharma"
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                      Parent Mobile Number
+                    </label>
+                    <input
+                      type="tel"
+                      value={parentPhone}
+                      onChange={(e) => setParentPhone(e.target.value)}
+                      placeholder="e.g. 9820111000"
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 dark:text-slate-200 outline-none"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -642,11 +700,62 @@ export const CredentialGeneratorForm: React.FC<CredentialGeneratorFormProps> = (
               </div>
             </div>
 
+            {createdCredential.parent && (
+              <div className="bg-blue-50/70 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-800/60 rounded-2xl p-4 space-y-2.5 text-xs">
+                <div className="flex justify-between items-center">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                    {createdCredential.parent.isNew ? 'New Parent Account Provisioned' : 'Linked Existing Parent'}
+                  </span>
+                  <span className="font-bold text-slate-900 dark:text-slate-100">{createdCredential.parent.name}</span>
+                </div>
+                {createdCredential.parent.username && (
+                  <div className="flex justify-between items-center pt-2 border-t border-blue-200/70 dark:border-blue-800/40">
+                    <span className="text-slate-500 dark:text-slate-400">Parent Username:</span>
+                    <span className="font-mono font-bold text-slate-900 dark:text-slate-100 select-all">
+                      {createdCredential.parent.username}
+                    </span>
+                  </div>
+                )}
+                {createdCredential.parent.temporaryPassword && (
+                  <div className="flex justify-between items-center">
+                    <div>
+                      <span className="text-slate-500 dark:text-slate-400 block">One-Time Parent Password:</span>
+                      <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 select-all">
+                        {createdCredential.parent.temporaryPassword}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard.writeText(createdCredential.parent?.temporaryPassword || '');
+                        setCopiedItem('parent-password');
+                        setTimeout(() => setCopiedItem(null), 2000);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      {copiedItem === 'parent-password' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedItem === 'parent-password' ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
+                )}
+                {!createdCredential.parent.isNew && (
+                  <p className="text-[11px] text-blue-700/80 dark:text-blue-300/80">
+                    Existing guardian account linked without altering its current password.
+                  </p>
+                )}
+              </div>
+            )}
+
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => {
-                  const slip = `NEXUS RANAJI ENGLISH SCHOOL - CREDENTIAL SLIP\nName: ${createdCredential.name}\nRole: ${createdCredential.role.toUpperCase()}\n${createdCredential.rollNo ? `Roll No: ${createdCredential.rollNo}\n` : ''}Login Username: ${createdCredential.username}\nPassword: ${createdCredential.password}\nPortal: https://nexusrana.edu/login`;
+                  const parentBlock = createdCredential.parent
+                    ? createdCredential.parent.temporaryPassword
+                      ? `\n\n--- New Parent / Guardian Account ---\nParent Name: ${createdCredential.parent.name}\nParent Username: ${createdCredential.parent.username || 'N/A'}\nParent Temporary Password: ${createdCredential.parent.temporaryPassword}`
+                      : `\n\nLinked Parent: ${createdCredential.parent.name} (${createdCredential.parent.username || createdCredential.parent.phone || 'Existing account'})`
+                    : '';
+                  const slip = `NEXUS RANAJI ENGLISH SCHOOL - CREDENTIAL SLIP\nName: ${createdCredential.name}\nRole: ${createdCredential.role.toUpperCase()}\n${createdCredential.rollNo ? `Roll No: ${createdCredential.rollNo}\n` : ''}Login Username: ${createdCredential.username}\nPassword: ${createdCredential.password}${parentBlock}\nPortal: https://nexusrana.edu/login`;
                   navigator.clipboard.writeText(slip);
                   setCopiedItem('all');
                   setTimeout(() => setCopiedItem(null), 2000);

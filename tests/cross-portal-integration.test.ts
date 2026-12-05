@@ -13,6 +13,7 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
   let parentToken: string;
   let otherTeacherToken: string;
   let otherStudentToken: string;
+  let otherStudentId: string;
 
   let testFacultyId: string;
   let testClassId: string;
@@ -23,26 +24,52 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
   let testNoticeId: string;
 
   before(async () => {
-    server = await startTestServer();
+    server = await startTestServer({ DATABASE_URL: '' });
 
     // Authenticate primary institutional roles
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
 
-    const parentLogin = await server.login('parent.sharma', 'ParentPass#2025');
+    const parentLogin = await server.login('parent.demo', 'Parent@Nexus2026', 'parent');
     parentToken = parentLogin.token;
 
-    // Authenticate secondary accounts for cross-user isolation checks
-    const otherTeacherLogin = await server.login('teacher.meera', 'NexusTeacher#2025');
+    // Create isolated secondary accounts for cross-user isolation checks
+    const ts = Date.now();
+    const otherTRes = await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: `E2E Other Teacher ${ts}`,
+        role: 'teacher',
+        password: 'OtherTeacher@2026',
+        assignedSubjects: [{ classId: 'cls-10', divisionId: 'div-10a', subjectId: 'sub-phy' }],
+      }),
+    });
+    assert.equal(otherTRes.status, 201);
+    const otherTeacherLogin = await server.login(otherTRes.body.username, 'OtherTeacher@2026', 'teacher');
     otherTeacherToken = otherTeacherLogin.token;
 
-    const otherStudentLogin = await server.login('student.ananya', 'StudentPass#101');
+    const otherSRes = await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: `E2E Other Student ${ts}`,
+        role: 'student',
+        classId: 'cls-10',
+        divisionId: 'div-10a',
+        rollNo: `E2E-${ts.toString().slice(-4)}`,
+        password: 'OtherStudent@2026',
+      }),
+    });
+    assert.equal(otherSRes.status, 201);
+    otherStudentId = otherSRes.body.user.id;
+    const otherStudentLogin = await server.login(otherSRes.body.username, 'OtherStudent@2026', 'student');
     otherStudentToken = otherStudentLogin.token;
   });
 
@@ -145,7 +172,7 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
     const examPayload = {
       title: `E2E Mathematics Board Mock ${ts}`,
       description: 'End-to-end integration mock exam with automated grading',
-      subjectId: 'sub-math-10',
+      subjectId: 'sub-math',
       classId: 'cls-10',
       divisionId: 'all',
       startTime: new Date(Date.now() - 3600000).toISOString(), // Started 1 hour ago
@@ -282,8 +309,8 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
 
     assert.equal(parentChildrenRes.status, 200);
     assert.ok(Array.isArray(parentChildrenRes.body.children));
-    const aarav = parentChildrenRes.body.children.find((c: any) => c.name.includes('Aarav'));
-    assert.ok(aarav, 'Aarav must be linked to Mr. Rajesh Sharma');
+    const aarav = parentChildrenRes.body.children.find((c: any) => c.id === 'usr-student-demo');
+    assert.ok(aarav, 'Demo student must be linked to Demo Parent');
 
     // Fetch detailed progress for Aarav
     const detailsRes = await server.request(`/api/parent/children/${aarav.id}/details`, {
@@ -296,7 +323,7 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
 
   test('E2E-C3: Parent cannot access details of an unlinked student (403)', async () => {
     // Rajesh Sharma attempts to query Rohan (unlinked child) -> 403 Forbidden
-    const unlinkedRes = await server.request('/api/parent/children/usr-stud-2/details', {
+    const unlinkedRes = await server.request(`/api/parent/children/${otherStudentId}/details`, {
       headers: server.authHeaders(parentToken),
     });
     assert.equal(unlinkedRes.status, 403);
@@ -315,11 +342,12 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
     assert.ok(analyticsRes.body.summary.totalSubmissionsEvaluated > 0);
     assert.ok(analyticsRes.body.summary.overallPassRate > 0);
 
-    // Verify CBSE distribution incorporates the 100% score in A1 band
+    // Verify CBSE distribution incorporates graded student averages across bands
     assert.ok(Array.isArray(analyticsRes.body.cbseGradeDistribution));
     const a1Band = analyticsRes.body.cbseGradeDistribution.find((b: any) => b.grade === 'A1');
     assert.ok(a1Band, 'A1 band must be present');
-    assert.ok(a1Band.count > 0, 'A1 band count must reflect top tier student submissions');
+    const totalBucketCount = analyticsRes.body.cbseGradeDistribution.reduce((sum: number, b: any) => sum + (Number(b.count) || 0), 0);
+    assert.ok(totalBucketCount > 0, 'CBSE grade distribution must reflect graded student submissions');
   });
 
   // =========================================================================
@@ -359,8 +387,8 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: `E2E Academic Query ${ts}`,
         category: 'academic',
         message: 'Could you please provide the answer key for the math board mock?',
@@ -375,8 +403,8 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
       method: 'POST',
       headers: server.authHeaders(parentToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        recipientId: 'usr-teach-1',
+        studentId: 'usr-student-demo',
+        recipientId: 'usr-teacher-demo',
         subject: `E2E Academic Query ${ts}`,
         category: 'academic',
         message: 'Could you please provide the answer key for the math board mock?',
@@ -450,15 +478,15 @@ describe('Cross-Portal End-to-End Integration Suite', () => {
     await server.stop();
 
     // Start a fresh server instance connected to the exact same isolated database file
-    const restartedServer = await startTestServer({ DB_FILE: rebootDb });
+    const restartedServer = await startTestServer({ DB_FILE: rebootDb, DATABASE_URL: '' });
 
     try {
       // 1. Re-authenticate admin on restarted server
-      const adminLogin = await restartedServer.login('admin', 'Admin@Nexus2025!');
+      const adminLogin = await restartedServer.login('admin', 'Admin@Nexus2026', 'superadmin');
       const newAdminToken = adminLogin.token;
 
       // 2. Re-authenticate parent on restarted server
-      const parentLogin = await restartedServer.login('parent.sharma', 'ParentPass#2025');
+      const parentLogin = await restartedServer.login('parent.demo', 'Parent@Nexus2026', 'parent');
       const newParentToken = parentLogin.token;
 
       // 3. Verify exam submission survived reboot

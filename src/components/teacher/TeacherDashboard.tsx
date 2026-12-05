@@ -57,6 +57,7 @@ import { AIQuizGeneratorModal } from './AIQuizGeneratorModal';
 import { StudentProgressChart } from '../analytics/StudentProgressChart';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
 import { BulkQuestionUploadModal } from './BulkQuestionUploadModal';
+import { formatExamTime } from '../../lib/dateTime';
 
 interface TeacherDashboardProps {
   currentUser: UserCredential;
@@ -160,7 +161,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       const [exRes, qbRes, matRes, subRes, tktRes, clsRes] = results;
 
       if (exRes.status === 'fulfilled' && exRes.value.ok && exRes.value.data) {
-        setExams(exRes.value.data.exams || []);
+        setExams(Array.isArray(exRes.value.data.exams) ? exRes.value.data.exams : []);
+      } else {
+        setLoadError(
+          (exRes.status === 'fulfilled' ? exRes.value.data?.error : undefined) ||
+          'Failed to load faculty examinations. Please try refreshing.'
+        );
       }
       if (qbRes.status === 'fulfilled' && qbRes.value.ok && qbRes.value.data) {
         setQuestionBank(qbRes.value.data.questions || []);
@@ -465,8 +471,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
       endTime: new Date(Date.now() + 86400000 * 7).toISOString(),
       status: quizData.asDraft ? 'draft' : 'published',
       questions: quizData.questions,
-      totalMarks: quizData.questions.reduce((acc, q) => acc + (q.marks || 1), 0),
-      passingMarks: Math.ceil(quizData.questions.length * 0.4),
+      totalMarks: quizData.questions.reduce((acc, q) => acc + (Number(q.points ?? q.marks ?? 4)), 0),
+      passingScore: 40,
       createdBy: currentUser.id,
       authorName: currentUser.name,
     };
@@ -976,7 +982,7 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
                       </div>
                       <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
                         <span>Window:</span>
-                        <span>{new Date(ex.startTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} &ndash; {new Date(ex.endTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        <span>{formatExamTime(ex.startTime)} &ndash; {formatExamTime(ex.endTime)}</span>
                       </div>
                     </div>
                   </div>

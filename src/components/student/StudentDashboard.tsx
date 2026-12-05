@@ -45,6 +45,7 @@ import { NoticeBoardWidget } from '../common/NoticeBoardWidget';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
+import { formatExamDateTime, formatExamTime } from '../../lib/dateTime';
 
 const STUDENT_TABS: ('home' | 'exams' | 'materials' | 'achievements' | 'chatbot' | 'notices')[] = [
   'home',
@@ -122,10 +123,12 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       ]);
 
       if (exRes.ok && exRes.data) {
-        setExams(exRes.data.exams || []);
+        setExams(Array.isArray(exRes.data.exams) ? exRes.data.exams : []);
+      } else {
+        setLoadError(exRes.data?.error || 'Could not load examination data. Please try refreshing.');
       }
       if (matRes.ok && matRes.data) {
-        setMaterials(matRes.data.materials || []);
+        setMaterials(Array.isArray(matRes.data.materials) ? matRes.data.materials : []);
       }
       if (profRes.ok && profRes.data) {
         setStudentProfile(profRes.data);
@@ -139,6 +142,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   };
 
   useEffect(() => {
+    setTakingExamId(null);
+    setReviewExamId(null);
+    setBriefingExam(null);
+    setExams([]);
+    setStudentProfile(null);
     fetchStudentData();
   }, [currentUser.id]);
 
@@ -275,7 +283,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 {currentUser.name}
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                {currentUser.className || 'Standard 10'} · {currentUser.divisionName || 'Division A'}
+                {studentProfile?.student?.className || currentUser.className || 'Class Unassigned'} · {studentProfile?.student?.divisionName || currentUser.divisionName || 'Division Unassigned'}
               </p>
             </div>
           </div>
@@ -631,7 +639,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                           <div>
                             <span className="text-[10px] text-slate-400 uppercase font-medium block">Closes At</span>
                             <span className="font-mono font-bold text-rose-600 dark:text-rose-400">
-                              {new Date(ex.endTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              {formatExamTime(ex.endTime)}
                             </span>
                           </div>
                         </div>
@@ -684,11 +692,17 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                               {ex.subjectName}
                             </span>
                             <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full uppercase ${
-                              subm?.passed
+                              subm?.evaluationStatus === 'pending_manual'
+                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
+                                : subm?.passed
                                 ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30'
                                 : 'bg-rose-500/15 text-rose-700 dark:text-rose-400 border border-rose-500/30'
                             }`}>
-                              {subm?.passed ? 'Passed' : 'Failed'}
+                              {subm?.evaluationStatus === 'pending_manual'
+                                ? 'Pending Eval'
+                                : subm?.passed
+                                ? 'Passed'
+                                : 'Failed'}
                             </span>
                           </div>
 
@@ -763,7 +777,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   <div key={ex.id} className="bg-white dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-2 opacity-90 shadow-xs">
                     <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
                       <span className="font-bold uppercase text-blue-600 dark:text-blue-400">{ex.subjectName}</span>
-                      <span>Opens: {new Date(ex.startTime).toLocaleString()}</span>
+                      <span>Opens: {formatExamDateTime(ex.startTime)}</span>
                     </div>
                     <h3 className="font-bold text-slate-800 dark:text-slate-200 text-sm">
                       <MathRenderer content={ex.title} inline />
@@ -784,8 +798,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         const filteredMaterials = materials.filter((m) => {
           const matchQuery =
             !materialSearch ||
-            m.title.toLowerCase().includes(materialSearch.toLowerCase()) ||
-            m.subjectName.toLowerCase().includes(materialSearch.toLowerCase()) ||
+            (m.title || '').toLowerCase().includes(materialSearch.toLowerCase()) ||
+            (m.subjectName || '').toLowerCase().includes(materialSearch.toLowerCase()) ||
             (m.description && m.description.toLowerCase().includes(materialSearch.toLowerCase()));
           const matchSubj = selectedMaterialSubject === 'all' || m.subjectName === selectedMaterialSubject;
           return matchQuery && matchSubj;
@@ -852,9 +866,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                       <FolderWithFileIcon
                         size="md"
                         variant={
-                          mat.subjectName.toLowerCase().includes('math') ? 'amber' :
-                          mat.subjectName.toLowerCase().includes('sci') ? 'emerald' :
-                          mat.subjectName.toLowerCase().includes('eng') ? 'blue' : 'indigo'
+                          (mat.subjectName || '').toLowerCase().includes('math') ? 'amber' :
+                          (mat.subjectName || '').toLowerCase().includes('sci') ? 'emerald' :
+                          (mat.subjectName || '').toLowerCase().includes('eng') ? 'blue' : 'indigo'
                         }
                       />
                       <div className="min-w-0 flex-1">

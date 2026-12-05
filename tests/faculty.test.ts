@@ -10,17 +10,28 @@ describe('Faculty Portal & Exam Workflow Suite', () => {
   let studentToken: string;
 
   before(async () => {
-    server = await startTestServer();
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    server = await startTestServer({ DATABASE_URL: '' });
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
 
-    const teacher2Login = await server.login('teacher.meera', 'NexusTeacher#2025');
-    teacher2Token = teacher2Login.token;
-
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const t2Res = await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: `Fac Peer Teacher ${Date.now()}`,
+        role: 'teacher',
+        password: 'Teacher2@Pass2026',
+        assignedSubjects: [{ classId: 'cls-10', divisionId: 'div-10a', subjectId: 'sub-phy' }],
+      }),
+    });
+    assert.equal(t2Res.status, 201);
+    const teacher2Login = await server.login(t2Res.body.username, 'Teacher2@Pass2026', 'teacher');
+    teacher2Token = teacher2Login.token;
+
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
   });
 
@@ -374,12 +385,47 @@ describe('Faculty Portal & Exam Workflow Suite', () => {
   });
 
   test('FAC-14: Teacher can authorize student exam reschedule', async () => {
+    const createRes = await server.request('/api/teacher/exams', {
+      method: 'POST',
+      headers: server.authHeaders(teacherToken),
+      body: JSON.stringify({
+        title: 'Reschedule Probe Exam',
+        subjectId: 'sub-phy',
+        classId: 'cls-10',
+        divisionId: 'all',
+        status: 'published',
+        durationMinutes: 30,
+        passingScore: 40,
+        startTime: new Date(Date.now() - 60_000).toISOString(),
+        endTime: new Date(Date.now() + 3_600_000).toISOString(),
+        questions: [
+          {
+            id: 'q-resch-1',
+            text: 'Sample',
+            type: 'single',
+            options: [{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }],
+            correctAnswer: 'a',
+            points: 10,
+          },
+        ],
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const examId = createRes.body.exam.id;
+
+    const subRes = await server.request(`/api/exams/${examId}/submit`, {
+      method: 'POST',
+      headers: server.authHeaders(studentToken),
+      body: JSON.stringify({ answers: { 'q-resch-1': 'a' }, timeSpentSeconds: 30 }),
+    });
+    assert.equal(subRes.status, 201);
+
     const res = await server.request('/api/teacher/reschedule', {
       method: 'POST',
       headers: server.authHeaders(teacherToken),
       body: JSON.stringify({
-        studentId: 'usr-stud-1',
-        examId: 'exam-cls10-phy1',
+        studentId: 'usr-student-demo',
+        examId,
         reason: 'Legitimate medical leave documented',
       }),
     });

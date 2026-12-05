@@ -145,6 +145,21 @@ export default function App() {
       }
 
       // 2. Server API fallback: respect user role and authentication boundaries
+      if (currentUser) {
+        // Always refresh own profile via /api/auth/me (works even when mustChangePassword is true)
+        const meRes = await apiClient.get('/api/auth/me');
+        if (meRes.ok && meRes.data?.user) {
+          setCurrentUser((prev) => (prev ? { ...prev, ...meRes.data.user } : meRes.data.user));
+          const tok = getAuthToken();
+          if (tok) {
+            setAuthSession(tok, meRes.data.user);
+          }
+          if (meRes.data.user.mustChangePassword) {
+            return;
+          }
+        }
+      }
+
       if (currentUser?.role === 'superadmin') {
         // Superadmin has permission to view full credentials directory
         const res = await apiClient.get('/api/admin/credentials');
@@ -159,13 +174,7 @@ export default function App() {
             }
           }
         }
-      } else if (currentUser) {
-        // Authenticated faculty/teacher, student, or parent: refresh their own profile via /api/auth/me
-        const res = await apiClient.get('/api/auth/me');
-        if (res.ok && res.data?.user) {
-          setCurrentUser((prev) => (prev ? { ...prev, ...res.data.user } : res.data.user));
-        }
-      } else {
+      } else if (!currentUser) {
         // Unauthenticated visitor on login page: load public demo directory safely without credentials
         const res = await apiClient.get('/api/auth/public-users', { skipAuth: true });
         if (res.ok && res.data) {
@@ -297,10 +306,12 @@ export default function App() {
       }
     } else if (currentUser.role === 'superadmin') {
       switch (activeTab) {
+        case 'exams': return 'Institutional Exam Management & Scheduling';
         case 'stats': return 'Institutional Analytics & School Reports';
         case 'academic': return 'Classes, Divisions & Curriculums';
         case 'credentials': return 'User Directory & Password Management';
         case 'audits': return 'Security Audits & Anti-Cheating Logs';
+        case 'tickets': return 'Support Tickets & Inquiries';
         case 'notices': return 'Notice Board Administration';
         default: return 'Directorate Super Administrator Workspace';
       }
@@ -395,7 +406,7 @@ export default function App() {
           {/* Dynamic Role Workspaces */}
           <main id="main-content" tabIndex={-1} className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 md:pb-8 focus:outline-none">
             {currentUser.role === 'superadmin' && (
-              <ErrorBoundary fallbackTitle="Admin Workspace Error">
+              <ErrorBoundary fallbackTitle="Admin Workspace Error" resetKey={`superadmin:${roleTabs.superadmin || ''}`}>
                 <Suspense fallback={<DashboardSkeleton roleName="Admin Portal" />}>
                   <AdminDashboard 
                     currentUser={currentUser} 
@@ -408,7 +419,7 @@ export default function App() {
             )}
 
             {currentUser.role === 'teacher' && (
-              <ErrorBoundary fallbackTitle="Faculty Workspace Error">
+              <ErrorBoundary fallbackTitle="Faculty Workspace Error" resetKey={`teacher:${roleTabs.teacher || ''}`}>
                 <Suspense fallback={<DashboardSkeleton roleName="Teacher Portal" />}>
                   <TeacherDashboard 
                     currentUser={currentUser} 
@@ -420,7 +431,7 @@ export default function App() {
             )}
 
             {currentUser.role === 'student' && (
-              <ErrorBoundary fallbackTitle="Student Workspace Error">
+              <ErrorBoundary fallbackTitle="Student Workspace Error" resetKey={`student:${roleTabs.student || ''}`}>
                 <Suspense fallback={<DashboardSkeleton roleName="Student Portal" />}>
                   <StudentDashboard
                     currentUser={currentUser}
@@ -433,7 +444,7 @@ export default function App() {
             )}
 
             {currentUser.role === 'parent' && (
-              <ErrorBoundary fallbackTitle="Parent Workspace Error">
+              <ErrorBoundary fallbackTitle="Parent Workspace Error" resetKey={`parent:${roleTabs.parent || ''}`}>
                 <Suspense fallback={<DashboardSkeleton roleName="Parent Portal" />}>
                   <ParentDashboard 
                     currentUser={currentUser} 
@@ -495,12 +506,13 @@ export default function App() {
             onLoginSuccess={handleLoginSuccess}
           />
 
-          {/* Profile-Initiated Password Change Modal */}
-          {currentUser && isChangePasswordOpen && (
+          {/* Profile-Initiated or Mandatory First-Login Password Change Modal */}
+          {currentUser && (isChangePasswordOpen || Boolean(currentUser.mustChangePassword)) && (
             <ChangePasswordModal
               user={currentUser}
-              isOpen={isChangePasswordOpen}
-              onClose={() => setIsChangePasswordOpen(false)}
+              isOpen={true}
+              isForced={Boolean(currentUser.mustChangePassword)}
+              onClose={currentUser.mustChangePassword ? undefined : () => setIsChangePasswordOpen(false)}
               onPasswordChanged={(updatedUser) => {
                 setCurrentUser(updatedUser);
                 const tok = getAuthToken();
@@ -508,6 +520,9 @@ export default function App() {
                   setAuthSession(tok, updatedUser);
                 }
                 setIsChangePasswordOpen(false);
+                if (updatedUser.role === 'superadmin') {
+                  fetchUsers();
+                }
               }}
             />
           )}

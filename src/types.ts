@@ -17,7 +17,6 @@ export interface UserCredential {
   createdAt?: string;
   bonusPoints?: number;
   password?: string;
-  rawPassword?: string;
   mustChangePassword?: boolean;
   avatarUrl?: string;
   isSuperAdmin?: boolean;

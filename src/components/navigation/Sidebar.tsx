@@ -58,10 +58,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       case 'superadmin':
         return [
           { id: 'home', label: 'Overview', icon: Home, badge: 'Live' },
+          { id: 'exams', label: 'Exams & Scheduling', icon: FileCheck2 },
           { id: 'stats', label: 'School Analytics', icon: BarChart3 },
           { id: 'academic', label: 'Classes & Divisions', icon: Layers },
           { id: 'credentials', label: 'User Directory', icon: KeyRound },
           { id: 'audits', label: 'Security & Audits', icon: ShieldCheck, badge: 'Malpractice' },
+          { id: 'tickets', label: 'Support Tickets', icon: HelpCircle },
           { id: 'notices', label: 'Notice Board Admin', icon: Bell },
         ];
       case 'teacher':

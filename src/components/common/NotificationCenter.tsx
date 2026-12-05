@@ -63,7 +63,6 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
           userId: currentUserId || undefined,
           role: currentUserRole || undefined,
         },
-        headers: currentUserId ? { 'x-user-id': currentUserId } : undefined,
       });
       if (res && res.ok && res.data) {
         if (Array.isArray(res.data.notifications) && res.data.notifications.length > 0) {
@@ -109,7 +108,6 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     try {
       await apiClient.request(`/api/notifications/${id}/read`, {
         method: 'PATCH',
-        headers: currentUserId ? { 'x-user-id': currentUserId } : undefined,
       });
     } catch (err) {
       console.warn('Failed to sync notification read state:', err);
@@ -125,8 +123,6 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
       await apiClient.post('/api/notifications/read-all', {
         userId: currentUserId,
         role: currentUserRole,
-      }, {
-        headers: currentUserId ? { 'x-user-id': currentUserId } : undefined,
       });
     } catch (err) {
       console.warn('Failed to sync mark all read:', err);

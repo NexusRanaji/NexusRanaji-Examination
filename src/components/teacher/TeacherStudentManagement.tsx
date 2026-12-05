@@ -42,6 +42,12 @@ interface NewlyCreatedCredentials {
   rollNo?: string;
   className?: string;
   linkedParentOrChild?: string;
+  newParentCredentials?: {
+    name: string;
+    username: string;
+    temporaryPassword: string;
+    phone?: string;
+  };
 }
 
 export const TeacherStudentManagement: React.FC<TeacherStudentManagementProps> = ({ currentUser }) => {
@@ -210,11 +216,22 @@ export const TeacherStudentManagement: React.FC<TeacherStudentManagementProps> =
         name: data.student.name,
         role: 'student',
         username: data.student.username,
-        password: data.student.password || data.student.rawPassword || studentCustomPassword.trim() || 'StudentPass#101',
+        password: data.temporaryPassword || studentCustomPassword.trim() || '',
         phone: data.student.phone,
         rollNo: data.student.rollNo,
         className: targetClass?.name,
-        linkedParentOrChild: data.parent?.name || (parentLinkMode === 'existing' ? 'Linked to existing parent' : undefined),
+        linkedParentOrChild: data.parent?.name
+          ? `Linked Parent: ${data.parent.name}`
+          : (parentLinkMode === 'existing' ? 'Linked to existing parent' : undefined),
+        newParentCredentials:
+          data.parent && data.parentTemporaryPassword
+            ? {
+                name: data.parent.name,
+                username: data.parent.username,
+                temporaryPassword: data.parentTemporaryPassword,
+                phone: data.parent.phone,
+              }
+            : undefined,
       });
 
       triggerToast('Student successfully registered and enrolled!');
@@ -269,7 +286,7 @@ export const TeacherStudentManagement: React.FC<TeacherStudentManagementProps> =
         name: data.parent.name,
         role: 'parent',
         username: data.parent.username,
-        password: data.parent.password,
+        password: data.temporaryPassword || parentCustomPassword.trim() || '',
         phone: data.parent.phone,
         linkedParentOrChild: `Wards: ${linkedNames}`,
       });
@@ -386,13 +403,22 @@ export const TeacherStudentManagement: React.FC<TeacherStudentManagementProps> =
   // Copy Credentials Helper
   const handleCopyCredentials = () => {
     if (!credentialDialog) return;
+    const parentSection = credentialDialog.newParentCredentials
+      ? `\n\n--- New Parent / Guardian Account (One-Time Temporary Password) ---
+Parent Name: ${credentialDialog.newParentCredentials.name}
+Parent Username: ${credentialDialog.newParentCredentials.username}
+Parent Temporary Password: ${credentialDialog.newParentCredentials.temporaryPassword}
+Parent Mobile: ${credentialDialog.newParentCredentials.phone || 'N/A'}`
+      : '';
+
     const text = `=== Nexus Ranaji English School Login Credentials ===
 Role: ${credentialDialog.role.toUpperCase()}
 Name: ${credentialDialog.name}
 ${credentialDialog.rollNo ? `Roll No: ${credentialDialog.rollNo}\n` : ''}${credentialDialog.className ? `Class: ${credentialDialog.className}\n` : ''}Login Username: ${credentialDialog.username}
 Password: ${credentialDialog.password || '(Current password)'}
 Registered Mobile: ${credentialDialog.phone || 'N/A'}
-${credentialDialog.linkedParentOrChild ? `${credentialDialog.linkedParentOrChild}\n` : ''}Portal Access: Log in via the Student/Parent portal tab.`;
+${credentialDialog.linkedParentOrChild ? `${credentialDialog.linkedParentOrChild}\n` : ''}${parentSection}
+Portal Access: Log in via the ${credentialDialog.newParentCredentials ? 'Student / Parent' : 'Student/Parent'} portal tab.`;
 
     navigator.clipboard.writeText(text);
     setHasCopied(true);
@@ -1696,12 +1722,50 @@ ${credentialDialog.linkedParentOrChild ? `${credentialDialog.linkedParentOrChild
                   <span className="font-mono text-slate-700 dark:text-slate-300">{credentialDialog.phone}</span>
                 </div>
               )}
-              {credentialDialog.linkedParentOrChild && (
+              {credentialDialog.linkedParentOrChild && !credentialDialog.newParentCredentials && (
                 <div className="pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                   {credentialDialog.linkedParentOrChild}
                 </div>
               )}
             </div>
+
+            {credentialDialog.newParentCredentials && (
+              <div className="bg-blue-50/70 dark:bg-blue-950/20 p-4 rounded-2xl border border-blue-200 dark:border-blue-800/60 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700 dark:text-blue-300">
+                    New Parent / Guardian Account
+                  </span>
+                  <span className="font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                    parent
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Parent Name:</span>
+                  <span className="font-bold text-slate-900 dark:text-slate-100">{credentialDialog.newParentCredentials.name}</span>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-blue-200/70 dark:border-blue-800/40">
+                  <span className="text-slate-500 dark:text-slate-400">Parent Username:</span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-slate-100 select-all">
+                    {credentialDialog.newParentCredentials.username}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Temporary Password:</span>
+                  <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400 select-all">
+                    {credentialDialog.newParentCredentials.temporaryPassword}
+                  </span>
+                </div>
+                {credentialDialog.newParentCredentials.phone && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Mobile:</span>
+                    <span className="font-mono text-slate-700 dark:text-slate-300">{credentialDialog.newParentCredentials.phone}</span>
+                  </div>
+                )}
+                <p className="text-[10px] text-blue-700/80 dark:text-blue-300/80 pt-1">
+                  One-time parent credential shown only at creation. Copy and share securely with the guardian.
+                </p>
+              </div>
+            )}
 
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Share these credentials with the student or parent. They can log in immediately from the login screen.

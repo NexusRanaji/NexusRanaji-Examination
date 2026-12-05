@@ -47,17 +47,18 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
 }) => {
   const [selectedFolder, setSelectedFolder] = useState<'all' | 'superadmin' | 'teacher' | 'student' | 'parent' | 'current'>('all');
   const [searchTerm, setSearchTerm] = useState('');
-  const [showAllPasswords, setShowAllPasswords] = useState(false);
-  const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
-  // Edit State - covering each and every detail
+  // Edit State - profile fields only (never prefills or mutates password)
   const [editingUser, setEditingUser] = useState<UserCredential | null>(null);
   const [editName, setEditName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('student');
   const [editUsername, setEditUsername] = useState('');
   const [editPassword, setEditPassword] = useState('');
   const [showEditPassword, setShowEditPassword] = useState(false);
+  const [isResettingPassword, setIsResettingPassword] = useState(false);
+  const [resetTempPassword, setResetTempPassword] = useState<string | null>(null);
+  const [resetError, setResetError] = useState('');
   const [editEmail, setEditEmail] = useState('');
   const [editPhone, setEditPhone] = useState('');
   const [editClassId, setEditClassId] = useState('');
@@ -122,28 +123,10 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
     return matchesFolder && matchesSearch;
   });
 
-  const togglePasswordVisibility = (userId: string) => {
-    setVisiblePasswords((prev) => ({
-      ...prev,
-      [userId]: !prev[userId],
-    }));
-  };
-
   const copyToClipboard = (text: string, label: string) => {
     navigator.clipboard.writeText(text);
     setCopiedField(label);
     setTimeout(() => setCopiedField(null), 2000);
-  };
-
-  const getInstitutionalDefaultPassword = (role: string) => {
-    switch (role) {
-      case 'superadmin': return 'Admin@Nexus2025!';
-      case 'teacher': return 'NexusTeacher#2025';
-      case 'parent': return 'ParentPass#2025';
-      case 'student':
-      default:
-        return 'StudentPass#101';
-    }
   };
 
   const handleOpenEdit = (user: UserCredential) => {
@@ -151,10 +134,11 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
     setEditName(user.name);
     setEditRole(user.role);
     setEditUsername(user.username || '');
-    // Pre-populate the current exact institutional password so admin sees current credentials
-    const currentPass = user.password || (user as any).rawPassword || getInstitutionalDefaultPassword(user.role);
-    setEditPassword(currentPass);
+    // Never prefill password fields with default or assumed passwords
+    setEditPassword('');
     setShowEditPassword(false);
+    setResetTempPassword(null);
+    setResetError('');
     setEditEmail(user.email || '');
     setEditPhone(user.phone || '');
     setEditClassId(user.classId || (classes[0]?.id || ''));
@@ -169,10 +153,44 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
   const generateRandomPassword = () => {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789!@#$';
     let res = '';
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 12; i++) {
       res += chars.charAt(Math.floor(Math.random() * chars.length));
     }
     setEditPassword(res);
+  };
+
+  const handleResetPassword = async () => {
+    if (!editingUser) return;
+    const trimmed = editPassword.trim();
+    if (trimmed && trimmed.length < 8) {
+      setResetError('New password must be at least 8 characters long.');
+      return;
+    }
+
+    setIsResettingPassword(true);
+    setResetError('');
+    setResetTempPassword(null);
+
+    try {
+      const res = await apiClient.post(`/api/admin/credentials/${editingUser.id}/reset-password`, {
+        ...(trimmed ? { newPassword: trimmed } : {}),
+      });
+      const data = res.data;
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to reset password');
+      }
+      setResetTempPassword(data.temporaryPassword || null);
+      setEditPassword('');
+      if (data.user) {
+        onUserUpdated(data.user);
+      }
+      setActionNotice(`Password reset for ${editingUser.name}. Share the one-time temporary password securely.`);
+      setTimeout(() => setActionNotice(null), 5000);
+    } catch (err: any) {
+      setResetError(err.message || 'Server error occurred while resetting password');
+    } finally {
+      setIsResettingPassword(false);
+    }
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
@@ -189,9 +207,6 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
         email: editEmail,
         phone: editPhone,
       };
-      if (editPassword.trim()) {
-        payload.password = editPassword.trim();
-      }
 
       if (editRole === 'student') {
         payload.classId = editClassId;
@@ -256,20 +271,12 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
             </span>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-            Displaying complete login identities, plain credentials, assigned roles, and full edit controls.
+            Displaying login identities, credential protection status, assigned roles, and profile edit / password reset controls.
           </p>
         </div>
 
         {/* Global Controls & Search Bar */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setShowAllPasswords(!showAllPasswords)}
-            className="flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-amber-500 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            {showAllPasswords ? <EyeOff className="w-3.5 h-3.5 text-amber-500" /> : <Eye className="w-3.5 h-3.5 text-amber-500" />}
-            <span>{showAllPasswords ? 'Hide All Passwords' : 'Show All Passwords'}</span>
-          </button>
 
           <div className="relative w-full sm:w-72">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
@@ -429,9 +436,6 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                 const studentClass = classes.find((c) => c.id === u.classId);
                 const studentDiv = divisions.find((d) => d.id === u.divisionId);
                 const linkedParent = users.find((p) => p.id === u.parentId);
-                const isPasswordVisible = showAllPasswords || !!visiblePasswords[u.id];
-                const defaultRolePass = getInstitutionalDefaultPassword(u.role);
-                const passwordText = u.password || (u as any).rawPassword || defaultRolePass;
                 const usernameText = u.username || (u.email ? u.email.split('@')[0] : u.name.toLowerCase().replace(/\s+/g, ''));
 
                 return (
@@ -532,36 +536,12 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                       </div>
                     </td>
 
-                    {/* Password Column with Reveal Toggle & Copy */}
+                    {/* Password Status Column (Protected Hash) */}
                     <td className="px-5 py-3.5">
                       <div className="flex items-center gap-1.5">
-                        <span className={`font-mono text-xs px-2 py-1 rounded-lg border select-all ${
-                          isPasswordVisible
-                            ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 border-amber-300 dark:border-amber-700 font-semibold'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-300 dark:border-slate-700 tracking-widest'
-                        }`}>
-                          {isPasswordVisible ? passwordText : '••••••••'}
+                        <span className="font-mono text-[11px] px-2 py-1 rounded-lg border bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700">
+                          {u.mustChangePassword ? 'Reset Required' : 'Protected (Hashed)'}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => togglePasswordVisibility(u.id)}
-                          title={isPasswordVisible ? 'Hide Password' : 'Show Password'}
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                        >
-                          {isPasswordVisible ? <EyeOff className="w-3.5 h-3.5 text-amber-600" /> : <Eye className="w-3.5 h-3.5" />}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => copyToClipboard(passwordText, `pwd-${u.id}`)}
-                          title="Copy Password"
-                          className="p-1 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 transition-colors cursor-pointer"
-                        >
-                          {copiedField === `pwd-${u.id}` ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-500" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
                       </div>
                     </td>
 
@@ -790,7 +770,7 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                   <div>
                     <div className="flex items-center justify-between mb-1">
                       <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        Password <span className="text-rose-500">*</span>
+                        Explicit Password Reset (Optional)
                       </label>
                       <button
                         type="button"
@@ -801,22 +781,58 @@ export const CredentialsDirectory: React.FC<CredentialsDirectoryProps> = ({
                         Generate Random
                       </button>
                     </div>
-                    <div className="relative">
-                      <input
-                        type={showEditPassword ? 'text' : 'password'}
-                        value={editPassword}
-                        onChange={(e) => setEditPassword(e.target.value)}
-                        placeholder="Leave blank to keep current password"
-                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-3 pr-10 py-2 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 font-mono"
-                      />
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <input
+                          type={showEditPassword ? 'text' : 'password'}
+                          value={editPassword}
+                          onChange={(e) => setEditPassword(e.target.value)}
+                          placeholder="Leave blank to auto-generate on reset"
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded-xl pl-3 pr-10 py-2 text-xs text-slate-900 dark:text-slate-100 outline-none focus:border-amber-500 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEditPassword(!showEditPassword)}
+                          className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          {showEditPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => setShowEditPassword(!showEditPassword)}
-                        className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        onClick={handleResetPassword}
+                        disabled={isResettingPassword}
+                        className="px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 text-xs font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
                       >
-                        {showEditPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        {isResettingPassword ? 'Resetting...' : 'Reset Password'}
                       </button>
                     </div>
+                    <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-1">
+                      Saving profile changes below never alters the user&apos;s current password. Use &quot;Reset Password&quot; only to issue a new temporary credential.
+                    </p>
+                    {resetError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1 font-medium">{resetError}</p>
+                    )}
+                    {resetTempPassword && (
+                      <div className="mt-2 p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300 block">
+                            One-Time Temporary Password:
+                          </span>
+                          <span className="font-mono font-bold text-slate-900 dark:text-slate-100 select-all">
+                            {resetTempPassword}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(resetTempPassword, `reset-${editingUser.id}`)}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          {copiedField === `reset-${editingUser.id}` ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedField === `reset-${editingUser.id}` ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

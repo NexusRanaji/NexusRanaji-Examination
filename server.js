@@ -1,9 +1,9 @@
 // server.ts
 import express from "express";
 import cors from "cors";
-import path2 from "path";
-import fs2 from "fs";
-import crypto from "crypto";
+import path3 from "path";
+import fs3 from "fs";
+import crypto2 from "crypto";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { createServer as createViteServer, build as viteBuild } from "vite";
@@ -518,6 +518,369 @@ function getCurriculumQuiz(params) {
   };
 }
 
+// src/lib/questionTypes.ts
+var NUMERICAL_ANSWER_TOLERANCE = 0.01;
+var QUESTION_TYPE_LABELS = {
+  single: "Single Choice MCQ",
+  true_false: "True / False",
+  multi: "Multiple Choice (Multi-Select)",
+  short: "Short Answer",
+  numerical: "Numerical / Integer",
+  fill_blank: "Fill in the Blank",
+  subjective: "Subjective (Manual Evaluation)"
+};
+var TYPE_ALIAS_MAP = {
+  single: "single",
+  "single-choice": "single",
+  single_choice: "single",
+  singlechoice: "single",
+  mcq: "single",
+  true_false: "true_false",
+  "true-false": "true_false",
+  truefalse: "true_false",
+  tf: "true_false",
+  boolean: "true_false",
+  multi: "multi",
+  multiple: "multi",
+  "multiple-choice": "multi",
+  multiple_choice: "multi",
+  multiplechoice: "multi",
+  "multi-select": "multi",
+  multi_select: "multi",
+  multiselect: "multi",
+  short: "short",
+  "short-answer": "short",
+  short_answer: "short",
+  shortanswer: "short",
+  text: "short",
+  numerical: "numerical",
+  numeric: "numerical",
+  integer: "numerical",
+  number: "numerical",
+  fill_blank: "fill_blank",
+  "fill-blank": "fill_blank",
+  fillblank: "fill_blank",
+  fill_in_blank: "fill_blank",
+  "fill-in-blank": "fill_blank",
+  fill_in_the_blank: "fill_blank",
+  "fill-in-the-blank": "fill_blank",
+  blank: "fill_blank",
+  subjective: "subjective",
+  manual: "subjective",
+  essay: "subjective",
+  descriptive: "subjective",
+  long: "subjective",
+  long_answer: "subjective",
+  "long-answer": "subjective"
+};
+function normalizeQuestionType(rawType, defaultWhenEmpty = null) {
+  if (rawType === void 0 || rawType === null) {
+    return defaultWhenEmpty;
+  }
+  if (typeof rawType !== "string") {
+    return null;
+  }
+  const cleaned = rawType.trim().toLowerCase().replace(/\s+/g, "_");
+  if (!cleaned) {
+    return defaultWhenEmpty;
+  }
+  return TYPE_ALIAS_MAP[cleaned] ?? null;
+}
+function normalizeQuestionPoints(q, fallback = 10) {
+  const raw = q?.points !== void 0 && q?.points !== null && q?.points !== "" ? q.points : q?.marks;
+  if (raw === void 0 || raw === null || raw === "") return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+function safeOptionsArray(rawOptions) {
+  if (!Array.isArray(rawOptions)) return [];
+  const normalized = [];
+  rawOptions.forEach((opt, idx) => {
+    if (typeof opt === "string") {
+      const trimmed = opt.trim();
+      if (trimmed) {
+        normalized.push({ id: trimmed, text: trimmed });
+      }
+    } else if (opt && typeof opt === "object" && !Array.isArray(opt)) {
+      const textVal = opt.text !== void 0 && opt.text !== null ? String(opt.text).trim() : "";
+      const idVal = opt.id !== void 0 && opt.id !== null && String(opt.id).trim() !== "" ? String(opt.id).trim() : `opt-${idx + 1}`;
+      if (textVal) {
+        normalized.push({ id: idVal, text: textVal });
+      }
+    }
+  });
+  return normalized;
+}
+function parseFiniteNumericAnswer(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+function resolveOptionMatches(rawValue, options) {
+  const rawList = Array.isArray(rawValue) ? rawValue : typeof rawValue === "string" ? [rawValue] : rawValue !== void 0 && rawValue !== null ? [String(rawValue)] : [];
+  const resolved = [];
+  rawList.forEach((item) => {
+    const token = String(item ?? "").trim();
+    if (!token) return;
+    const byId = options.find((o) => o.id.toLowerCase() === token.toLowerCase());
+    if (byId) {
+      resolved.push(byId.id);
+      return;
+    }
+    const byText = options.find((o) => o.text.trim().toLowerCase() === token.toLowerCase());
+    if (byText) {
+      resolved.push(byText.id);
+    }
+  });
+  return Array.from(new Set(resolved));
+}
+function normalizeTrueFalseValue(value) {
+  if (typeof value === "boolean") return value ? "opt-true" : "opt-false";
+  if (typeof value !== "string") return null;
+  const low = value.trim().toLowerCase();
+  if (low === "opt-true" || low === "true" || low === "t") return "opt-true";
+  if (low === "opt-false" || low === "false" || low === "f") return "opt-false";
+  return null;
+}
+function validateAndNormalizeQuestionInput(rawQ, opts = {}) {
+  if (!rawQ || typeof rawQ !== "object" || Array.isArray(rawQ)) {
+    return { ok: false, error: "Question must be a JSON object." };
+  }
+  const textVal = String(rawQ.text ?? rawQ.title ?? "").trim();
+  if (!textVal) {
+    return { ok: false, error: "Question text is required." };
+  }
+  const hasExplicitType = rawQ.type !== void 0 && rawQ.type !== null && String(rawQ.type).trim() !== "";
+  const canonicalType = normalizeQuestionType(rawQ.type, "single");
+  if (!canonicalType) {
+    return {
+      ok: false,
+      error: `Unsupported question type "${String(hasExplicitType ? rawQ.type : "")}".`
+    };
+  }
+  const rawPoints = rawQ.points !== void 0 && rawQ.points !== null && rawQ.points !== "" ? rawQ.points : rawQ.marks !== void 0 && rawQ.marks !== null && rawQ.marks !== "" ? rawQ.marks : opts.defaultPoints ?? 10;
+  if (typeof rawPoints === "boolean" || rawPoints === "" || !Number.isFinite(Number(rawPoints)) || Number(rawPoints) < 0) {
+    return { ok: false, error: "Question points/marks must be a finite number >= 0." };
+  }
+  const points = Math.round(Number(rawPoints) * 100) / 100;
+  if (rawQ.options !== void 0 && rawQ.options !== null && !Array.isArray(rawQ.options)) {
+    return { ok: false, error: "Question options must be provided as an array." };
+  }
+  let normalizedOptions = safeOptionsArray(rawQ.options);
+  let normalizedCorrect = rawQ.correctAnswer;
+  let tolerance = NUMERICAL_ANSWER_TOLERANCE;
+  if (canonicalType === "single" || canonicalType === "multi") {
+    if (!Array.isArray(rawQ.options) || normalizedOptions.length < 2) {
+      return {
+        ok: false,
+        error: `Question type "${canonicalType}" requires an options array with at least 2 non-empty choices.`
+      };
+    }
+    if (rawQ.options.length !== normalizedOptions.length) {
+      return {
+        ok: false,
+        error: "All options for objective questions must be non-empty strings or { id, text } objects."
+      };
+    }
+    if (canonicalType === "single") {
+      if (normalizedCorrect === void 0 || normalizedCorrect === null || Array.isArray(normalizedCorrect)) {
+        return { ok: false, error: "Single-choice questions require a single correctAnswer matching an option." };
+      }
+      const matched = resolveOptionMatches(normalizedCorrect, normalizedOptions);
+      if (matched.length !== 1) {
+        return { ok: false, error: `Single-choice correctAnswer "${String(normalizedCorrect)}" does not match any provided option.` };
+      }
+      normalizedCorrect = matched[0];
+    } else {
+      const rawArr = Array.isArray(normalizedCorrect) ? normalizedCorrect : typeof normalizedCorrect === "string" && normalizedCorrect.includes(",") ? normalizedCorrect.split(",").map((s) => s.trim()) : normalizedCorrect !== void 0 && normalizedCorrect !== null ? [normalizedCorrect] : [];
+      const matched = resolveOptionMatches(rawArr, normalizedOptions);
+      if (matched.length === 0) {
+        return { ok: false, error: "Multiple-choice questions require at least one valid correctAnswer option." };
+      }
+      normalizedCorrect = matched;
+    }
+  } else if (canonicalType === "true_false") {
+    if (normalizedOptions.length === 0) {
+      normalizedOptions = [
+        { id: "opt-true", text: "True" },
+        { id: "opt-false", text: "False" }
+      ];
+    } else if (normalizedOptions.length !== 2) {
+      return { ok: false, error: "True/False questions must have exactly 2 options." };
+    }
+    if (normalizedCorrect === void 0 || normalizedCorrect === null || Array.isArray(normalizedCorrect)) {
+      return { ok: false, error: "True/False questions require a valid correctAnswer." };
+    }
+    const directMatched = resolveOptionMatches(normalizedCorrect, normalizedOptions);
+    if (directMatched.length === 1) {
+      normalizedCorrect = directMatched[0];
+    } else {
+      const tfToken = normalizeTrueFalseValue(normalizedCorrect);
+      const tfOpt = tfToken ? normalizedOptions.find(
+        (o) => normalizeTrueFalseValue(o.id) === tfToken || normalizeTrueFalseValue(o.text) === tfToken
+      ) : void 0;
+      if (!tfOpt) {
+        return { ok: false, error: `Invalid True/False correctAnswer "${String(normalizedCorrect)}".` };
+      }
+      normalizedCorrect = tfOpt.id;
+    }
+  } else if (canonicalType === "numerical") {
+    normalizedOptions = [];
+    const numericKey = parseFiniteNumericAnswer(normalizedCorrect);
+    if (numericKey === null) {
+      return { ok: false, error: "Numerical questions require a finite numeric correctAnswer." };
+    }
+    normalizedCorrect = numericKey;
+    if (rawQ.tolerance !== void 0 && rawQ.tolerance !== null && rawQ.tolerance !== "") {
+      if (typeof rawQ.tolerance === "boolean" || !Number.isFinite(Number(rawQ.tolerance)) || Number(rawQ.tolerance) < 0) {
+        return { ok: false, error: "Numerical tolerance must be a non-negative finite number." };
+      }
+      tolerance = Number(rawQ.tolerance);
+    }
+  } else if (canonicalType === "short" || canonicalType === "fill_blank") {
+    normalizedOptions = [];
+    const expectedText = normalizedCorrect !== void 0 && normalizedCorrect !== null ? String(normalizedCorrect).trim() : "";
+    if (!expectedText) {
+      return { ok: false, error: `${QUESTION_TYPE_LABELS[canonicalType]} questions require a non-empty correctAnswer.` };
+    }
+    normalizedCorrect = expectedText;
+  } else if (canonicalType === "subjective") {
+    normalizedOptions = [];
+    normalizedCorrect = normalizedCorrect !== void 0 && normalizedCorrect !== null ? String(normalizedCorrect).trim() : "";
+  }
+  return {
+    ok: true,
+    question: {
+      ...rawQ,
+      text: textVal,
+      type: canonicalType,
+      options: normalizedOptions,
+      correctAnswer: normalizedCorrect,
+      points,
+      marks: points,
+      explanation: typeof rawQ.explanation === "string" ? rawQ.explanation : "",
+      imageUrl: typeof rawQ.imageUrl === "string" ? rawQ.imageUrl : "",
+      ...canonicalType === "numerical" ? { tolerance } : {}
+    }
+  };
+}
+function normalizeTextAnswer(val) {
+  return String(val ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+function gradeQuestionResponse(q, studentAns, manualGrade) {
+  const canonicalType = normalizeQuestionType(q?.type, "single");
+  const maxPoints = normalizeQuestionPoints(q, 1);
+  if (canonicalType === "subjective") {
+    if (typeof manualGrade === "number" && Number.isFinite(manualGrade) && manualGrade >= 0) {
+      const clamped = Math.min(maxPoints, Math.max(0, Math.round(manualGrade * 100) / 100));
+      return {
+        canonicalType,
+        maxPoints,
+        awardedPoints: clamped,
+        isCorrect: maxPoints > 0 ? clamped > 0 : true,
+        pendingManual: false
+      };
+    }
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: 0,
+      isCorrect: null,
+      pendingManual: true
+    };
+  }
+  if (studentAns === void 0 || studentAns === null || studentAns === "") {
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: 0,
+      isCorrect: false,
+      pendingManual: false
+    };
+  }
+  if (canonicalType === "single") {
+    const match = String(studentAns).trim().toLowerCase() === String(q?.correctAnswer ?? "").trim().toLowerCase();
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: match ? maxPoints : 0,
+      isCorrect: match,
+      pendingManual: false
+    };
+  }
+  if (canonicalType === "true_false") {
+    const directMatch = String(studentAns).trim().toLowerCase() === String(q?.correctAnswer ?? "").trim().toLowerCase();
+    const tfStudent = normalizeTrueFalseValue(studentAns);
+    const tfKey = normalizeTrueFalseValue(q?.correctAnswer);
+    const match = directMatch || tfStudent !== null && tfKey !== null && tfStudent === tfKey;
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: match ? maxPoints : 0,
+      isCorrect: match,
+      pendingManual: false
+    };
+  }
+  if (canonicalType === "multi") {
+    const correctList = Array.from(
+      new Set(
+        (Array.isArray(q?.correctAnswer) ? q.correctAnswer : [q?.correctAnswer]).map((v) => String(v ?? "").trim().toLowerCase()).filter(Boolean)
+      )
+    ).sort();
+    const studentList = Array.from(
+      new Set(
+        (Array.isArray(studentAns) ? studentAns : [studentAns]).map((v) => String(v ?? "").trim().toLowerCase()).filter(Boolean)
+      )
+    ).sort();
+    const isExactMatch = correctList.length > 0 && correctList.length === studentList.length && correctList.every((val, idx) => val === studentList[idx]);
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: isExactMatch ? maxPoints : 0,
+      isCorrect: isExactMatch,
+      pendingManual: false
+    };
+  }
+  if (canonicalType === "short" || canonicalType === "fill_blank") {
+    const match = q?.correctAnswer != null && normalizeTextAnswer(studentAns) === normalizeTextAnswer(q.correctAnswer);
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: match ? maxPoints : 0,
+      isCorrect: match,
+      pendingManual: false
+    };
+  }
+  if (canonicalType === "numerical") {
+    const expectedNum = parseFiniteNumericAnswer(q?.correctAnswer);
+    const studentNum = parseFiniteNumericAnswer(studentAns);
+    const tol = typeof q?.tolerance === "number" && Number.isFinite(q.tolerance) && q.tolerance >= 0 ? q.tolerance : NUMERICAL_ANSWER_TOLERANCE;
+    const match = expectedNum !== null && studentNum !== null && Math.abs(studentNum - expectedNum) <= tol;
+    return {
+      canonicalType,
+      maxPoints,
+      awardedPoints: match ? maxPoints : 0,
+      isCorrect: match,
+      pendingManual: false
+    };
+  }
+  return {
+    canonicalType: null,
+    maxPoints,
+    awardedPoints: 0,
+    isCorrect: false,
+    pendingManual: false
+  };
+}
+
 // server/db.ts
 import pg from "pg";
 import fs from "fs";
@@ -590,78 +953,7 @@ function getDatabaseHost() {
     return match ? match[1] : "External PostgreSQL";
   }
 }
-async function healthCheck() {
-  if (!connectionString) {
-    return true;
-  }
-  try {
-    const res = await pool.query("SELECT 1 as alive");
-    return res.rows?.[0]?.alive === 1;
-  } catch (err) {
-    console.warn("[DB] Healthcheck failed:", err.message);
-    return false;
-  }
-}
-async function ensureStateTable() {
-  if (!connectionString) return false;
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS public.nexus_system_state (
-        id TEXT PRIMARY KEY,
-        payload JSONB NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-      );
-      ALTER TABLE public.nexus_system_state ENABLE ROW LEVEL SECURITY;
-      DO $$
-      BEGIN
-        IF NOT EXISTS (
-          SELECT 1 FROM pg_policies 
-          WHERE tablename = 'nexus_system_state' AND policyname = 'Allow service role and postgres access'
-        ) THEN
-          CREATE POLICY "Allow service role and postgres access" 
-          ON public.nexus_system_state 
-          FOR ALL 
-          TO postgres, service_role 
-          USING (true) 
-          WITH CHECK (true);
-        END IF;
-      END
-      $$;
-    `);
-    console.log("[DB] Verified nexus_system_state table & RLS policies in Supabase PostgreSQL.");
-    return true;
-  } catch (err) {
-    console.error("[DB] Failed to ensure nexus_system_state table:", err.message);
-    return false;
-  }
-}
 var _dbSyncDisabledDueToAuth = false;
-async function loadStateFromPostgres() {
-  if (!connectionString || _dbSyncDisabledDueToAuth) return null;
-  try {
-    const tableReady = await ensureStateTable();
-    if (!tableReady) return null;
-    const res = await pool.query(`
-      SELECT payload, updated_at 
-      FROM nexus_system_state 
-      WHERE id = 'active_state' 
-      LIMIT 1;
-    `);
-    if (res.rows && res.rows.length > 0 && res.rows[0].payload) {
-      console.log(`[DB] Loaded persistent state from Supabase PostgreSQL (saved at: ${res.rows[0].updated_at})`);
-      return res.rows[0].payload;
-    }
-    return null;
-  } catch (err) {
-    if (err.message && (err.message.includes("authentication failed") || err.message.includes("password authentication"))) {
-      _dbSyncDisabledDueToAuth = true;
-      console.warn("[DB] Supabase authentication failed. Pausing remote sync and using local storage.");
-    } else {
-      console.warn("[DB] Could not load state from Supabase PostgreSQL:", err.message);
-    }
-    return null;
-  }
-}
 async function saveStateToPostgres(payload) {
   if (!connectionString || _dbSyncDisabledDueToAuth) return false;
   try {
@@ -729,6 +1021,5626 @@ async function runAllMigrations() {
     client.release();
   }
 }
+
+// server/postgres/config.ts
+function parseBoundedInt(raw, fallback, min, max, fieldName) {
+  if (raw === void 0 || raw.trim() === "") {
+    return { ok: true, value: fallback };
+  }
+  const num = Number(raw.trim());
+  if (!Number.isInteger(num) || num < min || num > max) {
+    return { ok: false, error: `${fieldName} must be an integer between ${min} and ${max}.` };
+  }
+  return { ok: true, value: num };
+}
+function validatePostgresConfig(env = process.env) {
+  const rawUrl = (env.DATABASE_URL || "").trim();
+  if (!rawUrl) {
+    return { ok: false, error: "DATABASE_URL is required and cannot be empty." };
+  }
+  if (/\[YOUR-PASSWORD\]|\[YOUR_PASSWORD\]|<YOUR-PASSWORD>|<password>|\[password\]/i.test(rawUrl)) {
+    return { ok: false, error: "DATABASE_URL contains an unreplaced password placeholder." };
+  }
+  let normalizedUrl = rawUrl;
+  if (normalizedUrl.startsWith("postgres://")) {
+    normalizedUrl = "postgresql://" + normalizedUrl.substring("postgres://".length);
+  }
+  if (!normalizedUrl.startsWith("postgresql://")) {
+    return { ok: false, error: "DATABASE_URL must begin with postgresql:// or postgres://." };
+  }
+  let hostLabel = "unknown-host";
+  try {
+    const parsed = new URL(normalizedUrl);
+    if (!parsed.hostname) {
+      return { ok: false, error: "DATABASE_URL must include a valid database hostname." };
+    }
+    const dbName = parsed.pathname.replace(/^\//, "").trim();
+    if (!dbName) {
+      return { ok: false, error: "DATABASE_URL must specify a target database name." };
+    }
+    hostLabel = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+  } catch {
+    return { ok: false, error: "DATABASE_URL is not a valid PostgreSQL connection URI." };
+  }
+  const maxRes = parseBoundedInt(env.PG_POOL_MAX, 10, 1, 100, "PG_POOL_MAX");
+  if (!maxRes.ok) return { ok: false, error: maxRes.error };
+  const connTimeoutRes = parseBoundedInt(env.PG_CONNECTION_TIMEOUT_MS, 12e3, 500, 6e4, "PG_CONNECTION_TIMEOUT_MS");
+  if (!connTimeoutRes.ok) return { ok: false, error: connTimeoutRes.error };
+  const idleTimeoutRes = parseBoundedInt(env.PG_IDLE_TIMEOUT_MS, 3e4, 1e3, 3e5, "PG_IDLE_TIMEOUT_MS");
+  if (!idleTimeoutRes.ok) return { ok: false, error: idleTimeoutRes.error };
+  const isLocal = hostLabel.startsWith("localhost") || hostLabel.startsWith("127.0.0.1");
+  const sslMode = (env.PG_SSL || "").trim().toLowerCase();
+  const ssl = sslMode === "false" || sslMode === "disable" ? false : sslMode === "true" || !isLocal ? { rejectUnauthorized: env.PG_SSL_REJECT_UNAUTHORIZED !== "false" } : false;
+  return {
+    ok: true,
+    config: {
+      connectionString: normalizedUrl,
+      hostLabel,
+      max: maxRes.value,
+      connectionTimeoutMillis: connTimeoutRes.value,
+      idleTimeoutMillis: idleTimeoutRes.value,
+      ssl
+    }
+  };
+}
+
+// server/storage/config.ts
+function resolveStorageConfig(env = process.env) {
+  const rawMode = (env.STORAGE_MODE ?? env.PERSISTENCE_MODE ?? "").trim().toLowerCase();
+  if (!rawMode || rawMode === "json") {
+    return { ok: true, mode: "json" };
+  }
+  if (rawMode !== "postgres") {
+    return {
+      ok: false,
+      error: `Invalid STORAGE_MODE "${rawMode}". Expected "json" or "postgres".`
+    };
+  }
+  const pgValidation = validatePostgresConfig(env);
+  if (!pgValidation.ok) {
+    return {
+      ok: false,
+      error: `Invalid PostgreSQL configuration for STORAGE_MODE=postgres: ${pgValidation.error}`
+    };
+  }
+  return {
+    ok: true,
+    mode: "postgres",
+    postgres: pgValidation.config
+  };
+}
+
+// server/storage/json-adapter.ts
+import fs2 from "node:fs";
+import path2 from "node:path";
+var JsonStorageAdapter = class {
+  constructor(stateFilePath, hooks) {
+    this.stateFilePath = stateFilePath;
+    this.hooks = hooks;
+    this.mode = "json";
+    this.initialized = false;
+    this.repositoriesStub = new Proxy({}, {
+      get(_target, prop) {
+        throw new Error(
+          `Direct PostgreSQL repository "${String(prop)}" is unavailable in json storage mode.`
+        );
+      }
+    });
+  }
+  get repositories() {
+    if (!this.initialized) {
+      throw new Error("JSON storage adapter is not initialized.");
+    }
+    return this.repositoriesStub;
+  }
+  async initialize() {
+    const dir = path2.dirname(this.stateFilePath);
+    if (!fs2.existsSync(dir)) {
+      fs2.mkdirSync(dir, { recursive: true });
+    }
+    this.initialized = true;
+  }
+  async healthCheck() {
+    if (!this.initialized) {
+      return { ok: false, host: this.stateFilePath, latencyMs: 0, error: "JSON adapter not initialized" };
+    }
+    const start = Date.now();
+    try {
+      const dir = path2.dirname(this.stateFilePath);
+      fs2.accessSync(dir, fs2.constants.R_OK | fs2.constants.W_OK);
+      return { ok: true, host: this.stateFilePath, latencyMs: Date.now() - start };
+    } catch {
+      return { ok: false, host: this.stateFilePath, latencyMs: Date.now() - start, error: "JSON_FS_UNAVAILABLE" };
+    }
+  }
+  async shutdown() {
+    if (this.initialized && this.hooks) {
+      this.hooks.persistToDisk();
+    }
+    this.initialized = false;
+  }
+  async withTransaction(fn, _options) {
+    if (!this.initialized) {
+      throw new Error("JSON storage adapter is not initialized.");
+    }
+    const snapshot = this.hooks ? structuredClone(this.hooks.getSnapshot()) : null;
+    try {
+      const result = await fn(void 0);
+      if (this.hooks) {
+        this.hooks.persistToDisk();
+      }
+      return result;
+    } catch (err) {
+      if (this.hooks && snapshot) {
+        this.hooks.restoreSnapshot(snapshot);
+      }
+      throw err;
+    }
+  }
+};
+
+// server/postgres/errors.ts
+var AppDatabaseError = class extends Error {
+  constructor(options) {
+    super(options.message);
+    this.name = "AppDatabaseError";
+    this.code = options.code;
+    this.httpStatus = options.httpStatus;
+    this.pgCode = options.pgCode;
+    this.retryable = Boolean(options.retryable);
+    this.cause = options.cause;
+  }
+};
+var CONNECTION_ERROR_CODES = /* @__PURE__ */ new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ENOTFOUND",
+  "ETIMEDOUT",
+  "EHOSTUNREACH",
+  "57P01",
+  // admin_shutdown
+  "57P02",
+  // crash_shutdown
+  "57P03",
+  // cannot_connect_now
+  "08000",
+  // connection_exception
+  "08001",
+  // sqlclient_unable_to_establish_sqlconnection
+  "08003",
+  // connection_does_not_exist
+  "08006"
+  // connection_failure
+]);
+function isRetryableTransactionError(err) {
+  const code = err?.code || err?.pgCode;
+  return code === "40001" || code === "40P01";
+}
+function mapPostgresError(err) {
+  if (err instanceof AppDatabaseError) {
+    return err;
+  }
+  const rawCode = String(err?.code || "");
+  switch (rawCode) {
+    case "23505":
+      return new AppDatabaseError({
+        code: "DB_UNIQUE_VIOLATION",
+        httpStatus: 409,
+        message: "A conflicting record already exists.",
+        pgCode: rawCode,
+        retryable: false,
+        cause: err
+      });
+    case "23503":
+      return new AppDatabaseError({
+        code: "DB_FOREIGN_KEY_VIOLATION",
+        httpStatus: 400,
+        message: "Referenced academic or user record does not exist.",
+        pgCode: rawCode,
+        retryable: false,
+        cause: err
+      });
+    case "23514":
+      return new AppDatabaseError({
+        code: "DB_CHECK_VIOLATION",
+        httpStatus: 400,
+        message: "Submitted values violate database integrity rules.",
+        pgCode: rawCode,
+        retryable: false,
+        cause: err
+      });
+    case "22P02":
+      return new AppDatabaseError({
+        code: "DB_INVALID_INPUT_SYNTAX",
+        httpStatus: 400,
+        message: "Invalid data format for database field.",
+        pgCode: rawCode,
+        retryable: false,
+        cause: err
+      });
+    case "40001":
+      return new AppDatabaseError({
+        code: "DB_SERIALIZATION_CONFLICT",
+        httpStatus: 409,
+        message: "Concurrent transaction conflict occurred. Please retry.",
+        pgCode: rawCode,
+        retryable: true,
+        cause: err
+      });
+    case "40P01":
+      return new AppDatabaseError({
+        code: "DB_DEADLOCK_DETECTED",
+        httpStatus: 409,
+        message: "Concurrent lock conflict occurred. Please retry.",
+        pgCode: rawCode,
+        retryable: true,
+        cause: err
+      });
+    default:
+      if (CONNECTION_ERROR_CODES.has(rawCode)) {
+        return new AppDatabaseError({
+          code: "DB_CONNECTION_UNAVAILABLE",
+          httpStatus: 503,
+          message: "Database service is temporarily unavailable.",
+          pgCode: rawCode,
+          retryable: false,
+          cause: err
+        });
+      }
+      return new AppDatabaseError({
+        code: "DB_INTERNAL_ERROR",
+        httpStatus: 500,
+        message: "An unexpected database error occurred.",
+        pgCode: rawCode || void 0,
+        retryable: false,
+        cause: err
+      });
+  }
+}
+
+// server/postgres/transaction.ts
+async function withTransaction(pool2, fn, options = {}) {
+  const allowRetry = options.retryOnSerializationFailure === true;
+  const maxRetries = allowRetry ? Math.min(3, Math.max(0, options.maxRetries ?? 2)) : 0;
+  const beginSql = options.isolationLevel === "SERIALIZABLE" ? "BEGIN ISOLATION LEVEL SERIALIZABLE" : "BEGIN";
+  let attempt = 0;
+  while (true) {
+    let client = null;
+    let commitAttempted = false;
+    try {
+      client = await pool2.connect();
+      await client.query(beginSql);
+      const result = await fn(client);
+      commitAttempted = true;
+      await client.query("COMMIT");
+      return result;
+    } catch (err) {
+      if (client) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+        }
+      }
+      if (allowRetry && !commitAttempted && attempt < maxRetries && isRetryableTransactionError(err)) {
+        attempt++;
+        continue;
+      }
+      throw err;
+    } finally {
+      if (client) {
+        client.release();
+      }
+    }
+  }
+}
+
+// server/postgres/academic-structure.repository.ts
+function mapAcademicYearRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    isCurrent: Boolean(row.is_current)
+  };
+}
+function mapClassRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    level: Number(row.level),
+    archived: Boolean(row.archived)
+  };
+}
+function mapDivisionRow(row) {
+  return {
+    id: String(row.id),
+    classId: String(row.class_id),
+    name: String(row.name),
+    roomNumber: row.room_number !== void 0 ? row.room_number : null,
+    archived: Boolean(row.archived)
+  };
+}
+function mapSubjectRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    code: row.code !== void 0 ? row.code : null,
+    icon: row.icon !== void 0 ? row.icon : null
+  };
+}
+function assertNonEmptyString(val, fieldName) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${fieldName} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+var PostgresAcademicStructureRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn, retryable = false) {
+    if (tx) {
+      return fn(tx);
+    }
+    return withTransaction(this.pool, fn, {
+      isolationLevel: retryable ? "SERIALIZABLE" : "READ COMMITTED",
+      retryOnSerializationFailure: retryable,
+      maxRetries: retryable ? 2 : 0
+    });
+  }
+  // ---------------------------------------------------------------------------
+  // Academic Years
+  // ---------------------------------------------------------------------------
+  async listAcademicYears(tx) {
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT id, name, is_current FROM academic_years ORDER BY is_current DESC, name DESC, id ASC"
+      );
+      return res.rows.map(mapAcademicYearRow);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getAcademicYearById(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Academic year id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT id, name, is_current FROM academic_years WHERE id = $1",
+        [cleanId]
+      );
+      return res.rows[0] ? mapAcademicYearRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createAcademicYear(input, tx) {
+    const id = assertNonEmptyString(input?.id, "Academic year id");
+    const name = assertNonEmptyString(input?.name, "Academic year name");
+    const isCurrent = Boolean(input?.isCurrent);
+    try {
+      return await this.runInTx(
+        tx,
+        async (client) => {
+          if (isCurrent) {
+            await client.query("UPDATE academic_years SET is_current = FALSE WHERE is_current = TRUE");
+          }
+          const res = await client.query(
+            "INSERT INTO academic_years (id, name, is_current) VALUES ($1, $2, $3) RETURNING id, name, is_current",
+            [id, name, isCurrent]
+          );
+          return mapAcademicYearRow(res.rows[0]);
+        },
+        isCurrent
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateAcademicYear(id, patch, tx) {
+    const cleanId = assertNonEmptyString(id, "Academic year id");
+    if (patch.name !== void 0) {
+      assertNonEmptyString(patch.name, "Academic year name");
+    }
+    try {
+      return await this.runInTx(
+        tx,
+        async (client) => {
+          const existingRes = await client.query(
+            "SELECT id, name, is_current FROM academic_years WHERE id = $1 FOR UPDATE",
+            [cleanId]
+          );
+          if (existingRes.rows.length === 0) return null;
+          const existing = mapAcademicYearRow(existingRes.rows[0]);
+          const nextName = patch.name !== void 0 ? patch.name.trim() : existing.name;
+          const nextCurrent = patch.isCurrent !== void 0 ? Boolean(patch.isCurrent) : existing.isCurrent;
+          if (nextCurrent && !existing.isCurrent) {
+            await client.query("UPDATE academic_years SET is_current = FALSE WHERE is_current = TRUE AND id <> $1", [
+              cleanId
+            ]);
+          }
+          const updated = await client.query(
+            "UPDATE academic_years SET name = $1, is_current = $2 WHERE id = $3 RETURNING id, name, is_current",
+            [nextName, nextCurrent, cleanId]
+          );
+          return mapAcademicYearRow(updated.rows[0]);
+        },
+        patch.isCurrent === true
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async setCurrentAcademicYear(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Academic year id");
+    try {
+      return await this.runInTx(
+        tx,
+        async (client) => {
+          const target = await client.query(
+            "SELECT id, name, is_current FROM academic_years WHERE id = $1 FOR UPDATE",
+            [cleanId]
+          );
+          if (target.rows.length === 0) {
+            throw new AppDatabaseError({
+              code: "NOT_FOUND",
+              httpStatus: 404,
+              message: `Academic year "${cleanId}" not found.`
+            });
+          }
+          await client.query("UPDATE academic_years SET is_current = FALSE WHERE is_current = TRUE AND id <> $1", [
+            cleanId
+          ]);
+          const res = await client.query(
+            "UPDATE academic_years SET is_current = TRUE WHERE id = $1 RETURNING id, name, is_current",
+            [cleanId]
+          );
+          return mapAcademicYearRow(res.rows[0]);
+        },
+        true
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Classes
+  // ---------------------------------------------------------------------------
+  async listClasses(includeArchived = false, tx) {
+    try {
+      const sql = includeArchived ? "SELECT id, name, level, archived FROM classes ORDER BY level DESC, name ASC, id ASC" : "SELECT id, name, level, archived FROM classes WHERE archived = FALSE ORDER BY level DESC, name ASC, id ASC";
+      const res = await this.query(tx, sql);
+      return res.rows.map(mapClassRow);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getClassById(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Class id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT id, name, level, archived FROM classes WHERE id = $1",
+        [cleanId]
+      );
+      return res.rows[0] ? mapClassRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createClass(input, tx) {
+    const id = assertNonEmptyString(input?.id, "Class id");
+    const name = assertNonEmptyString(input?.name, "Class name");
+    const level = Number(input?.level);
+    if (!Number.isInteger(level) || level < 1 || level > 12) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Class level must be an integer between 1 and 12."
+      });
+    }
+    const archived = Boolean(input?.archived);
+    try {
+      const res = await this.query(
+        tx,
+        "INSERT INTO classes (id, name, level, archived) VALUES ($1, $2, $3, $4) RETURNING id, name, level, archived",
+        [id, name, level, archived]
+      );
+      return mapClassRow(res.rows[0]);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateClass(id, patch, tx) {
+    const cleanId = assertNonEmptyString(id, "Class id");
+    if (patch.name !== void 0) assertNonEmptyString(patch.name, "Class name");
+    if (patch.level !== void 0) {
+      const lvl = Number(patch.level);
+      if (!Number.isInteger(lvl) || lvl < 1 || lvl > 12) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: "Class level must be an integer between 1 and 12."
+        });
+      }
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          "SELECT id, name, level, archived FROM classes WHERE id = $1 FOR UPDATE",
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const cur = mapClassRow(curRes.rows[0]);
+        const nextName = patch.name !== void 0 ? patch.name.trim() : cur.name;
+        const nextLevel = patch.level !== void 0 ? Number(patch.level) : cur.level;
+        const nextArchived = patch.archived !== void 0 ? Boolean(patch.archived) : cur.archived;
+        const upd = await client.query(
+          "UPDATE classes SET name = $1, level = $2, archived = $3 WHERE id = $4 RETURNING id, name, level, archived",
+          [nextName, nextLevel, nextArchived, cleanId]
+        );
+        return mapClassRow(upd.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteClass(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Class id");
+    try {
+      const res = await this.query(tx, "DELETE FROM classes WHERE id = $1", [cleanId]);
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Divisions
+  // ---------------------------------------------------------------------------
+  async listDivisions(classId, includeArchived = false, tx) {
+    try {
+      const clauses = [];
+      const params = [];
+      if (classId !== void 0 && classId.trim() !== "") {
+        params.push(classId.trim());
+        clauses.push(`class_id = $${params.length}`);
+      }
+      if (!includeArchived) {
+        clauses.push("archived = FALSE");
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const res = await this.query(
+        tx,
+        `SELECT id, class_id, name, room_number, archived FROM divisions ${where} ORDER BY class_id ASC, name ASC, id ASC`,
+        params
+      );
+      return res.rows.map(mapDivisionRow);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getDivisionById(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Division id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT id, class_id, name, room_number, archived FROM divisions WHERE id = $1",
+        [cleanId]
+      );
+      return res.rows[0] ? mapDivisionRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createDivision(input, tx) {
+    const id = assertNonEmptyString(input?.id, "Division id");
+    const classId = assertNonEmptyString(input?.classId, "Class id");
+    const name = assertNonEmptyString(input?.name, "Division name");
+    const roomNumber = input?.roomNumber !== void 0 && input.roomNumber !== null ? String(input.roomNumber).trim() : null;
+    const archived = Boolean(input?.archived);
+    try {
+      const res = await this.query(
+        tx,
+        "INSERT INTO divisions (id, class_id, name, room_number, archived) VALUES ($1, $2, $3, $4, $5) RETURNING id, class_id, name, room_number, archived",
+        [id, classId, name, roomNumber, archived]
+      );
+      return mapDivisionRow(res.rows[0]);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateDivision(id, patch, tx) {
+    const cleanId = assertNonEmptyString(id, "Division id");
+    if (patch.classId !== void 0) assertNonEmptyString(patch.classId, "Class id");
+    if (patch.name !== void 0) assertNonEmptyString(patch.name, "Division name");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          "SELECT id, class_id, name, room_number, archived FROM divisions WHERE id = $1 FOR UPDATE",
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const cur = mapDivisionRow(curRes.rows[0]);
+        const nextClassId = patch.classId !== void 0 ? patch.classId.trim() : cur.classId;
+        const nextName = patch.name !== void 0 ? patch.name.trim() : cur.name;
+        const nextRoom = patch.roomNumber !== void 0 ? patch.roomNumber === null ? null : String(patch.roomNumber).trim() : cur.roomNumber ?? null;
+        const nextArchived = patch.archived !== void 0 ? Boolean(patch.archived) : cur.archived;
+        const upd = await client.query(
+          "UPDATE divisions SET class_id = $1, name = $2, room_number = $3, archived = $4 WHERE id = $5 RETURNING id, class_id, name, room_number, archived",
+          [nextClassId, nextName, nextRoom, nextArchived, cleanId]
+        );
+        return mapDivisionRow(upd.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteDivision(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Division id");
+    try {
+      const res = await this.query(tx, "DELETE FROM divisions WHERE id = $1", [cleanId]);
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Subjects
+  // ---------------------------------------------------------------------------
+  async listSubjects(tx) {
+    try {
+      const res = await this.query(tx, "SELECT id, name, code, icon FROM subjects ORDER BY name ASC, id ASC");
+      return res.rows.map(mapSubjectRow);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getSubjectById(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Subject id");
+    try {
+      const res = await this.query(tx, "SELECT id, name, code, icon FROM subjects WHERE id = $1", [cleanId]);
+      return res.rows[0] ? mapSubjectRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createSubject(input, tx) {
+    const id = assertNonEmptyString(input?.id, "Subject id");
+    const name = assertNonEmptyString(input?.name, "Subject name");
+    const code = input?.code !== void 0 && input.code !== null ? String(input.code).trim() : null;
+    const icon = input?.icon !== void 0 && input.icon !== null ? String(input.icon).trim() : null;
+    try {
+      const res = await this.query(
+        tx,
+        "INSERT INTO subjects (id, name, code, icon) VALUES ($1, $2, $3, $4) RETURNING id, name, code, icon",
+        [id, name, code, icon]
+      );
+      return mapSubjectRow(res.rows[0]);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateSubject(id, patch, tx) {
+    const cleanId = assertNonEmptyString(id, "Subject id");
+    if (patch.name !== void 0) assertNonEmptyString(patch.name, "Subject name");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query("SELECT id, name, code, icon FROM subjects WHERE id = $1 FOR UPDATE", [
+          cleanId
+        ]);
+        if (curRes.rows.length === 0) return null;
+        const cur = mapSubjectRow(curRes.rows[0]);
+        const nextName = patch.name !== void 0 ? patch.name.trim() : cur.name;
+        const nextCode = patch.code !== void 0 ? patch.code === null ? null : String(patch.code).trim() : cur.code ?? null;
+        const nextIcon = patch.icon !== void 0 ? patch.icon === null ? null : String(patch.icon).trim() : cur.icon ?? null;
+        const upd = await client.query(
+          "UPDATE subjects SET name = $1, code = $2, icon = $3 WHERE id = $4 RETURNING id, name, code, icon",
+          [nextName, nextCode, nextIcon, cleanId]
+        );
+        return mapSubjectRow(upd.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteSubject(id, tx) {
+    const cleanId = assertNonEmptyString(id, "Subject id");
+    try {
+      const res = await this.query(tx, "DELETE FROM subjects WHERE id = $1", [cleanId]);
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Class-Subject Offerings
+  // ---------------------------------------------------------------------------
+  async listClassSubjects(classId, tx) {
+    try {
+      const hasClass = classId !== void 0 && classId.trim() !== "";
+      const res = hasClass ? await this.query(
+        tx,
+        "SELECT class_id, subject_id FROM class_subjects WHERE class_id = $1 ORDER BY class_id ASC, subject_id ASC",
+        [classId.trim()]
+      ) : await this.query(
+        tx,
+        "SELECT class_id, subject_id FROM class_subjects ORDER BY class_id ASC, subject_id ASC"
+      );
+      return res.rows.map((r) => ({ classId: String(r.class_id), subjectId: String(r.subject_id) }));
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async addClassSubject(classId, subjectId, tx) {
+    const cleanClassId = assertNonEmptyString(classId, "Class id");
+    const cleanSubjectId = assertNonEmptyString(subjectId, "Subject id");
+    try {
+      const res = await this.query(
+        tx,
+        "INSERT INTO class_subjects (class_id, subject_id) VALUES ($1, $2) RETURNING class_id, subject_id",
+        [cleanClassId, cleanSubjectId]
+      );
+      return { classId: String(res.rows[0].class_id), subjectId: String(res.rows[0].subject_id) };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async removeClassSubject(classId, subjectId, tx) {
+    const cleanClassId = assertNonEmptyString(classId, "Class id");
+    const cleanSubjectId = assertNonEmptyString(subjectId, "Subject id");
+    try {
+      const res = await this.query(
+        tx,
+        "DELETE FROM class_subjects WHERE class_id = $1 AND subject_id = $2",
+        [cleanClassId, cleanSubjectId]
+      );
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async replaceClassSubjects(classId, subjectIds, tx) {
+    const cleanClassId = assertNonEmptyString(classId, "Class id");
+    const uniqueSubjectIds = [...new Set((subjectIds || []).map((s) => assertNonEmptyString(s, "Subject id")))];
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const clsRes = await client.query("SELECT id FROM classes WHERE id = $1 FOR UPDATE", [cleanClassId]);
+        if (clsRes.rows.length === 0) {
+          throw new AppDatabaseError({
+            code: "NOT_FOUND",
+            httpStatus: 404,
+            message: `Class "${cleanClassId}" not found.`
+          });
+        }
+        await client.query("DELETE FROM class_subjects WHERE class_id = $1", [cleanClassId]);
+        for (const subId of uniqueSubjectIds) {
+          await client.query("INSERT INTO class_subjects (class_id, subject_id) VALUES ($1, $2)", [
+            cleanClassId,
+            subId
+          ]);
+        }
+        return uniqueSubjectIds.sort().map((subjectId) => ({ classId: cleanClassId, subjectId }));
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Academic Configuration (Singleton)
+  // ---------------------------------------------------------------------------
+  async getAcademicConfig(tx) {
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT test_badges, overall_badges, standing_tiers FROM academic_config WHERE id = 'default'"
+      );
+      if (res.rows.length === 0) {
+        return { testBadges: [], overallBadges: [], standingTiers: [] };
+      }
+      const row = res.rows[0];
+      return {
+        testBadges: Array.isArray(row.test_badges) ? row.test_badges : [],
+        overallBadges: Array.isArray(row.overall_badges) ? row.overall_badges : [],
+        standingTiers: Array.isArray(row.standing_tiers) ? row.standing_tiers : []
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateAcademicConfig(config, tx) {
+    const testBadges = Array.isArray(config?.testBadges) ? config.testBadges : [];
+    const overallBadges = Array.isArray(config?.overallBadges) ? config.overallBadges : [];
+    const standingTiers = Array.isArray(config?.standingTiers) ? config.standingTiers : [];
+    try {
+      await this.query(
+        tx,
+        `INSERT INTO academic_config (id, test_badges, overall_badges, standing_tiers, updated_at)
+         VALUES ('default', $1::jsonb, $2::jsonb, $3::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE
+           SET test_badges = EXCLUDED.test_badges,
+               overall_badges = EXCLUDED.overall_badges,
+               standing_tiers = EXCLUDED.standing_tiers,
+               updated_at = NOW()`,
+        [JSON.stringify(testBadges), JSON.stringify(overallBadges), JSON.stringify(standingTiers)]
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/attempt-submission.repository.ts
+var EXAM_SUBMIT_GRACE_MS = 60 * 1e3;
+var ATTEMPT_COLUMNS = `
+  id, exam_id, student_id, started_at, completed_at, saved_answers,
+  server_violation_count, processed_event_ids, status, rescheduled
+`;
+var SUBMISSION_COLUMNS = `
+  id, exam_id, student_id, class_id, division_id, answers, manual_grades,
+  feedback, question_evaluations, score, total_marks, percentage, passed,
+  evaluation_status, status, bonus_points_awarded, bonus_points_reversed,
+  cheating_flagged, cheating_details, rescheduled, rescheduled_at,
+  rescheduled_by, deleted, idempotency_key, submitted_at, evaluated_by, evaluated_at
+`;
+function assertNonEmpty(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function toIso(val) {
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+function mapAttemptRow(row) {
+  return {
+    id: String(row.id),
+    examId: String(row.exam_id),
+    studentId: String(row.student_id),
+    startedAt: toIso(row.started_at),
+    completedAt: row.completed_at ? toIso(row.completed_at) : null,
+    savedAnswers: row.saved_answers && typeof row.saved_answers === "object" && !Array.isArray(row.saved_answers) ? row.saved_answers : {},
+    serverViolationCount: Number(row.server_violation_count ?? 0),
+    processedEventIds: Array.isArray(row.processed_event_ids) ? row.processed_event_ids.map(String) : [],
+    status: row.status,
+    rescheduled: Boolean(row.rescheduled)
+  };
+}
+function mapSubmissionRow(row) {
+  return {
+    id: String(row.id),
+    examId: String(row.exam_id),
+    studentId: String(row.student_id),
+    classId: String(row.class_id),
+    divisionId: row.division_id ?? null,
+    answers: row.answers && typeof row.answers === "object" ? row.answers : {},
+    manualGrades: row.manual_grades && typeof row.manual_grades === "object" ? row.manual_grades : {},
+    feedback: row.feedback && typeof row.feedback === "object" ? row.feedback : {},
+    questionEvaluations: row.question_evaluations && typeof row.question_evaluations === "object" ? row.question_evaluations : {},
+    score: Number(row.score),
+    totalMarks: Number(row.total_marks),
+    percentage: Number(row.percentage),
+    passed: row.passed === null || row.passed === void 0 ? null : Boolean(row.passed),
+    evaluationStatus: row.evaluation_status,
+    status: String(row.status),
+    bonusPointsAwarded: Number(row.bonus_points_awarded ?? 0),
+    bonusPointsReversed: Boolean(row.bonus_points_reversed),
+    cheatingFlagged: Boolean(row.cheating_flagged),
+    cheatingDetails: row.cheating_details && typeof row.cheating_details === "object" ? row.cheating_details : {},
+    rescheduled: Boolean(row.rescheduled),
+    rescheduledAt: row.rescheduled_at ? toIso(row.rescheduled_at) : null,
+    rescheduledBy: row.rescheduled_by ?? null,
+    deleted: Boolean(row.deleted),
+    idempotencyKey: row.idempotency_key ?? null,
+    submittedAt: toIso(row.submitted_at),
+    evaluatedBy: row.evaluated_by ?? null,
+    evaluatedAt: row.evaluated_at ? toIso(row.evaluated_at) : null
+  };
+}
+function computeServerAttemptTiming(exam, attempt, nowMs) {
+  const durationMin = Number(exam.duration_minutes);
+  const totalDurationMs = (Number.isFinite(durationMin) && durationMin > 0 ? durationMin : 30) * 60 * 1e3;
+  const windowEndMs = new Date(exam.end_time).getTime();
+  const hasWindowEnd = Number.isFinite(windowEndMs);
+  let personalDeadlineMs = hasWindowEnd ? windowEndMs : nowMs + totalDurationMs;
+  if (attempt?.started_at) {
+    const startedMs = new Date(attempt.started_at).getTime();
+    if (Number.isFinite(startedMs)) {
+      const personalOnlyMs = startedMs + totalDurationMs;
+      personalDeadlineMs = hasWindowEnd ? Math.min(personalOnlyMs, windowEndMs) : personalOnlyMs;
+    }
+  }
+  return {
+    personalDeadlineMs,
+    remainingSeconds: Math.max(0, Math.floor((personalDeadlineMs - nowMs) / 1e3)),
+    isExpired: nowMs > personalDeadlineMs,
+    isBeyondGrace: nowMs > personalDeadlineMs + EXAM_SUBMIT_GRACE_MS
+  };
+}
+var PostgresAttemptSubmissionRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  enforceActorReadAccess(actor, studentId) {
+    if (!actor) return;
+    if (actor.role === "student" && actor.id !== studentId) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_ACCESS",
+        httpStatus: 403,
+        message: "Students can only access their own attempts and submissions."
+      });
+    }
+    if (actor.role === "parent") {
+      const children = actor.linkedChildIds ?? [];
+      if (!children.includes(studentId)) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_ACCESS",
+          httpStatus: 403,
+          message: "Parents can only access linked children records."
+        });
+      }
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Attempts & Answer Saving
+  // ---------------------------------------------------------------------------
+  async findAttemptById(attemptId, tx, actor) {
+    const cleanId = assertNonEmpty(attemptId, "Attempt id");
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${ATTEMPT_COLUMNS} FROM exam_attempts WHERE id = $1`,
+        [cleanId]
+      );
+      if (res.rows.length === 0) return null;
+      const attempt = mapAttemptRow(res.rows[0]);
+      this.enforceActorReadAccess(actor, attempt.studentId);
+      return attempt;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getActiveAttempt(examId, studentId, forUpdate = false, tx) {
+    const cleanExamId = assertNonEmpty(examId, "Exam id");
+    const cleanStudentId = assertNonEmpty(studentId, "Student id");
+    try {
+      const lock = forUpdate ? "FOR UPDATE" : "";
+      const res = await this.query(
+        tx,
+        `SELECT ${ATTEMPT_COLUMNS}
+         FROM exam_attempts
+         WHERE exam_id = $1 AND student_id = $2 AND rescheduled = FALSE
+         LIMIT 1 ${lock}`,
+        [cleanExamId, cleanStudentId]
+      );
+      return res.rows[0] ? mapAttemptRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listAttempts(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.examId) {
+      params.push(filters.examId.trim());
+      clauses.push(`exam_id = $${params.length}`);
+    }
+    if (filters.studentId) {
+      params.push(filters.studentId.trim());
+      clauses.push(`student_id = $${params.length}`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM exam_attempts ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${ATTEMPT_COLUMNS}
+         FROM exam_attempts ${where}
+         ORDER BY started_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapAttemptRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createOrGetAttempt(attempt, tx) {
+    const id = assertNonEmpty(attempt.id, "Attempt id");
+    const examId = assertNonEmpty(attempt.examId, "Exam id");
+    const studentId = assertNonEmpty(attempt.studentId, "Student id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const existing = await this.getActiveAttempt(examId, studentId, true, client);
+        if (existing) return existing;
+        const examRes = await client.query("SELECT id, status FROM exams WHERE id = $1", [examId]);
+        if (examRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Exam "${examId}" not found.` });
+        }
+        if (examRes.rows[0].status !== "published") {
+          throw new AppDatabaseError({
+            code: "EXAM_NOT_PUBLISHED",
+            httpStatus: 400,
+            message: "Exam is not published for student attempts."
+          });
+        }
+        const res = await client.query(
+          `INSERT INTO exam_attempts (
+             id, exam_id, student_id, started_at, completed_at, saved_answers,
+             server_violation_count, processed_event_ids, status, rescheduled
+           ) VALUES ($1, $2, $3, $4, NULL, $5::jsonb, 0, '[]'::jsonb, 'in_progress', FALSE)
+           RETURNING ${ATTEMPT_COLUMNS}`,
+          [
+            id,
+            examId,
+            studentId,
+            attempt.startedAt || (/* @__PURE__ */ new Date()).toISOString(),
+            JSON.stringify(attempt.savedAnswers ?? {})
+          ]
+        );
+        return mapAttemptRow(res.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async saveAttemptAnswers(attemptId, answersPatch, tx, opts) {
+    const cleanId = assertNonEmpty(attemptId, "Attempt id");
+    if (!answersPatch || typeof answersPatch !== "object" || Array.isArray(answersPatch)) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "answersPatch must be a non-null JSON object."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${ATTEMPT_COLUMNS} FROM exam_attempts WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const attempt = mapAttemptRow(curRes.rows[0]);
+        if (opts?.studentId && attempt.studentId !== opts.studentId) {
+          throw new AppDatabaseError({
+            code: "FORBIDDEN_OWNERSHIP",
+            httpStatus: 403,
+            message: "Cannot save answers to another student attempt."
+          });
+        }
+        if (attempt.status === "completed" || attempt.status === "rescheduled" || attempt.rescheduled) {
+          throw new AppDatabaseError({
+            code: "ATTEMPT_CLOSED",
+            httpStatus: 400,
+            message: `Attempt "${cleanId}" is ${attempt.status} and cannot be modified.`
+          });
+        }
+        const examRes = await client.query(
+          "SELECT id, duration_minutes, end_time FROM exams WHERE id = $1",
+          [attempt.examId]
+        );
+        if (examRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: "Linked exam not found." });
+        }
+        const nowMs = (opts?.now ?? /* @__PURE__ */ new Date()).getTime();
+        const timing = computeServerAttemptTiming(
+          examRes.rows[0],
+          { started_at: attempt.startedAt },
+          nowMs
+        );
+        if (attempt.status === "expired" || timing.isExpired) {
+          if (attempt.status !== "expired" && !tx) {
+            await this.pool.query(`UPDATE exam_attempts SET status = 'expired' WHERE id = $1`, [cleanId]);
+          }
+          throw new AppDatabaseError({
+            code: "ATTEMPT_EXPIRED",
+            httpStatus: 403,
+            message: "Examination timer has expired. Further answer updates are not permitted."
+          });
+        }
+        const qRes = await client.query("SELECT id FROM exam_questions WHERE exam_id = $1", [attempt.examId]);
+        const validQIds = new Set(qRes.rows.map((r) => String(r.id)));
+        for (const qId of Object.keys(answersPatch)) {
+          if (!validQIds.has(qId)) {
+            throw new AppDatabaseError({
+              code: "INVALID_QUESTION_ID",
+              httpStatus: 400,
+              message: `Question "${qId}" does not belong to exam "${attempt.examId}".`
+            });
+          }
+        }
+        const merged = { ...attempt.savedAnswers, ...answersPatch };
+        const updRes = await client.query(
+          `UPDATE exam_attempts SET saved_answers = $1::jsonb WHERE id = $2 RETURNING ${ATTEMPT_COLUMNS}`,
+          [JSON.stringify(merged), cleanId]
+        );
+        return mapAttemptRow(updRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async markAttemptExpired(attemptId, tx) {
+    const cleanId = assertNonEmpty(attemptId, "Attempt id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${ATTEMPT_COLUMNS} FROM exam_attempts WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const cur = mapAttemptRow(curRes.rows[0]);
+        if (cur.status === "completed" || cur.status === "rescheduled") {
+          throw new AppDatabaseError({
+            code: "ATTEMPT_CLOSED",
+            httpStatus: 400,
+            message: `Cannot expire attempt in "${cur.status}" state.`
+          });
+        }
+        const updRes = await client.query(
+          `UPDATE exam_attempts SET status = 'expired' WHERE id = $1 RETURNING ${ATTEMPT_COLUMNS}`,
+          [cleanId]
+        );
+        return mapAttemptRow(updRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Submissions, Grading & Idempotency
+  // ---------------------------------------------------------------------------
+  async findActiveSubmission(examId, studentId, tx) {
+    const cleanExamId = assertNonEmpty(examId, "Exam id");
+    const cleanStudentId = assertNonEmpty(studentId, "Student id");
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${SUBMISSION_COLUMNS}
+         FROM submissions
+         WHERE exam_id = $1 AND student_id = $2 AND rescheduled = FALSE AND deleted = FALSE
+         LIMIT 1`,
+        [cleanExamId, cleanStudentId]
+      );
+      return res.rows[0] ? mapSubmissionRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findByIdempotencyKey(examId, studentId, key, tx) {
+    const cleanExamId = assertNonEmpty(examId, "Exam id");
+    const cleanStudentId = assertNonEmpty(studentId, "Student id");
+    const cleanKey = assertNonEmpty(key, "Idempotency key");
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${SUBMISSION_COLUMNS}
+         FROM submissions
+         WHERE exam_id = $1 AND student_id = $2 AND idempotency_key = $3 AND rescheduled = FALSE AND deleted = FALSE
+         LIMIT 1`,
+        [cleanExamId, cleanStudentId, cleanKey]
+      );
+      return res.rows[0] ? mapSubmissionRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findSubmissionById(submissionId, forUpdate = false, tx, actor) {
+    const cleanId = assertNonEmpty(submissionId, "Submission id");
+    try {
+      const lock = forUpdate ? "FOR UPDATE" : "";
+      const res = await this.query(
+        tx,
+        `SELECT ${SUBMISSION_COLUMNS} FROM submissions WHERE id = $1 ${lock}`,
+        [cleanId]
+      );
+      if (res.rows.length === 0) return null;
+      const sub = mapSubmissionRow(res.rows[0]);
+      this.enforceActorReadAccess(actor, sub.studentId);
+      return sub;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listSubmissions(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination(pagination);
+    const clauses = ["rescheduled = FALSE", "deleted = FALSE"];
+    const params = [];
+    if (filters.examId) {
+      params.push(filters.examId.trim());
+      clauses.push(`exam_id = $${params.length}`);
+    }
+    if (filters.studentId) {
+      params.push(filters.studentId.trim());
+      clauses.push(`student_id = $${params.length}`);
+    }
+    if (filters.classId) {
+      params.push(filters.classId.trim());
+      clauses.push(`class_id = $${params.length}`);
+    }
+    if (filters.evaluationStatus) {
+      params.push(filters.evaluationStatus);
+      clauses.push(`evaluation_status = $${params.length}`);
+    }
+    const where = `WHERE ${clauses.join(" AND ")}`;
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM submissions ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${SUBMISSION_COLUMNS}
+         FROM submissions ${where}
+         ORDER BY submitted_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapSubmissionRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createSubmission(submission, tx, opts) {
+    const id = assertNonEmpty(submission.id, "Submission id");
+    const examId = assertNonEmpty(submission.examId, "Exam id");
+    const studentId = assertNonEmpty(submission.studentId, "Student id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (submission.idempotencyKey) {
+          const replay = await this.findByIdempotencyKey(examId, studentId, submission.idempotencyKey, client);
+          if (replay) return replay;
+        }
+        const existingActive = await this.findActiveSubmission(examId, studentId, client);
+        if (existingActive) {
+          throw new AppDatabaseError({
+            code: "DUPLICATE_SUBMISSION",
+            httpStatus: 409,
+            message: "An active submission already exists for this student and exam."
+          });
+        }
+        const examRes = await client.query(
+          `SELECT id, class_id, division_id, status, start_time, end_time, duration_minutes, passing_score, total_marks
+           FROM exams WHERE id = $1`,
+          [examId]
+        );
+        if (examRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Exam "${examId}" not found.` });
+        }
+        const exam = examRes.rows[0];
+        if (exam.status !== "published") {
+          throw new AppDatabaseError({
+            code: "EXAM_NOT_PUBLISHED",
+            httpStatus: 400,
+            message: "Cannot submit to an unpublished exam."
+          });
+        }
+        const activeAttempt = await this.getActiveAttempt(examId, studentId, true, client);
+        if (activeAttempt && (activeAttempt.status === "completed" || activeAttempt.status === "expired")) {
+          throw new AppDatabaseError({
+            code: "ATTEMPT_CLOSED",
+            httpStatus: 400,
+            message: `Attempt is already ${activeAttempt.status}.`
+          });
+        }
+        const nowMs = (opts?.now ?? /* @__PURE__ */ new Date()).getTime();
+        if (opts?.enforceDeadline !== false) {
+          const timing = computeServerAttemptTiming(
+            exam,
+            activeAttempt ? { started_at: activeAttempt.startedAt } : null,
+            nowMs
+          );
+          if (timing.isBeyondGrace) {
+            if (activeAttempt && !tx) {
+              await this.pool.query(`UPDATE exam_attempts SET status = 'expired' WHERE id = $1`, [activeAttempt.id]);
+            }
+            throw new AppDatabaseError({
+              code: "SUBMISSION_EXPIRED",
+              httpStatus: 403,
+              message: "Submission rejected: examination deadline and grace window have expired."
+            });
+          }
+        }
+        const qRes = await client.query(
+          `SELECT id, type, options, correct_answer, tolerance, points
+           FROM exam_questions WHERE exam_id = $1 ORDER BY position ASC, id ASC`,
+          [examId]
+        );
+        const questions = qRes.rows.map((r) => ({
+          id: String(r.id),
+          type: r.type,
+          options: Array.isArray(r.options) ? r.options : [],
+          correctAnswer: r.correct_answer,
+          tolerance: r.tolerance !== null && r.tolerance !== void 0 ? Number(r.tolerance) : void 0,
+          points: Number(r.points)
+        }));
+        const effectiveAnswers = submission.answers && Object.keys(submission.answers).length > 0 ? submission.answers : activeAttempt?.savedAnswers ?? {};
+        let score = 0;
+        let computedTotal = 0;
+        let hasSubjective = false;
+        const questionEvaluations = {};
+        for (const q of questions) {
+          const evalRes = gradeQuestionResponse(q, effectiveAnswers[q.id]);
+          computedTotal += evalRes.maxPoints;
+          if (evalRes.pendingManual) {
+            hasSubjective = true;
+          } else {
+            score += evalRes.awardedPoints;
+          }
+          questionEvaluations[q.id] = {
+            canonicalType: evalRes.canonicalType,
+            maxPoints: evalRes.maxPoints,
+            awardedPoints: evalRes.awardedPoints,
+            isCorrect: evalRes.isCorrect,
+            pendingManual: evalRes.pendingManual
+          };
+        }
+        const totalMarks = questions.length > 0 ? Math.round(computedTotal * 100) / 100 : Number(exam.total_marks ?? 0);
+        const clampedScore = totalMarks > 0 ? Math.max(0, Math.min(totalMarks, Math.round(score * 100) / 100)) : 0;
+        const percentage = totalMarks > 0 ? Math.max(0, Math.min(100, Math.round(clampedScore / totalMarks * 100))) : 0;
+        const passingScore = Number(exam.passing_score ?? 40);
+        const evaluationStatus = hasSubjective ? "pending_manual" : "evaluated";
+        const passed = hasSubjective ? null : percentage >= passingScore;
+        const bonusAwarded = hasSubjective ? 0 : percentage;
+        const submittedIso = submission.submittedAt || new Date(nowMs).toISOString();
+        const insRes = await client.query(
+          `INSERT INTO submissions (
+             id, exam_id, student_id, class_id, division_id, answers, manual_grades,
+             feedback, question_evaluations, score, total_marks, percentage, passed,
+             evaluation_status, status, bonus_points_awarded, bonus_points_reversed,
+             cheating_flagged, cheating_details, rescheduled, deleted, idempotency_key, submitted_at
+           ) VALUES (
+             $1, $2, $3, $4, $5, $6::jsonb, '{}'::jsonb,
+             '{}'::jsonb, $7::jsonb, $8, $9, $10, $11,
+             $12, $13, $14, FALSE,
+             $15, $16::jsonb, FALSE, FALSE, $17, $18
+           )
+           RETURNING ${SUBMISSION_COLUMNS}`,
+          [
+            id,
+            examId,
+            studentId,
+            String(exam.class_id),
+            exam.division_id ?? submission.divisionId ?? null,
+            JSON.stringify(effectiveAnswers),
+            JSON.stringify(questionEvaluations),
+            clampedScore,
+            totalMarks,
+            percentage,
+            passed,
+            evaluationStatus,
+            hasSubjective ? "pending_evaluation" : "evaluated",
+            bonusAwarded,
+            Boolean(submission.cheatingFlagged),
+            JSON.stringify(submission.cheatingDetails ?? {}),
+            submission.idempotencyKey ?? null,
+            submittedIso
+          ]
+        );
+        if (activeAttempt) {
+          await client.query(
+            `UPDATE exam_attempts SET status = 'completed', completed_at = $1 WHERE id = $2`,
+            [submittedIso, activeAttempt.id]
+          );
+        }
+        if (bonusAwarded > 0) {
+          await client.query(
+            `UPDATE users SET bonus_points = GREATEST(0, bonus_points + $1), updated_at = NOW() WHERE id = $2`,
+            [bonusAwarded, studentId]
+          );
+        }
+        return mapSubmissionRow(insRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateSubmissionEvaluation(submissionId, patch, tx, actor) {
+    const cleanId = assertNonEmpty(submissionId, "Submission id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${SUBMISSION_COLUMNS} FROM submissions WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const current = mapSubmissionRow(curRes.rows[0]);
+        if (current.deleted || current.rescheduled) return null;
+        const examRes = await client.query(
+          "SELECT id, class_id, teacher_id, passing_score FROM exams WHERE id = $1",
+          [current.examId]
+        );
+        if (examRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: "Linked exam not found." });
+        }
+        const exam = examRes.rows[0];
+        if (actor?.role === "teacher") {
+          if (exam.teacher_id && exam.teacher_id !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "Teachers can only evaluate submissions for their own exams."
+            });
+          }
+          const taRes = await client.query(
+            "SELECT 1 FROM teacher_assignments WHERE teacher_id = $1 AND class_id = $2 LIMIT 1",
+            [actor.id, current.classId]
+          );
+          if (taRes.rows.length === 0) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_SCOPE",
+              httpStatus: 403,
+              message: "Teacher is not assigned to this submission class."
+            });
+          }
+        }
+        const qRes = await client.query(
+          `SELECT id, type, options, correct_answer, tolerance, points
+           FROM exam_questions WHERE exam_id = $1 ORDER BY position ASC, id ASC`,
+          [current.examId]
+        );
+        const questions = qRes.rows.map((r) => ({
+          id: String(r.id),
+          type: r.type,
+          options: Array.isArray(r.options) ? r.options : [],
+          correctAnswer: r.correct_answer,
+          tolerance: r.tolerance !== null && r.tolerance !== void 0 ? Number(r.tolerance) : void 0,
+          points: Number(r.points)
+        }));
+        const subjectiveQuestions = questions.filter((q) => normalizeQuestionType(q.type, "single") === "subjective");
+        const nextManualGrades = { ...current.manualGrades };
+        if (patch.manualGrades) {
+          for (const [qId, rawScore] of Object.entries(patch.manualGrades)) {
+            const qObj = subjectiveQuestions.find((q) => q.id === qId);
+            if (!qObj) {
+              throw new AppDatabaseError({
+                code: "VALIDATION_ERROR",
+                httpStatus: 400,
+                message: `Question "${qId}" is not a subjective question in this exam.`
+              });
+            }
+            const maxPts = Number(qObj.points);
+            if (rawScore === null || rawScore === void 0 || typeof rawScore === "boolean" || !Number.isFinite(Number(rawScore))) {
+              throw new AppDatabaseError({
+                code: "VALIDATION_ERROR",
+                httpStatus: 400,
+                message: `Invalid mark value for question "${qId}".`
+              });
+            }
+            const numScore = Number(rawScore);
+            if (numScore < 0 || numScore > maxPts) {
+              throw new AppDatabaseError({
+                code: "VALIDATION_ERROR",
+                httpStatus: 400,
+                message: `Awarded marks (${numScore}) for question "${qId}" must be between 0 and ${maxPts}.`
+              });
+            }
+            nextManualGrades[qId] = Math.round(numScore * 100) / 100;
+          }
+        }
+        const missingSubjective = subjectiveQuestions.filter(
+          (q) => typeof nextManualGrades[q.id] !== "number" || !Number.isFinite(nextManualGrades[q.id])
+        );
+        let totalScore = 0;
+        let totalMarks = 0;
+        const questionEvaluations = {};
+        for (const q of questions) {
+          const isSubj = normalizeQuestionType(q.type, "single") === "subjective";
+          const evalRes = gradeQuestionResponse(
+            q,
+            current.answers[q.id],
+            isSubj ? nextManualGrades[q.id] : void 0
+          );
+          totalMarks += evalRes.maxPoints;
+          totalScore += evalRes.awardedPoints;
+          questionEvaluations[q.id] = {
+            canonicalType: evalRes.canonicalType,
+            maxPoints: evalRes.maxPoints,
+            awardedPoints: evalRes.awardedPoints,
+            isCorrect: evalRes.isCorrect,
+            pendingManual: evalRes.pendingManual
+          };
+        }
+        const clampedScore = totalMarks > 0 ? Math.max(0, Math.min(totalMarks, Math.round(totalScore * 100) / 100)) : 0;
+        const percentage = totalMarks > 0 ? Math.max(0, Math.min(100, Math.round(clampedScore / totalMarks * 100))) : 0;
+        const allGraded = missingSubjective.length === 0;
+        const passingScore = Number(exam.passing_score ?? 40);
+        const passed = allGraded ? percentage >= passingScore : null;
+        const evaluationStatus = allGraded ? "evaluated" : "pending_manual";
+        const prevBonus = Math.max(0, current.bonusPointsAwarded);
+        const nextBonus = allGraded ? percentage : 0;
+        if (!current.bonusPointsReversed && prevBonus !== nextBonus) {
+          const delta = nextBonus - prevBonus;
+          await client.query(
+            `UPDATE users SET bonus_points = GREATEST(0, bonus_points + $1), updated_at = NOW() WHERE id = $2`,
+            [delta, current.studentId]
+          );
+        }
+        const nextFeedback = patch.feedback ? { ...current.feedback, ...patch.feedback } : current.feedback;
+        const evaluatedBy = patch.evaluatedBy ?? actor?.id ?? current.evaluatedBy ?? null;
+        const evaluatedAt = patch.evaluatedAt ?? (/* @__PURE__ */ new Date()).toISOString();
+        const updRes = await client.query(
+          `UPDATE submissions
+           SET manual_grades = $1::jsonb,
+               feedback = $2::jsonb,
+               question_evaluations = $3::jsonb,
+               score = $4,
+               total_marks = $5,
+               percentage = $6,
+               passed = $7,
+               evaluation_status = $8,
+               status = $9,
+               bonus_points_awarded = $10,
+               evaluated_by = $11,
+               evaluated_at = $12
+           WHERE id = $13
+           RETURNING ${SUBMISSION_COLUMNS}`,
+          [
+            JSON.stringify(nextManualGrades),
+            JSON.stringify(nextFeedback),
+            JSON.stringify(questionEvaluations),
+            clampedScore,
+            totalMarks,
+            percentage,
+            passed,
+            evaluationStatus,
+            allGraded ? "evaluated" : "pending_evaluation",
+            nextBonus,
+            evaluatedBy,
+            evaluatedAt,
+            cleanId
+          ]
+        );
+        return mapSubmissionRow(updRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async reverseBonusPointsOnce(submissionId, tx) {
+    const cleanId = assertNonEmpty(submissionId, "Submission id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const res = await client.query(
+          `SELECT id, student_id, bonus_points_awarded, bonus_points_reversed
+           FROM submissions WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (res.rows.length === 0) return 0;
+        const row = res.rows[0];
+        const awarded = Math.max(0, Number(row.bonus_points_awarded ?? 0));
+        if (row.bonus_points_reversed || awarded <= 0) {
+          return 0;
+        }
+        await client.query(`UPDATE submissions SET bonus_points_reversed = TRUE WHERE id = $1`, [cleanId]);
+        await client.query(
+          `UPDATE users SET bonus_points = GREATEST(0, bonus_points - $1), updated_at = NOW() WHERE id = $2`,
+          [awarded, String(row.student_id)]
+        );
+        return awarded;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async markSubmissionRescheduled(submissionId, archivedBy, tx) {
+    const cleanId = assertNonEmpty(submissionId, "Submission id");
+    const cleanBy = assertNonEmpty(archivedBy, "ArchivedBy user id");
+    try {
+      await this.runInTx(tx, async (client) => {
+        const sub = await this.findSubmissionById(cleanId, true, client);
+        if (!sub) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Submission "${cleanId}" not found.` });
+        }
+        await this.reverseBonusPointsOnce(cleanId, client);
+        await client.query(
+          `UPDATE submissions
+           SET rescheduled = TRUE, rescheduled_at = NOW(), rescheduled_by = $1
+           WHERE id = $2`,
+          [cleanBy, cleanId]
+        );
+        await client.query(
+          `UPDATE exam_attempts
+           SET status = 'rescheduled', rescheduled = TRUE
+           WHERE exam_id = $1 AND student_id = $2 AND rescheduled = FALSE`,
+          [sub.examId, sub.studentId]
+        );
+        await client.query(
+          `INSERT INTO submission_audits (submission_id, exam_id, student_id, snapshot_payload, archived_reason, archived_by)
+           VALUES ($1, $2, $3, $4::jsonb, 'rescheduled', $5)`,
+          [cleanId, sub.examId, sub.studentId, JSON.stringify(sub), cleanBy]
+        );
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteSubmissionAndArchive(submissionId, deletedBy, tx) {
+    const cleanId = assertNonEmpty(submissionId, "Submission id");
+    const cleanBy = assertNonEmpty(deletedBy, "DeletedBy user id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const sub = await this.findSubmissionById(cleanId, true, client);
+        if (!sub || sub.deleted) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: "Submission record not found" });
+        }
+        await this.reverseBonusPointsOnce(cleanId, client);
+        await client.query(
+          `INSERT INTO submission_audits (submission_id, exam_id, student_id, snapshot_payload, archived_reason, archived_by)
+           VALUES ($1, $2, $3, $4::jsonb, 'deleted', $5)`,
+          [cleanId, sub.examId, sub.studentId, JSON.stringify(sub), cleanBy]
+        );
+        await client.query(`DELETE FROM submissions WHERE id = $1`, [cleanId]);
+        const otherActive = await client.query(
+          `SELECT 1 FROM submissions
+           WHERE exam_id = $1 AND student_id = $2 AND rescheduled = FALSE AND deleted = FALSE
+           LIMIT 1`,
+          [sub.examId, sub.studentId]
+        );
+        if (otherActive.rows.length === 0) {
+          await client.query(
+            `DELETE FROM exam_attempts WHERE exam_id = $1 AND student_id = $2`,
+            [sub.examId, sub.studentId]
+          );
+          await client.query(
+            `UPDATE cheating_audits
+             SET superseded = TRUE
+             WHERE student_id = $1 AND exam_id = $2 AND superseded = FALSE`,
+            [sub.studentId, sub.examId]
+          );
+        }
+        return sub;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Proctoring & Cheating Audits
+  // ---------------------------------------------------------------------------
+  async recordCheatingAudit(audit, tx) {
+    const id = assertNonEmpty(audit?.id, "Cheating audit id");
+    const actionTaken = assertNonEmpty(audit?.actionTaken, "Action taken");
+    try {
+      await this.query(
+        tx,
+        `INSERT INTO cheating_audits (
+           id, occurred_at, student_id, student_name, student_roll_no,
+           exam_id, exam_title, violation_count, action_taken, details
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          id,
+          audit.occurredAt || (/* @__PURE__ */ new Date()).toISOString(),
+          audit.studentId ?? null,
+          audit.studentName ?? null,
+          audit.studentRollNo ?? null,
+          audit.examId ?? null,
+          audit.examTitle ?? null,
+          Math.max(0, Number(audit.violationCount ?? 1) || 0),
+          actionTaken,
+          audit.details ?? null
+        ]
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async recordProctoringEvent(input, tx) {
+    const auditId = assertNonEmpty(input.auditId, "Audit id");
+    const examId = assertNonEmpty(input.examId, "Exam id");
+    const studentId = assertNonEmpty(input.studentId, "Student id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const attempt = await this.getActiveAttempt(examId, studentId, true, client);
+        if (!attempt) {
+          throw new AppDatabaseError({
+            code: "NOT_FOUND",
+            httpStatus: 404,
+            message: "Active exam attempt not found for proctoring event."
+          });
+        }
+        if (attempt.status === "completed" || attempt.status === "expired" || attempt.status === "rescheduled") {
+          throw new AppDatabaseError({
+            code: "ATTEMPT_CLOSED",
+            httpStatus: 403,
+            message: `Cannot log proctoring event on ${attempt.status} attempt.`
+          });
+        }
+        const cleanEventId = input.eventId ? String(input.eventId).trim() : "";
+        if (cleanEventId && attempt.processedEventIds.includes(cleanEventId)) {
+          const currentCount = attempt.serverViolationCount;
+          const actionTaken2 = currentCount >= 3 ? "Flagged & Force-Submitted" : currentCount === 2 ? "Warning 2" : "Warning 1";
+          return { duplicate: true, violationCount: currentCount, actionTaken: actionTaken2, attemptId: attempt.id };
+        }
+        const nextCount = Math.max(
+          attempt.serverViolationCount + 1,
+          Number.isFinite(Number(input.violationCount)) ? Math.floor(Number(input.violationCount)) : 1
+        );
+        const nextEventIds = cleanEventId ? [...attempt.processedEventIds, cleanEventId].slice(-100) : attempt.processedEventIds;
+        await client.query(
+          `UPDATE exam_attempts
+           SET server_violation_count = $1, processed_event_ids = $2::jsonb
+           WHERE id = $3`,
+          [nextCount, JSON.stringify(nextEventIds), attempt.id]
+        );
+        const actionTaken = nextCount >= 3 ? "Flagged & Force-Submitted" : nextCount === 2 ? "Warning 2" : "Warning 1";
+        await this.recordCheatingAudit(
+          {
+            id: auditId,
+            occurredAt: (input.now ?? /* @__PURE__ */ new Date()).toISOString(),
+            studentId,
+            studentName: input.studentName ?? null,
+            studentRollNo: input.studentRollNo ?? null,
+            examId,
+            examTitle: input.examTitle ?? null,
+            violationCount: nextCount,
+            actionTaken,
+            details: input.reason ?? `Window blur focus switch detected (#${nextCount})`
+          },
+          client
+        );
+        return { duplicate: false, violationCount: nextCount, actionTaken, attemptId: attempt.id };
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/audit.repository.ts
+function normalizePagination2(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function toIso2(val) {
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+function sanitizeAuditPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return {};
+  const clone = { ...payload };
+  delete clone.password;
+  delete clone.passwordHash;
+  delete clone.password_hash;
+  delete clone.token;
+  delete clone.jwt;
+  return clone;
+}
+var PostgresAuditRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  assertAuditReadAccess(actor, scopedStudentId) {
+    if (!actor) return;
+    if (actor.role === "superadmin") return;
+    if (actor.role === "student" && scopedStudentId && actor.id === scopedStudentId) return;
+    throw new AppDatabaseError({
+      code: "FORBIDDEN_ACCESS",
+      httpStatus: 403,
+      message: "Not authorized to access institutional audit records."
+    });
+  }
+  async listLoginAudits(filters = {}, pagination, actor, tx) {
+    this.assertAuditReadAccess(actor);
+    const { page, limit, offset } = normalizePagination2(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.userId) {
+      params.push(filters.userId.trim());
+      clauses.push(`user_id = $${params.length}`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM login_audits ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT id, occurred_at, user_id, user_name, role, identifier, ip_address, user_agent, status, failure_reason
+         FROM login_audits ${where}
+         ORDER BY occurred_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map((r) => ({
+          id: String(r.id),
+          occurredAt: toIso2(r.occurred_at),
+          userId: r.user_id ?? null,
+          userName: r.user_name ?? null,
+          role: String(r.role),
+          identifier: String(r.identifier),
+          ipAddress: r.ip_address ?? null,
+          userAgent: r.user_agent ?? null,
+          status: r.status,
+          failureReason: r.failure_reason ?? null
+        })),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listCheatingAudits(filters = {}, pagination, actor, tx) {
+    this.assertAuditReadAccess(actor, filters.studentId);
+    const { page, limit, offset } = normalizePagination2(pagination);
+    const clauses = [];
+    const params = [];
+    if (!filters.includeSuperseded) {
+      clauses.push("superseded = FALSE");
+    }
+    if (filters.examId) {
+      params.push(filters.examId.trim());
+      clauses.push(`exam_id = $${params.length}`);
+    }
+    if (filters.studentId) {
+      params.push(filters.studentId.trim());
+      clauses.push(`student_id = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM cheating_audits ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT id, occurred_at, student_id, student_name, student_roll_no, exam_id, exam_title,
+                violation_count, action_taken, details, superseded, superseded_at, superseded_reason, exam_deleted
+         FROM cheating_audits ${where}
+         ORDER BY occurred_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map((r) => ({
+          id: String(r.id),
+          occurredAt: toIso2(r.occurred_at),
+          studentId: r.student_id ?? null,
+          studentName: r.student_name ?? null,
+          studentRollNo: r.student_roll_no ?? null,
+          examId: r.exam_id ?? null,
+          examTitle: r.exam_title ?? null,
+          violationCount: Number(r.violation_count ?? 0),
+          actionTaken: String(r.action_taken),
+          details: r.details ?? null,
+          superseded: Boolean(r.superseded),
+          supersededAt: r.superseded_at ? toIso2(r.superseded_at) : null,
+          supersededReason: r.superseded_reason ?? null,
+          examDeleted: Boolean(r.exam_deleted)
+        })),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listSubmissionAudits(filters = {}, pagination, actor, tx) {
+    this.assertAuditReadAccess(actor);
+    const { page, limit, offset } = normalizePagination2(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.examId) {
+      params.push(filters.examId.trim());
+      clauses.push(`exam_id = $${params.length}`);
+    }
+    if (filters.studentId) {
+      params.push(filters.studentId.trim());
+      clauses.push(`student_id = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM submission_audits ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT audit_id, submission_id, exam_id, student_id, snapshot_payload, archived_reason, archived_at, archived_by
+         FROM submission_audits ${where}
+         ORDER BY archived_at DESC, audit_id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map((r) => ({
+          auditId: Number(r.audit_id),
+          submissionId: String(r.submission_id),
+          examId: r.exam_id ?? null,
+          studentId: r.student_id ?? null,
+          snapshotPayload: sanitizeAuditPayload(r.snapshot_payload),
+          archivedReason: String(r.archived_reason),
+          archivedAt: toIso2(r.archived_at),
+          archivedBy: r.archived_by ?? null
+        })),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listDeletedCredentialAudits(filters = {}, pagination, actor, tx) {
+    this.assertAuditReadAccess(actor);
+    const { page, limit, offset } = normalizePagination2(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.deletedBy) {
+      params.push(filters.deletedBy.trim());
+      clauses.push(`deleted_by = $${params.length}`);
+    }
+    if (filters.role) {
+      params.push(filters.role);
+      clauses.push(`role = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(
+        tx,
+        `SELECT COUNT(*)::int AS total FROM deleted_credential_audits ${where}`,
+        params
+      );
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT id, deleted_at, deleted_user_id, deleted_user_name, role, identifier, deleted_by, reason
+         FROM deleted_credential_audits ${where}
+         ORDER BY deleted_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map((r) => ({
+          id: String(r.id),
+          deletedAt: toIso2(r.deleted_at),
+          deletedUserName: String(r.deleted_user_name),
+          role: r.role,
+          identifier: String(r.identifier),
+          deletedBy: String(r.deleted_by),
+          reason: r.reason ?? null
+        })),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/school-notice.repository.ts
+var NOTICE_COLUMNS = `
+  id, title, content, category, target_audience,
+  author_id, author_name, author_role, created_at
+`;
+function assertNonEmpty2(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination3(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function mapNoticeRow(row) {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    content: String(row.content),
+    category: String(row.category),
+    targetAudience: String(row.target_audience ?? "All"),
+    authorId: row.author_id ?? null,
+    authorName: String(row.author_name),
+    authorRole: String(row.author_role),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+  };
+}
+function isNoticeVisibleToActor(actor, notice) {
+  if (!actor) return true;
+  if (actor.role === "superadmin") return true;
+  const rawAud = String(notice.targetAudience || "All").trim().toLowerCase();
+  if (!rawAud || rawAud === "all") return true;
+  if (actor.role === "teacher") {
+    if (notice.authorId && notice.authorId === actor.id) return true;
+    return rawAud.includes("faculty") || rawAud.includes("teacher") || rawAud.includes("staff");
+  }
+  if (actor.role === "student") {
+    return rawAud.includes("student");
+  }
+  if (actor.role === "parent") {
+    return rawAud.includes("parent");
+  }
+  return false;
+}
+var PostgresSchoolNoticeRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async findById(noticeId, tx, actor) {
+    const cleanId = assertNonEmpty2(noticeId, "Notice id");
+    try {
+      const res = await this.query(tx, `SELECT ${NOTICE_COLUMNS} FROM school_notices WHERE id = $1`, [cleanId]);
+      if (res.rows.length === 0) return null;
+      const notice = mapNoticeRow(res.rows[0]);
+      if (!isNoticeVisibleToActor(actor, notice)) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_ACCESS",
+          httpStatus: 403,
+          message: "Access denied: notice is not visible to your role."
+        });
+      }
+      return notice;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listNotices(audience, tx, actor, pagination) {
+    const { page, limit, offset } = normalizePagination3(pagination);
+    const clauses = [];
+    const params = [];
+    if (actor && actor.role !== "superadmin") {
+      if (actor.role === "teacher") {
+        params.push(actor.id);
+        clauses.push(
+          `(LOWER(target_audience) = 'all' OR author_id = $${params.length} OR LOWER(target_audience) LIKE '%faculty%' OR LOWER(target_audience) LIKE '%teacher%' OR LOWER(target_audience) LIKE '%staff%')`
+        );
+      } else if (actor.role === "student") {
+        clauses.push(`(LOWER(target_audience) = 'all' OR LOWER(target_audience) LIKE '%student%')`);
+      } else if (actor.role === "parent") {
+        clauses.push(`(LOWER(target_audience) = 'all' OR LOWER(target_audience) LIKE '%parent%')`);
+      }
+    }
+    if (audience && audience.trim()) {
+      params.push(`%${audience.trim().toLowerCase()}%`);
+      clauses.push(`(LOWER(target_audience) = 'all' OR LOWER(target_audience) LIKE $${params.length})`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM school_notices ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${NOTICE_COLUMNS}
+         FROM school_notices ${where}
+         ORDER BY created_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapNoticeRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createNotice(notice, tx, actor) {
+    if (actor && actor.role !== "teacher" && actor.role !== "superadmin") {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_ACCESS",
+        httpStatus: 403,
+        message: "Only teachers and superadmin may publish notices."
+      });
+    }
+    if (actor?.role === "teacher" && notice.authorId && notice.authorId !== actor.id) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_OWNERSHIP",
+        httpStatus: 403,
+        message: "Cannot publish a notice under another author identifier."
+      });
+    }
+    const id = assertNonEmpty2(notice.id, "Notice id");
+    const title = assertNonEmpty2(notice.title, "Notice title");
+    const content = assertNonEmpty2(notice.content, "Notice content");
+    const category = assertNonEmpty2(notice.category || "General Announcement", "Notice category");
+    const targetAudience = assertNonEmpty2(notice.targetAudience || "All", "Target audience");
+    const authorName = assertNonEmpty2(notice.authorName, "Author name");
+    const authorRole = assertNonEmpty2(notice.authorRole, "Author role");
+    const authorId = actor?.role === "teacher" ? actor.id : notice.authorId ?? null;
+    try {
+      const res = await this.query(
+        tx,
+        `INSERT INTO school_notices (
+           id, title, content, category, target_audience,
+           author_id, author_name, author_role, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         RETURNING ${NOTICE_COLUMNS}`,
+        [
+          id,
+          title,
+          content,
+          category,
+          targetAudience,
+          authorId,
+          authorName,
+          authorRole,
+          notice.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+        ]
+      );
+      return mapNoticeRow(res.rows[0]);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteNotice(noticeId, tx, actor) {
+    const cleanId = assertNonEmpty2(noticeId, "Notice id");
+    if (actor && actor.role !== "teacher" && actor.role !== "superadmin") {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_ACCESS",
+        httpStatus: 403,
+        message: "Only teachers and superadmin may delete notices."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (actor?.role === "teacher") {
+          const curRes = await client.query(
+            `SELECT ${NOTICE_COLUMNS} FROM school_notices WHERE id = $1 FOR UPDATE`,
+            [cleanId]
+          );
+          if (curRes.rows.length === 0) return false;
+          const cur = mapNoticeRow(curRes.rows[0]);
+          if (cur.authorId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "Unauthorized: teachers can only delete notices they authored."
+            });
+          }
+        }
+        const delRes = await client.query("DELETE FROM school_notices WHERE id = $1", [cleanId]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/study-material.repository.ts
+var MATERIAL_COLUMNS = `
+  id, title, description, subject_id, class_id, division_id,
+  teacher_id, type, url, file_name, file_size, created_at
+`;
+function assertNonEmpty3(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination4(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function mapMaterialRow(row) {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    description: row.description ?? null,
+    subjectId: String(row.subject_id),
+    classId: String(row.class_id),
+    divisionId: row.division_id ?? null,
+    teacherId: row.teacher_id ?? null,
+    type: row.type,
+    url: String(row.url),
+    fileName: row.file_name ?? null,
+    fileSize: row.file_size ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+  };
+}
+var PostgresStudyMaterialRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async verifyTeacherClassAccess(client, teacherId, classId, subjectId) {
+    const params = [teacherId, classId];
+    let subjClause = "";
+    if (subjectId) {
+      params.push(subjectId);
+      subjClause = "AND subject_id = $3";
+    }
+    const res = await client.query(
+      `SELECT 1 FROM teacher_assignments WHERE teacher_id = $1 AND class_id = $2 ${subjClause} LIMIT 1`,
+      params
+    );
+    if (res.rows.length === 0) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_SCOPE",
+        httpStatus: 403,
+        message: `Teacher "${teacherId}" is not assigned to class "${classId}".`
+      });
+    }
+  }
+  async findById(materialId, tx) {
+    const cleanId = assertNonEmpty3(materialId, "Material id");
+    try {
+      const res = await this.query(tx, `SELECT ${MATERIAL_COLUMNS} FROM study_materials WHERE id = $1`, [cleanId]);
+      return res.rows[0] ? mapMaterialRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listStudyMaterials(filters = {}, tx, actor, pagination) {
+    const { page, limit, offset } = normalizePagination4(pagination);
+    const clauses = [];
+    const params = [];
+    if (actor?.role === "teacher") {
+      params.push(actor.id);
+      clauses.push(
+        `EXISTS (SELECT 1 FROM teacher_assignments ta WHERE ta.teacher_id = $${params.length} AND ta.class_id = study_materials.class_id)`
+      );
+    }
+    if (filters.classId) {
+      params.push(filters.classId.trim());
+      clauses.push(`class_id = $${params.length}`);
+    }
+    if (filters.subjectId) {
+      params.push(filters.subjectId.trim());
+      clauses.push(`subject_id = $${params.length}`);
+    }
+    if (filters.divisionId) {
+      const div = filters.divisionId.trim();
+      if (div.toLowerCase() === "all") {
+        clauses.push("division_id IS NULL");
+      } else {
+        params.push(div);
+        clauses.push(`(division_id IS NULL OR division_id = $${params.length})`);
+      }
+    }
+    if (filters.teacherId) {
+      params.push(filters.teacherId.trim());
+      clauses.push(`teacher_id = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM study_materials ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${MATERIAL_COLUMNS}
+         FROM study_materials ${where}
+         ORDER BY created_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapMaterialRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createStudyMaterial(material, tx, actor) {
+    const id = assertNonEmpty3(material.id, "Material id");
+    const title = assertNonEmpty3(material.title, "Material title");
+    const subjectId = assertNonEmpty3(material.subjectId, "Subject id");
+    const classId = assertNonEmpty3(material.classId, "Class id");
+    const url = assertNonEmpty3(material.url, "Material URL");
+    if (material.type !== "file" && material.type !== "link") {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: 'Study material type must be "file" or "link".'
+      });
+    }
+    if (url.startsWith("data:")) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Inline binary data URIs are not permitted; store file references only."
+      });
+    }
+    if (actor?.role === "teacher" && material.teacherId && material.teacherId !== actor.id) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_OWNERSHIP",
+        httpStatus: 403,
+        message: "Cannot create study material under another teacher identifier."
+      });
+    }
+    const divisionId = material.divisionId && material.divisionId.trim() !== "" && material.divisionId.trim().toLowerCase() !== "all" ? material.divisionId.trim() : null;
+    const effectiveTeacherId = actor?.role === "teacher" ? actor.id : material.teacherId ?? null;
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const clsRes = await client.query("SELECT id, archived FROM classes WHERE id = $1", [classId]);
+        if (clsRes.rows.length === 0 || clsRes.rows[0].archived) {
+          throw new AppDatabaseError({ code: "INVALID_REFERENCE", httpStatus: 400, message: `Invalid class "${classId}".` });
+        }
+        const subjRes = await client.query("SELECT id FROM subjects WHERE id = $1", [subjectId]);
+        if (subjRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "INVALID_REFERENCE", httpStatus: 400, message: `Invalid subject "${subjectId}".` });
+        }
+        if (divisionId) {
+          const divRes = await client.query("SELECT id, class_id, archived FROM divisions WHERE id = $1", [divisionId]);
+          if (divRes.rows.length === 0 || divRes.rows[0].archived || divRes.rows[0].class_id !== classId) {
+            throw new AppDatabaseError({
+              code: "INVALID_REFERENCE",
+              httpStatus: 400,
+              message: `Invalid division "${divisionId}" for class "${classId}".`
+            });
+          }
+        }
+        if (actor?.role === "teacher") {
+          await this.verifyTeacherClassAccess(client, actor.id, classId, subjectId);
+        }
+        const res = await client.query(
+          `INSERT INTO study_materials (
+             id, title, description, subject_id, class_id, division_id,
+             teacher_id, type, url, file_name, file_size, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+           RETURNING ${MATERIAL_COLUMNS}`,
+          [
+            id,
+            title,
+            material.description ?? null,
+            subjectId,
+            classId,
+            divisionId,
+            effectiveTeacherId,
+            material.type,
+            url,
+            material.fileName ?? null,
+            material.fileSize ?? null,
+            material.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+          ]
+        );
+        return mapMaterialRow(res.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteStudyMaterial(materialId, tx, actor) {
+    const cleanId = assertNonEmpty3(materialId, "Material id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (actor?.role === "teacher") {
+          const curRes = await client.query(
+            `SELECT ${MATERIAL_COLUMNS} FROM study_materials WHERE id = $1 FOR UPDATE`,
+            [cleanId]
+          );
+          if (curRes.rows.length === 0) return false;
+          const cur = mapMaterialRow(curRes.rows[0]);
+          if (cur.teacherId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only delete your own study materials."
+            });
+          }
+          await this.verifyTeacherClassAccess(client, actor.id, cur.classId);
+        }
+        const delRes = await client.query("DELETE FROM study_materials WHERE id = $1", [cleanId]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/support-ticket.repository.ts
+var TICKET_COLUMNS = `
+  id, parent_id, student_id, recipient_id, subject, category,
+  message, status, priority, created_at, updated_at
+`;
+var REPLY_COLUMNS = `
+  id, ticket_id, sender_id, sender_name, sender_role, message, created_at
+`;
+var VALID_TICKET_STATUSES = ["Open", "In Progress", "Resolved"];
+function assertNonEmpty4(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination5(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function toIso3(val) {
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+function mapTicketRow(row) {
+  return {
+    id: String(row.id),
+    parentId: String(row.parent_id),
+    studentId: String(row.student_id),
+    recipientId: row.recipient_id ?? null,
+    subject: String(row.subject),
+    category: String(row.category),
+    message: String(row.message),
+    status: row.status,
+    priority: String(row.priority ?? "medium"),
+    createdAt: toIso3(row.created_at),
+    updatedAt: toIso3(row.updated_at)
+  };
+}
+var PostgresSupportTicketRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  enforceTicketAccess(actor, ticket) {
+    if (!actor) return;
+    if (actor.role === "superadmin") return;
+    if (actor.role === "parent" && ticket.parentId === actor.id) return;
+    if (actor.role === "teacher" && ticket.recipientId === actor.id) return;
+    throw new AppDatabaseError({
+      code: "FORBIDDEN_ACCESS",
+      httpStatus: 403,
+      message: "Not authorized to access or modify this support ticket."
+    });
+  }
+  async findById(ticketId, tx, actor) {
+    const cleanId = assertNonEmpty4(ticketId, "Ticket id");
+    try {
+      const res = await this.query(tx, `SELECT ${TICKET_COLUMNS} FROM support_tickets WHERE id = $1`, [cleanId]);
+      if (res.rows.length === 0) return null;
+      const ticket = mapTicketRow(res.rows[0]);
+      this.enforceTicketAccess(actor, ticket);
+      return ticket;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listSupportTickets(filters = {}, tx, actor, pagination) {
+    const { page, limit, offset } = normalizePagination5(pagination);
+    const clauses = [];
+    const params = [];
+    if (actor) {
+      if (actor.role === "student") {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_ACCESS",
+          httpStatus: 403,
+          message: "Students are not authorized to view support tickets."
+        });
+      }
+      if (actor.role === "parent") {
+        params.push(actor.id);
+        clauses.push(`parent_id = $${params.length}`);
+      } else if (actor.role === "teacher") {
+        params.push(actor.id);
+        clauses.push(`recipient_id = $${params.length}`);
+      }
+    }
+    if (filters.parentId && actor?.role !== "parent") {
+      params.push(filters.parentId.trim());
+      clauses.push(`parent_id = $${params.length}`);
+    }
+    if (filters.recipientId && actor?.role !== "teacher") {
+      params.push(filters.recipientId.trim());
+      clauses.push(`recipient_id = $${params.length}`);
+    }
+    if (filters.status) {
+      if (!VALID_TICKET_STATUSES.includes(filters.status)) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: "Invalid ticket status."
+        });
+      }
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM support_tickets ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${TICKET_COLUMNS}
+         FROM support_tickets ${where}
+         ORDER BY created_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapTicketRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createSupportTicket(ticket, tx, actor) {
+    const id = assertNonEmpty4(ticket.id, "Ticket id");
+    const parentId = actor?.role === "parent" ? actor.id : assertNonEmpty4(ticket.parentId, "Parent id");
+    const studentId = assertNonEmpty4(ticket.studentId, "Student id");
+    const recipientId = assertNonEmpty4(ticket.recipientId, "Recipient teacher id");
+    const subject = assertNonEmpty4(ticket.subject, "Ticket subject");
+    const message = assertNonEmpty4(ticket.message, "Ticket message");
+    if (actor?.role === "parent" && ticket.parentId && ticket.parentId !== actor.id) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_OWNERSHIP",
+        httpStatus: 403,
+        message: "Cannot open a ticket under another parent identifier."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const pcRes = await client.query(
+          "SELECT 1 FROM parent_children WHERE parent_id = $1 AND student_id = $2 LIMIT 1",
+          [parentId, studentId]
+        );
+        if (pcRes.rows.length === 0) {
+          throw new AppDatabaseError({
+            code: "FORBIDDEN_SCOPE",
+            httpStatus: 403,
+            message: "Parent may only open tickets for linked children."
+          });
+        }
+        const recRes = await client.query("SELECT id, role FROM users WHERE id = $1", [recipientId]);
+        if (recRes.rows.length === 0 || recRes.rows[0].role !== "teacher") {
+          throw new AppDatabaseError({
+            code: "INVALID_REFERENCE",
+            httpStatus: 400,
+            message: "Ticket recipient must be a valid teacher."
+          });
+        }
+        const dupRes = await client.query(
+          `SELECT id FROM support_tickets
+           WHERE parent_id = $1 AND student_id = $2
+             AND LOWER(TRIM(subject)) = LOWER($3)
+             AND LOWER(TRIM(message)) = LOWER($4)
+             AND status = 'Open'
+           LIMIT 1`,
+          [parentId, studentId, subject, message]
+        );
+        if (dupRes.rows.length > 0) {
+          throw new AppDatabaseError({
+            code: "DUPLICATE_OPEN_TICKET",
+            httpStatus: 409,
+            message: "An identical open support ticket already exists."
+          });
+        }
+        const res = await client.query(
+          `INSERT INTO support_tickets (
+             id, parent_id, student_id, recipient_id, subject, category,
+             message, status, priority, created_at, updated_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'Open', $8, $9, $10)
+           RETURNING ${TICKET_COLUMNS}`,
+          [
+            id,
+            parentId,
+            studentId,
+            recipientId,
+            subject,
+            ticket.category || "Subject Academic Query",
+            message,
+            ticket.priority || "medium",
+            ticket.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+            ticket.updatedAt || ticket.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+          ]
+        );
+        return mapTicketRow(res.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async addTicketReply(ticketId, reply, tx, actor) {
+    const cleanTicketId = assertNonEmpty4(ticketId, "Ticket id");
+    const replyId = assertNonEmpty4(reply?.id, "Reply id");
+    const senderName = assertNonEmpty4(reply?.senderName, "Sender name");
+    const senderRole = assertNonEmpty4(reply?.senderRole, "Sender role");
+    const message = assertNonEmpty4(reply?.message, "Reply message");
+    try {
+      await this.runInTx(tx, async (client) => {
+        const tRes = await client.query(
+          `SELECT ${TICKET_COLUMNS} FROM support_tickets WHERE id = $1 FOR UPDATE`,
+          [cleanTicketId]
+        );
+        if (tRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Ticket "${cleanTicketId}" not found.` });
+        }
+        const ticket = mapTicketRow(tRes.rows[0]);
+        this.enforceTicketAccess(actor, ticket);
+        await client.query(
+          `INSERT INTO ticket_replies (id, ticket_id, sender_id, sender_name, sender_role, message, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            replyId,
+            cleanTicketId,
+            actor?.id ?? reply.senderId ?? null,
+            senderName,
+            senderRole,
+            message,
+            reply.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+          ]
+        );
+        const nextStatus = (senderRole === "teacher" || senderRole === "superadmin") && ticket.status === "Open" ? "In Progress" : ticket.status;
+        await client.query(
+          `UPDATE support_tickets SET status = $1, updated_at = NOW() WHERE id = $2`,
+          [nextStatus, cleanTicketId]
+        );
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listTicketReplies(ticketId, tx, actor) {
+    const cleanTicketId = assertNonEmpty4(ticketId, "Ticket id");
+    try {
+      const ticket = await this.findById(cleanTicketId, tx, actor);
+      if (!ticket) {
+        throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Ticket "${cleanTicketId}" not found.` });
+      }
+      const res = await this.query(
+        tx,
+        `SELECT ${REPLY_COLUMNS} FROM ticket_replies WHERE ticket_id = $1 ORDER BY created_at ASC, id ASC`,
+        [cleanTicketId]
+      );
+      return res.rows.map((r) => ({
+        id: String(r.id),
+        ticketId: String(r.ticket_id),
+        senderId: r.sender_id ?? null,
+        senderName: String(r.sender_name),
+        senderRole: String(r.sender_role),
+        message: String(r.message),
+        createdAt: toIso3(r.created_at)
+      }));
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateTicketStatus(ticketId, status, tx, actor) {
+    const cleanId = assertNonEmpty4(ticketId, "Ticket id");
+    if (!VALID_TICKET_STATUSES.includes(status)) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Invalid ticket status. Must be Open, In Progress, or Resolved."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${TICKET_COLUMNS} FROM support_tickets WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const ticket = mapTicketRow(curRes.rows[0]);
+        if (actor && actor.role !== "superadmin") {
+          if (actor.role !== "teacher" || ticket.recipientId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_ACCESS",
+              httpStatus: 403,
+              message: "Only the assigned teacher or superadmin can update ticket status."
+            });
+          }
+        }
+        const updRes = await client.query(
+          `UPDATE support_tickets SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING ${TICKET_COLUMNS}`,
+          [status, cleanId]
+        );
+        return mapTicketRow(updRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteSupportTicket(ticketId, tx, actor) {
+    const cleanId = assertNonEmpty4(ticketId, "Ticket id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${TICKET_COLUMNS} FROM support_tickets WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return false;
+        const ticket = mapTicketRow(curRes.rows[0]);
+        if (actor && actor.role !== "superadmin") {
+          if (actor.role !== "parent" || ticket.parentId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_ACCESS",
+              httpStatus: 403,
+              message: "Not authorized to delete this support ticket."
+            });
+          }
+        }
+        const delRes = await client.query(`DELETE FROM support_tickets WHERE id = $1`, [cleanId]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/communication.repository.ts
+var PostgresCommunicationRepository = class {
+  constructor(pool2) {
+    this.notices = new PostgresSchoolNoticeRepository(pool2);
+    this.studyMaterials = new PostgresStudyMaterialRepository(pool2);
+    this.supportTickets = new PostgresSupportTicketRepository(pool2);
+  }
+  async listNotices(audience, tx) {
+    const res = await this.notices.listNotices(audience, tx);
+    return res.items;
+  }
+  async createNotice(notice, tx) {
+    const created = await this.notices.createNotice(notice, tx);
+    return created;
+  }
+  async listStudyMaterials(filters, tx, actor) {
+    const res = await this.studyMaterials.listStudyMaterials(filters, tx, actor);
+    return res.items;
+  }
+  async createStudyMaterial(material, tx, actor) {
+    return this.studyMaterials.createStudyMaterial(material, tx, actor);
+  }
+  async deleteStudyMaterial(materialId, tx, actor) {
+    return this.studyMaterials.deleteStudyMaterial(materialId, tx, actor);
+  }
+  async listSupportTickets(filters, tx, actor) {
+    const res = await this.supportTickets.listSupportTickets(filters, tx, actor);
+    return res.items;
+  }
+  async createSupportTicket(ticket, tx, actor) {
+    return this.supportTickets.createSupportTicket(ticket, tx, actor);
+  }
+  async addTicketReply(ticketId, reply, tx, actor) {
+    return this.supportTickets.addTicketReply(ticketId, reply, tx, actor);
+  }
+};
+
+// server/postgres/exam.repository.ts
+var EXAM_COLUMNS = `
+  id, title, description, subject_id, class_id, division_id, is_all_divisions,
+  teacher_id, status, start_time, end_time, duration_minutes, passing_score,
+  total_marks, created_at, updated_at
+`;
+var EXAM_QUESTION_COLUMNS = `
+  id, exam_id, position, text, type, options, correct_answer,
+  tolerance, explanation, points, image_url
+`;
+var VALID_STATUSES = ["draft", "published", "completed", "cancelled"];
+function assertNonEmpty5(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination6(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function parseIsoTimestamp(val, field) {
+  const raw = typeof val === "string" ? val.trim() : "";
+  const d = new Date(raw);
+  if (!raw || Number.isNaN(d.getTime())) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} must be a valid ISO timestamp.`
+    });
+  }
+  return d.toISOString();
+}
+function mapExamQuestionRow(row) {
+  const canonicalType = normalizeQuestionType(row.type, null);
+  if (!canonicalType) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_DATA",
+      httpStatus: 500,
+      message: `Stored exam question type "${String(row.type)}" is unsupported.`
+    });
+  }
+  if (!Array.isArray(row.options)) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_JSONB_DATA",
+      httpStatus: 500,
+      message: "Stored exam question options JSONB is malformed."
+    });
+  }
+  return {
+    id: String(row.id),
+    examId: String(row.exam_id),
+    position: Number(row.position),
+    text: String(row.text),
+    type: canonicalType,
+    options: row.options.map((o) => ({ id: String(o.id), text: String(o.text) })),
+    correctAnswer: row.correct_answer ?? null,
+    tolerance: row.tolerance === null || row.tolerance === void 0 ? null : Number(row.tolerance),
+    explanation: row.explanation ?? null,
+    points: Number(row.points),
+    imageUrl: row.image_url ?? null
+  };
+}
+function mapExamRow(row, questions) {
+  const isAll = Boolean(row.is_all_divisions);
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    description: String(row.description ?? ""),
+    subjectId: String(row.subject_id),
+    classId: String(row.class_id),
+    divisionId: isAll ? null : row.division_id ?? null,
+    isAllDivisions: isAll,
+    teacherId: row.teacher_id ?? null,
+    status: row.status,
+    startTime: row.start_time instanceof Date ? row.start_time.toISOString() : String(row.start_time),
+    endTime: row.end_time instanceof Date ? row.end_time.toISOString() : String(row.end_time),
+    durationMinutes: Number(row.duration_minutes),
+    passingScore: Number(row.passing_score),
+    totalMarks: Number(row.total_marks),
+    questions,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt: row.updated_at ? row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at) : null
+  };
+}
+var PostgresExamRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async validateAcademicReferences(client, classId, subjectId, divisionId, isAllDivisions) {
+    const clsRes = await client.query("SELECT id, archived FROM classes WHERE id = $1", [classId]);
+    if (clsRes.rows.length === 0 || clsRes.rows[0].archived) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Invalid or archived class "${classId}".`
+      });
+    }
+    const subjRes = await client.query("SELECT id FROM subjects WHERE id = $1", [subjectId]);
+    if (subjRes.rows.length === 0) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Invalid or nonexistent subject "${subjectId}".`
+      });
+    }
+    const csRes = await client.query("SELECT subject_id FROM class_subjects WHERE class_id = $1", [classId]);
+    if (csRes.rows.length > 0 && !csRes.rows.some((r) => r.subject_id === subjectId)) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Subject "${subjectId}" is not offered for class "${classId}".`
+      });
+    }
+    if (!isAllDivisions) {
+      if (!divisionId) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: "divisionId is required when isAllDivisions is false."
+        });
+      }
+      const divRes = await client.query(
+        "SELECT id, class_id, archived FROM divisions WHERE id = $1",
+        [divisionId]
+      );
+      if (divRes.rows.length === 0 || divRes.rows[0].archived || divRes.rows[0].class_id !== classId) {
+        throw new AppDatabaseError({
+          code: "INVALID_REFERENCE",
+          httpStatus: 400,
+          message: `Invalid division "${divisionId}" for class "${classId}".`
+        });
+      }
+    }
+  }
+  async verifyTeacherScope(client, teacherId, classId, subjectId, divisionId) {
+    const params = [teacherId, classId, subjectId];
+    let divClause = "";
+    if (divisionId !== null) {
+      params.push(divisionId);
+      divClause = `AND (division_id IS NULL OR division_id = $4)`;
+    }
+    const res = await client.query(
+      `SELECT 1 FROM teacher_assignments
+       WHERE teacher_id = $1 AND class_id = $2 AND subject_id = $3 ${divClause}
+       LIMIT 1`,
+      params
+    );
+    if (res.rows.length === 0) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_SCOPE",
+        httpStatus: 403,
+        message: `Teacher "${teacherId}" is not assigned to class "${classId}" / subject "${subjectId}".`
+      });
+    }
+  }
+  prepareNormalizedExam(raw, actor, options = { validateQuestions: true }) {
+    const id = assertNonEmpty5(raw.id, "Exam id");
+    const title = assertNonEmpty5(raw.title, "Exam title");
+    const classId = assertNonEmpty5(raw.classId, "Class id");
+    const subjectId = assertNonEmpty5(raw.subjectId, "Subject id");
+    if (actor?.role === "teacher" && raw.teacherId !== void 0 && raw.teacherId !== null && raw.teacherId !== actor.id) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_OWNERSHIP",
+        httpStatus: 403,
+        message: "Cannot create or assign an exam under another teacher identifier."
+      });
+    }
+    const rawDiv = raw.divisionId;
+    const isAllDivisions = Boolean(raw.isAllDivisions) || rawDiv === null || rawDiv === void 0 || String(rawDiv).trim() === "" || String(rawDiv).trim().toLowerCase() === "all";
+    const divisionId = isAllDivisions ? null : String(rawDiv).trim();
+    if (!VALID_STATUSES.includes(raw.status)) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Invalid exam status. Must be draft, published, completed, or cancelled."
+      });
+    }
+    if (raw.durationMinutes === null || raw.durationMinutes === void 0 || typeof raw.durationMinutes === "boolean" || !Number.isFinite(Number(raw.durationMinutes)) || !Number.isInteger(Number(raw.durationMinutes)) || Number(raw.durationMinutes) <= 0) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "durationMinutes must be a positive integer greater than 0."
+      });
+    }
+    const durationMinutes = Number(raw.durationMinutes);
+    if (raw.passingScore === null || raw.passingScore === void 0 || typeof raw.passingScore === "boolean" || !Number.isFinite(Number(raw.passingScore)) || Number(raw.passingScore) < 0 || Number(raw.passingScore) > 100) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "passingScore must be a number between 0 and 100."
+      });
+    }
+    const passingScore = Math.round(Number(raw.passingScore) * 100) / 100;
+    const startTime = parseIsoTimestamp(raw.startTime, "startTime");
+    const endTime = parseIsoTimestamp(raw.endTime, "endTime");
+    if (new Date(startTime).getTime() >= new Date(endTime).getTime()) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "startTime must be strictly earlier than endTime."
+      });
+    }
+    let normalizedQuestions = [];
+    let totalMarks = options.fallbackTotalMarks ?? 0;
+    if (options.validateQuestions) {
+      if (!Array.isArray(raw.questions)) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: "questions must be an array."
+        });
+      }
+      const seenIds = /* @__PURE__ */ new Set();
+      normalizedQuestions = raw.questions.map((item, idx) => {
+        const qId = assertNonEmpty5(item?.id, `Question[${idx}].id`);
+        if (seenIds.has(qId)) {
+          throw new AppDatabaseError({
+            code: "DUPLICATE_EXAM_QUESTION",
+            httpStatus: 409,
+            message: `Duplicate question id "${qId}" within exam "${id}".`
+          });
+        }
+        seenIds.add(qId);
+        const canonicalType = normalizeQuestionType(item?.type, null);
+        if (!canonicalType) {
+          throw new AppDatabaseError({
+            code: "VALIDATION_ERROR",
+            httpStatus: 400,
+            message: `Unsupported question type "${String(item?.type)}" at index ${idx}.`
+          });
+        }
+        const validatedQ = validateAndNormalizeQuestionInput(
+          {
+            text: item?.text,
+            type: canonicalType,
+            options: item?.options,
+            correctAnswer: item?.correctAnswer,
+            explanation: item?.explanation ?? "",
+            points: item?.points,
+            tolerance: item?.tolerance,
+            imageUrl: item?.imageUrl ?? ""
+          },
+          { defaultPoints: 10 }
+        );
+        if (!("question" in validatedQ)) {
+          throw new AppDatabaseError({
+            code: "VALIDATION_ERROR",
+            httpStatus: 400,
+            message: `Question[${idx}]: ${validatedQ.error}`
+          });
+        }
+        const q = validatedQ.question;
+        const pos = item.position !== void 0 && item.position !== null ? Number(item.position) : idx;
+        if (!Number.isInteger(pos) || pos < 0) {
+          throw new AppDatabaseError({
+            code: "VALIDATION_ERROR",
+            httpStatus: 400,
+            message: `Question[${idx}].position must be a non-negative integer.`
+          });
+        }
+        return {
+          id: qId,
+          examId: id,
+          position: pos,
+          text: q.text,
+          type: canonicalType,
+          options: q.options,
+          correctAnswer: canonicalType === "subjective" && !q.correctAnswer ? null : q.correctAnswer,
+          tolerance: canonicalType === "numerical" ? q.tolerance : null,
+          explanation: q.explanation ? String(q.explanation) : null,
+          points: q.points,
+          imageUrl: q.imageUrl ? String(q.imageUrl) : null
+        };
+      });
+      totalMarks = Math.round(normalizedQuestions.reduce((sum, q) => sum + q.points, 0) * 100) / 100;
+    }
+    const teacherId = actor?.role === "teacher" ? actor.id : raw.teacherId ?? null;
+    return {
+      id,
+      title,
+      description: typeof raw.description === "string" ? raw.description : "",
+      subjectId,
+      classId,
+      divisionId,
+      isAllDivisions,
+      teacherId,
+      status: raw.status,
+      startTime,
+      endTime,
+      durationMinutes,
+      passingScore,
+      totalMarks,
+      questions: normalizedQuestions,
+      createdAt: raw.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: raw.updatedAt ?? null
+    };
+  }
+  async fetchQuestionsForExams(clientOrPool, examIds) {
+    const map = /* @__PURE__ */ new Map();
+    if (examIds.length === 0) return map;
+    const res = await this.query(
+      clientOrPool,
+      `SELECT ${EXAM_QUESTION_COLUMNS}
+       FROM exam_questions
+       WHERE exam_id = ANY($1::text[])
+       ORDER BY exam_id ASC, position ASC, id ASC`,
+      [examIds]
+    );
+    for (const row of res.rows) {
+      const mapped = mapExamQuestionRow(row);
+      const list = map.get(mapped.examId) ?? [];
+      list.push(mapped);
+      map.set(mapped.examId, list);
+    }
+    return map;
+  }
+  async insertExamQuestions(client, examId, questions) {
+    const inserted = [];
+    for (const q of questions) {
+      const correctAnswerParam = q.correctAnswer === null || q.correctAnswer === void 0 ? null : JSON.stringify(q.correctAnswer);
+      const res = await client.query(
+        `INSERT INTO exam_questions (
+           id, exam_id, position, text, type, options, correct_answer,
+           tolerance, explanation, points, image_url
+         ) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8, $9, $10, $11)
+         RETURNING ${EXAM_QUESTION_COLUMNS}`,
+        [
+          q.id,
+          examId,
+          q.position,
+          q.text,
+          q.type,
+          JSON.stringify(q.options),
+          correctAnswerParam,
+          q.tolerance ?? null,
+          q.explanation ?? null,
+          q.points,
+          q.imageUrl ?? null
+        ]
+      );
+      inserted.push(mapExamQuestionRow(res.rows[0]));
+    }
+    return inserted.sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+  }
+  async listExams(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination6(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.classId) {
+      params.push(filters.classId.trim());
+      clauses.push(`class_id = $${params.length}`);
+    }
+    if (filters.divisionId) {
+      const cleanDiv = filters.divisionId.trim();
+      if (cleanDiv.toLowerCase() === "all") {
+        clauses.push("is_all_divisions = TRUE");
+      } else {
+        params.push(cleanDiv);
+        clauses.push(`(is_all_divisions = TRUE OR division_id = $${params.length})`);
+      }
+    }
+    if (filters.subjectId) {
+      params.push(filters.subjectId.trim());
+      clauses.push(`subject_id = $${params.length}`);
+    }
+    if (filters.status) {
+      if (!VALID_STATUSES.includes(filters.status)) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: `Invalid exam status filter "${String(filters.status)}".`
+        });
+      }
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    if (filters.teacherId) {
+      params.push(filters.teacherId.trim());
+      clauses.push(`teacher_id = $${params.length}`);
+    }
+    if (filters.scheduledAfter) {
+      const iso = parseIsoTimestamp(filters.scheduledAfter, "scheduledAfter");
+      params.push(iso);
+      clauses.push(`start_time >= $${params.length}`);
+    }
+    if (filters.scheduledBefore) {
+      const iso = parseIsoTimestamp(filters.scheduledBefore, "scheduledBefore");
+      params.push(iso);
+      clauses.push(`end_time <= $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM exams ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${EXAM_COLUMNS}
+         FROM exams ${where}
+         ORDER BY created_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      const examIds = listRes.rows.map((r) => String(r.id));
+      const questionsByExam = await this.fetchQuestionsForExams(tx, examIds);
+      return {
+        items: listRes.rows.map((r) => mapExamRow(r, questionsByExam.get(String(r.id)) ?? [])),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findById(examId, tx) {
+    const cleanId = assertNonEmpty5(examId, "Exam id");
+    try {
+      const res = await this.query(tx, `SELECT ${EXAM_COLUMNS} FROM exams WHERE id = $1`, [cleanId]);
+      if (res.rows.length === 0) return null;
+      const questionsMap = await this.fetchQuestionsForExams(tx, [cleanId]);
+      return mapExamRow(res.rows[0], questionsMap.get(cleanId) ?? []);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createExamWithQuestions(exam, tx, actor) {
+    const normalized = this.prepareNormalizedExam(exam, actor, { validateQuestions: true });
+    try {
+      return await this.runInTx(tx, async (client) => {
+        await this.validateAcademicReferences(
+          client,
+          normalized.classId,
+          normalized.subjectId,
+          normalized.divisionId,
+          normalized.isAllDivisions
+        );
+        if (actor?.role === "teacher") {
+          await this.verifyTeacherScope(
+            client,
+            actor.id,
+            normalized.classId,
+            normalized.subjectId,
+            normalized.divisionId
+          );
+        }
+        const examRes = await client.query(
+          `INSERT INTO exams (
+             id, title, description, subject_id, class_id, division_id, is_all_divisions,
+             teacher_id, status, start_time, end_time, duration_minutes, passing_score,
+             total_marks, created_at
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           RETURNING ${EXAM_COLUMNS}`,
+          [
+            normalized.id,
+            normalized.title,
+            normalized.description,
+            normalized.subjectId,
+            normalized.classId,
+            normalized.divisionId,
+            normalized.isAllDivisions,
+            normalized.teacherId ?? null,
+            normalized.status,
+            normalized.startTime,
+            normalized.endTime,
+            normalized.durationMinutes,
+            normalized.passingScore,
+            normalized.totalMarks,
+            normalized.createdAt
+          ]
+        );
+        const insertedQuestions = await this.insertExamQuestions(
+          client,
+          normalized.id,
+          normalized.questions
+        );
+        return mapExamRow(examRes.rows[0], insertedQuestions);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateExamWithQuestions(examId, exam, replaceQuestions, tx, actor) {
+    const cleanId = assertNonEmpty5(examId, "Exam id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(`SELECT ${EXAM_COLUMNS} FROM exams WHERE id = $1 FOR UPDATE`, [cleanId]);
+        if (curRes.rows.length === 0) return null;
+        const curRow = curRes.rows[0];
+        if (exam.id !== void 0 && exam.id !== curRow.id || exam.teacherId !== void 0 && exam.teacherId !== curRow.teacher_id || exam.createdAt !== void 0 && exam.createdAt !== (curRow.created_at instanceof Date ? curRow.created_at.toISOString() : String(curRow.created_at))) {
+          throw new AppDatabaseError({
+            code: "FORBIDDEN_FIELD_UPDATE",
+            httpStatus: 403,
+            message: "Exam identifier, teacherId, and createdAt are immutable."
+          });
+        }
+        if (actor?.role === "teacher") {
+          if (curRow.teacher_id !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only modify exams authored by you."
+            });
+          }
+          await this.verifyTeacherScope(
+            client,
+            actor.id,
+            String(curRow.class_id),
+            String(curRow.subject_id),
+            curRow.is_all_divisions ? null : curRow.division_id ?? null
+          );
+        }
+        const normalized = this.prepareNormalizedExam(
+          {
+            ...exam,
+            id: cleanId,
+            teacherId: curRow.teacher_id ?? null,
+            createdAt: curRow.created_at instanceof Date ? curRow.created_at.toISOString() : String(curRow.created_at)
+          },
+          actor,
+          {
+            validateQuestions: replaceQuestions,
+            fallbackTotalMarks: Number(curRow.total_marks)
+          }
+        );
+        await this.validateAcademicReferences(
+          client,
+          normalized.classId,
+          normalized.subjectId,
+          normalized.divisionId,
+          normalized.isAllDivisions
+        );
+        if (actor?.role === "teacher") {
+          await this.verifyTeacherScope(
+            client,
+            actor.id,
+            normalized.classId,
+            normalized.subjectId,
+            normalized.divisionId
+          );
+        }
+        const updRes = await client.query(
+          `UPDATE exams
+           SET title = $1,
+               description = $2,
+               subject_id = $3,
+               class_id = $4,
+               division_id = $5,
+               is_all_divisions = $6,
+               status = $7,
+               start_time = $8,
+               end_time = $9,
+               duration_minutes = $10,
+               passing_score = $11,
+               total_marks = $12,
+               updated_at = NOW()
+           WHERE id = $13
+           RETURNING ${EXAM_COLUMNS}`,
+          [
+            normalized.title,
+            normalized.description,
+            normalized.subjectId,
+            normalized.classId,
+            normalized.divisionId,
+            normalized.isAllDivisions,
+            normalized.status,
+            normalized.startTime,
+            normalized.endTime,
+            normalized.durationMinutes,
+            normalized.passingScore,
+            normalized.totalMarks,
+            cleanId
+          ]
+        );
+        let finalQuestions;
+        if (replaceQuestions) {
+          await client.query("DELETE FROM exam_questions WHERE exam_id = $1", [cleanId]);
+          finalQuestions = await this.insertExamQuestions(client, cleanId, normalized.questions);
+        } else {
+          const qMap = await this.fetchQuestionsForExams(client, [cleanId]);
+          finalQuestions = qMap.get(cleanId) ?? [];
+        }
+        return mapExamRow(updRes.rows[0], finalQuestions);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateExamStatus(examId, status, tx, actor) {
+    const cleanId = assertNonEmpty5(examId, "Exam id");
+    if (!VALID_STATUSES.includes(status)) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Invalid exam status. Must be draft, published, completed, or cancelled."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(`SELECT ${EXAM_COLUMNS} FROM exams WHERE id = $1 FOR UPDATE`, [cleanId]);
+        if (curRes.rows.length === 0) return null;
+        const curRow = curRes.rows[0];
+        if (actor?.role === "teacher") {
+          if (curRow.teacher_id !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only update status on exams authored by you."
+            });
+          }
+          await this.verifyTeacherScope(
+            client,
+            actor.id,
+            String(curRow.class_id),
+            String(curRow.subject_id),
+            curRow.is_all_divisions ? null : curRow.division_id ?? null
+          );
+        }
+        const updRes = await client.query(
+          `UPDATE exams SET status = $1, updated_at = NOW() WHERE id = $2 RETURNING ${EXAM_COLUMNS}`,
+          [status, cleanId]
+        );
+        const qMap = await this.fetchQuestionsForExams(client, [cleanId]);
+        return mapExamRow(updRes.rows[0], qMap.get(cleanId) ?? []);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteExam(examId, tx, actor) {
+    const cleanId = assertNonEmpty5(examId, "Exam id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (actor?.role === "teacher") {
+          const curRes = await client.query(`SELECT ${EXAM_COLUMNS} FROM exams WHERE id = $1 FOR UPDATE`, [cleanId]);
+          if (curRes.rows.length === 0) return false;
+          const curRow = curRes.rows[0];
+          if (curRow.teacher_id !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only delete exams authored by you."
+            });
+          }
+          await this.verifyTeacherScope(
+            client,
+            actor.id,
+            String(curRow.class_id),
+            String(curRow.subject_id),
+            curRow.is_all_divisions ? null : curRow.division_id ?? null
+          );
+        }
+        const delRes = await client.query("DELETE FROM exams WHERE id = $1", [cleanId]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/migrations.ts
+import crypto from "node:crypto";
+var MIGRATION_LOCK_ID = 94820173;
+function computeSqlChecksum(sql) {
+  return crypto.createHash("sha256").update(sql.replace(/\r\n/g, "\n"), "utf8").digest("hex");
+}
+function planMigrations(available, applied) {
+  const sortedAvailable = [...available].sort((a, b) => a.version.localeCompare(b.version));
+  const appliedMap = new Map(applied.map((r) => [r.version, r]));
+  const availableSet = new Set(sortedAvailable.map((m) => m.version));
+  for (const rec of applied) {
+    if (!availableSet.has(rec.version)) {
+      throw new Error(`Unsafe migration state: applied version "${rec.version}" is missing from available migrations.`);
+    }
+  }
+  const alreadyApplied = [];
+  const pending = [];
+  for (const mig of sortedAvailable) {
+    const expectedChecksum = mig.checksum || computeSqlChecksum(mig.sql);
+    const existing = appliedMap.get(mig.version);
+    if (existing) {
+      if (existing.checksum !== expectedChecksum) {
+        throw new Error(
+          `Migration checksum mismatch for version "${mig.version}" (${mig.name}). Refusing silent reapplication.`
+        );
+      }
+      alreadyApplied.push({ ...mig, checksum: expectedChecksum });
+    } else {
+      pending.push({ ...mig, checksum: expectedChecksum });
+    }
+  }
+  return { alreadyApplied, pending };
+}
+var MigrationTracker = class {
+  async ensureTrackingTable(client) {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version     TEXT PRIMARY KEY,
+        name        TEXT NOT NULL,
+        checksum    TEXT NOT NULL,
+        applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+  }
+  async getAppliedMigrations(client) {
+    await this.ensureTrackingTable(client);
+    const res = await client.query(
+      "SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version ASC"
+    );
+    return res.rows;
+  }
+  /**
+   * Executes pending migrations inside an advisory-locked transaction.
+   * Refuses checksum mismatches and unsafe downgrades.
+   */
+  async applyPendingMigrations(pool2, available) {
+    return withTransaction(pool2, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_ID]);
+      const applied = await this.getAppliedMigrations(client);
+      const plan = planMigrations(available, applied);
+      const appliedNow = [];
+      for (const mig of plan.pending) {
+        const checksum = mig.checksum || computeSqlChecksum(mig.sql);
+        await client.query(mig.sql);
+        await client.query(
+          "INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)",
+          [mig.version, mig.name, checksum]
+        );
+        appliedNow.push(mig.version);
+      }
+      return {
+        appliedNow,
+        skipped: plan.alreadyApplied.map((m) => m.version)
+      };
+    });
+  }
+};
+
+// server/postgres/notification.repository.ts
+var NOTIFICATION_COLUMNS = `
+  n.id, n.title, n.message, n.category, n.target_role, n.target_user_id,
+  n.link_tab, n.link_id, n.metadata, n.event_key, n.legacy_read_all, n.created_at
+`;
+function assertNonEmpty6(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination7(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function mapNotificationRow(row) {
+  return {
+    id: String(row.id),
+    title: String(row.title),
+    message: String(row.message),
+    category: String(row.category ?? "announcement"),
+    targetRole: String(row.target_role ?? "all"),
+    targetUserId: row.target_user_id ?? null,
+    linkTab: String(row.link_tab ?? "exams"),
+    linkId: row.link_id ?? null,
+    metadata: row.metadata && typeof row.metadata === "object" && !Array.isArray(row.metadata) ? row.metadata : {},
+    eventKey: row.event_key ?? null,
+    legacyReadAll: Boolean(row.legacy_read_all),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+  };
+}
+function isNotificationVisibleToActor(actor, n) {
+  const targetUid = typeof n.targetUserId === "string" ? n.targetUserId.trim() : "";
+  const childSet = new Set(actor.linkedChildIds ?? []);
+  if (targetUid) {
+    if (n.targetRole === "parent") {
+      return actor.role === "parent" && (targetUid === actor.userId || childSet.has(targetUid));
+    }
+    if (actor.role === "parent" && n.targetRole === "student" && childSet.has(targetUid)) {
+      return true;
+    }
+    if (n.targetRole && n.targetRole !== "all" && n.targetRole !== actor.role) {
+      return false;
+    }
+    return targetUid === actor.userId;
+  }
+  if (!n.targetRole || n.targetRole === "all") return true;
+  if (n.targetRole === actor.role) return true;
+  if (actor.role === "parent" && n.targetRole === "student") return true;
+  return false;
+}
+var PostgresNotificationRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async listVisibleForUser(params, pagination, tx) {
+    const userId = assertNonEmpty6(params.userId, "User id");
+    const role = params.role;
+    const childIds = Array.isArray(params.linkedChildIds) ? params.linkedChildIds : [];
+    const { page, limit, offset } = normalizePagination7(pagination);
+    const visibilityWhere = `
+      (
+        (n.target_user_id IS NOT NULL AND (
+          ($2 = 'parent' AND n.target_role = 'parent' AND (n.target_user_id = $1 OR n.target_user_id = ANY($3::text[])))
+          OR ($2 = 'parent' AND n.target_role = 'student' AND n.target_user_id = ANY($3::text[]))
+          OR ((n.target_role = 'all' OR n.target_role = $2) AND n.target_user_id = $1)
+        ))
+        OR
+        (n.target_user_id IS NULL AND (
+          n.target_role = 'all' OR n.target_role = $2 OR ($2 = 'parent' AND n.target_role = 'student')
+        ))
+      )
+    `;
+    const readExpr = `(n.legacy_read_all OR nr.user_id IS NOT NULL)`;
+    const unreadClause = params.unreadOnly ? `AND NOT ${readExpr}` : "";
+    try {
+      const countRes = await this.query(
+        tx,
+        `SELECT COUNT(*)::int AS total
+         FROM notifications n
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = $1
+         WHERE ${visibilityWhere} ${unreadClause}`,
+        [userId, role, childIds]
+      );
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listRes = await this.query(
+        tx,
+        `SELECT ${NOTIFICATION_COLUMNS}, ${readExpr} AS is_read
+         FROM notifications n
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id AND nr.user_id = $1
+         WHERE ${visibilityWhere} ${unreadClause}
+         ORDER BY n.created_at DESC, n.id ASC
+         LIMIT $4 OFFSET $5`,
+        [userId, role, childIds, limit, offset]
+      );
+      return {
+        items: listRes.rows.map((r) => ({
+          ...mapNotificationRow(r),
+          read: Boolean(r.is_read)
+        })),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findById(notificationId, tx, visibility) {
+    const cleanId = assertNonEmpty6(notificationId, "Notification id");
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${NOTIFICATION_COLUMNS} FROM notifications n WHERE n.id = $1`,
+        [cleanId]
+      );
+      if (res.rows.length === 0) return null;
+      const notif = mapNotificationRow(res.rows[0]);
+      if (visibility && !isNotificationVisibleToActor(visibility, notif)) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_ACCESS",
+          httpStatus: 403,
+          message: "Access denied: notification is not visible to this user."
+        });
+      }
+      return notif;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createIfNotExists(notification, tx) {
+    const id = assertNonEmpty6(notification.id, "Notification id");
+    const title = assertNonEmpty6(notification.title, "Notification title");
+    const message = assertNonEmpty6(notification.message, "Notification message");
+    const targetRole = assertNonEmpty6(notification.targetRole || "all", "Target role");
+    const eventKey = notification.eventKey ? String(notification.eventKey).trim() : null;
+    try {
+      const res = await this.query(
+        tx,
+        `INSERT INTO notifications (
+           id, title, message, category, target_role, target_user_id,
+           link_tab, link_id, metadata, event_key, legacy_read_all, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)
+         ON CONFLICT (event_key, target_role, COALESCE(target_user_id, ''))
+         WHERE event_key IS NOT NULL
+         DO NOTHING
+         RETURNING id`,
+        [
+          id,
+          title,
+          message,
+          notification.category || "announcement",
+          targetRole,
+          notification.targetUserId ?? null,
+          notification.linkTab || "exams",
+          notification.linkId ?? null,
+          JSON.stringify(notification.metadata ?? {}),
+          eventKey,
+          Boolean(notification.legacyReadAll),
+          notification.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+        ]
+      );
+      return res.rows.length > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async markReadForUser(notificationId, userId, tx, visibility) {
+    const cleanNotifId = assertNonEmpty6(notificationId, "Notification id");
+    const cleanUserId = assertNonEmpty6(userId, "User id");
+    try {
+      await this.runInTx(tx, async (client) => {
+        const res = await client.query(
+          `SELECT ${NOTIFICATION_COLUMNS} FROM notifications n WHERE n.id = $1`,
+          [cleanNotifId]
+        );
+        if (res.rows.length === 0) {
+          throw new AppDatabaseError({
+            code: "NOT_FOUND",
+            httpStatus: 404,
+            message: `Notification "${cleanNotifId}" not found.`
+          });
+        }
+        const notif = mapNotificationRow(res.rows[0]);
+        if (visibility && !isNotificationVisibleToActor(
+          { userId: cleanUserId, role: visibility.role, linkedChildIds: visibility.linkedChildIds },
+          notif
+        )) {
+          throw new AppDatabaseError({
+            code: "FORBIDDEN_ACCESS",
+            httpStatus: 403,
+            message: "Access denied: cannot mark another user notification as read."
+          });
+        }
+        await client.query(
+          `INSERT INTO notification_reads (notification_id, user_id)
+           VALUES ($1, $2)
+           ON CONFLICT (notification_id, user_id) DO NOTHING`,
+          [cleanNotifId, cleanUserId]
+        );
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async markAllReadForUser(userId, visibleIds, tx) {
+    const cleanUserId = assertNonEmpty6(userId, "User id");
+    const uniqueIds = [...new Set((visibleIds || []).map((id) => String(id).trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return;
+    try {
+      await this.runInTx(tx, async (client) => {
+        for (const nId of uniqueIds) {
+          await client.query(
+            `INSERT INTO notification_reads (notification_id, user_id)
+             VALUES ($1, $2)
+             ON CONFLICT (notification_id, user_id) DO NOTHING`,
+            [nId, cleanUserId]
+          );
+        }
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/pool.ts
+import pg2 from "pg";
+var { Pool: Pool2 } = pg2;
+var PostgresPoolManager = class {
+  constructor(poolFactory = defaultPoolFactory) {
+    this.poolFactory = poolFactory;
+    this.pool = null;
+    this.config = null;
+    this.shuttingDown = false;
+    this.signalsRegistered = false;
+  }
+  isInitialized() {
+    return this.pool !== null && !this.shuttingDown;
+  }
+  getPool() {
+    if (!this.pool || this.shuttingDown) {
+      throw new Error("PostgreSQL pool is not initialized.");
+    }
+    return this.pool;
+  }
+  getHostLabel() {
+    return this.config?.hostLabel || null;
+  }
+  getPoolStats() {
+    if (!this.pool || this.shuttingDown) {
+      return null;
+    }
+    return {
+      totalCount: typeof this.pool.totalCount === "number" ? this.pool.totalCount : 0,
+      idleCount: typeof this.pool.idleCount === "number" ? this.pool.idleCount : 0,
+      waitingCount: typeof this.pool.waitingCount === "number" ? this.pool.waitingCount : 0,
+      max: this.config?.max ?? null
+    };
+  }
+  async initialize(env = process.env) {
+    if (this.pool && !this.shuttingDown) {
+      return;
+    }
+    const validation = validatePostgresConfig(env);
+    if ("error" in validation) {
+      throw new Error(validation.error);
+    }
+    this.shuttingDown = false;
+    const nextPool = this.poolFactory(validation.config);
+    nextPool.on("error", (err) => {
+      const mapped = mapPostgresError(err);
+      console.error(JSON.stringify({ event: "PG_IDLE_CLIENT_ERROR", code: mapped.code, pgCode: mapped.pgCode }));
+    });
+    try {
+      await nextPool.query("SELECT 1");
+      this.pool = nextPool;
+      this.config = validation.config;
+    } catch (err) {
+      await nextPool.end().catch(() => {
+      });
+      throw mapPostgresError(err);
+    }
+  }
+  async healthCheck() {
+    const start = Date.now();
+    if (!this.pool || this.shuttingDown) {
+      return { ok: false, host: this.getHostLabel(), latencyMs: 0, error: "Pool not initialized" };
+    }
+    try {
+      await this.pool.query("SELECT 1");
+      return { ok: true, host: this.getHostLabel(), latencyMs: Date.now() - start };
+    } catch (err) {
+      const mapped = mapPostgresError(err);
+      return { ok: false, host: this.getHostLabel(), latencyMs: Date.now() - start, error: mapped.code };
+    }
+  }
+  async shutdown() {
+    if (!this.pool || this.shuttingDown) {
+      return;
+    }
+    this.shuttingDown = true;
+    const activePool = this.pool;
+    this.pool = null;
+    try {
+      await activePool.end();
+    } finally {
+      this.shuttingDown = false;
+    }
+  }
+  /**
+   * Attaches non-intrusive SIGTERM/SIGINT listeners that drain the pool without calling process.exit().
+   */
+  registerSignalHandlers(targetProcess = process) {
+    if (this.signalsRegistered) return;
+    this.signalsRegistered = true;
+    const drain = () => {
+      this.shutdown().catch((err) => {
+        console.error(JSON.stringify({ event: "PG_POOL_DRAIN_ERROR", message: err?.message }));
+      });
+    };
+    targetProcess.once("SIGTERM", drain);
+    targetProcess.once("SIGINT", drain);
+  }
+};
+function defaultPoolFactory(config) {
+  return new Pool2({
+    connectionString: config.connectionString,
+    max: config.max,
+    connectionTimeoutMillis: config.connectionTimeoutMillis,
+    idleTimeoutMillis: config.idleTimeoutMillis,
+    ssl: config.ssl
+  });
+}
+
+// server/postgres/question-bank.repository.ts
+var QUESTION_BANK_COLUMNS = `
+  id, text, type, options, correct_answer, tolerance, explanation,
+  points, subject_id, class_id, chapter_name, difficulty, teacher_id,
+  image_url, created_at, updated_at
+`;
+function assertNonEmpty7(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination8(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function parseJsonbOptions(raw) {
+  if (!Array.isArray(raw)) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_JSONB_DATA",
+      httpStatus: 500,
+      message: "Stored question options JSONB is malformed (expected array)."
+    });
+  }
+  return raw.map((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.id !== "string" || typeof item.text !== "string" || !item.id.trim() || !item.text.trim()) {
+      throw new AppDatabaseError({
+        code: "CORRUPT_JSONB_DATA",
+        httpStatus: 500,
+        message: "Stored question options JSONB contains an invalid option item."
+      });
+    }
+    return { id: item.id, text: item.text };
+  });
+}
+function validateStoredCorrectAnswer(type, raw) {
+  if (type === "subjective") {
+    if (raw !== null && raw !== void 0 && typeof raw !== "string") {
+      throw new AppDatabaseError({
+        code: "CORRUPT_JSONB_DATA",
+        httpStatus: 500,
+        message: "Stored subjective correct_answer JSONB must be null or string."
+      });
+    }
+    return raw ?? null;
+  }
+  if (type === "numerical") {
+    if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      throw new AppDatabaseError({
+        code: "CORRUPT_JSONB_DATA",
+        httpStatus: 500,
+        message: "Stored numerical correct_answer JSONB must be a finite number."
+      });
+    }
+    return raw;
+  }
+  if (type === "multi") {
+    if (!Array.isArray(raw) || raw.length === 0 || raw.some((v) => typeof v !== "string" || !v.trim())) {
+      throw new AppDatabaseError({
+        code: "CORRUPT_JSONB_DATA",
+        httpStatus: 500,
+        message: "Stored multi-select correct_answer JSONB must be a non-empty string array."
+      });
+    }
+    return raw;
+  }
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_JSONB_DATA",
+      httpStatus: 500,
+      message: `Stored ${type} correct_answer JSONB must be a non-empty string.`
+    });
+  }
+  return raw;
+}
+function mapQuestionBankRow(row) {
+  const canonicalType = normalizeQuestionType(row.type, null);
+  if (!canonicalType) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_DATA",
+      httpStatus: 500,
+      message: `Stored question type "${String(row.type)}" is unsupported.`
+    });
+  }
+  const points = Number(row.points);
+  if (!Number.isFinite(points) || points < 0) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_DATA",
+      httpStatus: 500,
+      message: "Stored question points value is invalid."
+    });
+  }
+  const tolerance = row.tolerance === null || row.tolerance === void 0 ? null : Number(row.tolerance);
+  if (tolerance !== null && (!Number.isFinite(tolerance) || tolerance < 0)) {
+    throw new AppDatabaseError({
+      code: "CORRUPT_DATA",
+      httpStatus: 500,
+      message: "Stored question tolerance value is invalid."
+    });
+  }
+  const options = parseJsonbOptions(row.options);
+  const correctAnswer = validateStoredCorrectAnswer(canonicalType, row.correct_answer);
+  return {
+    id: String(row.id),
+    text: String(row.text),
+    type: canonicalType,
+    options,
+    correctAnswer,
+    tolerance,
+    explanation: row.explanation ?? null,
+    points,
+    subjectId: String(row.subject_id),
+    classId: String(row.class_id),
+    chapterName: String(row.chapter_name ?? "General Chapter"),
+    difficulty: String(row.difficulty ?? "medium"),
+    teacherId: row.teacher_id ?? null,
+    imageUrl: row.image_url ?? null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt: row.updated_at ? row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at) : null
+  };
+}
+var PostgresQuestionBankRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async verifyClassAndSubject(client, classId, subjectId) {
+    const clsRes = await client.query("SELECT id, archived FROM classes WHERE id = $1", [classId]);
+    if (clsRes.rows.length === 0 || clsRes.rows[0].archived) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Invalid or archived class "${classId}".`
+      });
+    }
+    const subjRes = await client.query("SELECT id FROM subjects WHERE id = $1", [subjectId]);
+    if (subjRes.rows.length === 0) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Invalid or nonexistent subject "${subjectId}".`
+      });
+    }
+    const csRes = await client.query("SELECT subject_id FROM class_subjects WHERE class_id = $1", [classId]);
+    if (csRes.rows.length > 0 && !csRes.rows.some((r) => r.subject_id === subjectId)) {
+      throw new AppDatabaseError({
+        code: "INVALID_REFERENCE",
+        httpStatus: 400,
+        message: `Subject "${subjectId}" is not offered for class "${classId}".`
+      });
+    }
+  }
+  async verifyTeacherScope(client, teacherId, classId, subjectId) {
+    const res = await client.query(
+      `SELECT 1 FROM teacher_assignments
+       WHERE teacher_id = $1 AND class_id = $2 AND subject_id = $3
+       LIMIT 1`,
+      [teacherId, classId, subjectId]
+    );
+    if (res.rows.length === 0) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_SCOPE",
+        httpStatus: 403,
+        message: `Teacher "${teacherId}" is not assigned to class "${classId}" and subject "${subjectId}".`
+      });
+    }
+  }
+  prepareNormalizedQuestion(raw, actor) {
+    const id = assertNonEmpty7(raw.id, "Question id");
+    const classId = assertNonEmpty7(raw.classId, "Class id");
+    const subjectId = assertNonEmpty7(raw.subjectId, "Subject id");
+    if (actor?.role === "teacher") {
+      if (raw.teacherId !== void 0 && raw.teacherId !== null && raw.teacherId !== actor.id) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_OWNERSHIP",
+          httpStatus: 403,
+          message: "Cannot create or assign a question under another teacher identifier."
+        });
+      }
+    }
+    const hasExplicitType = raw.type !== void 0 && raw.type !== null && String(raw.type).trim() !== "";
+    if (!hasExplicitType) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Question type is required."
+      });
+    }
+    const canonicalType = normalizeQuestionType(raw.type, null);
+    if (!canonicalType) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: `Unsupported question type "${String(raw.type)}".`
+      });
+    }
+    const validated = validateAndNormalizeQuestionInput(
+      {
+        text: raw.text,
+        type: canonicalType,
+        options: raw.options,
+        correctAnswer: raw.correctAnswer,
+        explanation: raw.explanation ?? "",
+        points: raw.points,
+        marks: raw.marks,
+        tolerance: raw.tolerance,
+        imageUrl: raw.imageUrl ?? ""
+      },
+      { defaultPoints: 10 }
+    );
+    if (!("question" in validated)) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: validated.error
+      });
+    }
+    const q = validated.question;
+    const chapterName = typeof raw.chapterName === "string" && raw.chapterName.trim() ? raw.chapterName.trim() : "General Chapter";
+    const difficulty = typeof raw.difficulty === "string" && raw.difficulty.trim() ? raw.difficulty.trim() : "medium";
+    const teacherId = actor?.role === "teacher" ? actor.id : raw.teacherId ?? null;
+    return {
+      id,
+      text: q.text,
+      type: canonicalType,
+      options: q.options,
+      correctAnswer: canonicalType === "subjective" && !q.correctAnswer ? null : q.correctAnswer,
+      tolerance: canonicalType === "numerical" ? q.tolerance : null,
+      explanation: q.explanation ? String(q.explanation) : null,
+      points: q.points,
+      subjectId,
+      classId,
+      chapterName,
+      difficulty,
+      teacherId,
+      imageUrl: q.imageUrl ? String(q.imageUrl) : null,
+      createdAt: raw.createdAt || (/* @__PURE__ */ new Date()).toISOString(),
+      updatedAt: raw.updatedAt ?? null
+    };
+  }
+  async listQuestions(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination8(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.classId) {
+      params.push(filters.classId.trim());
+      clauses.push(`class_id = $${params.length}`);
+    }
+    if (filters.subjectId) {
+      params.push(filters.subjectId.trim());
+      clauses.push(`subject_id = $${params.length}`);
+    }
+    if (filters.chapterName) {
+      params.push(filters.chapterName.trim());
+      clauses.push(`chapter_name = $${params.length}`);
+    }
+    if (filters.teacherId) {
+      params.push(filters.teacherId.trim());
+      clauses.push(`teacher_id = $${params.length}`);
+    }
+    if (filters.type !== void 0 && filters.type !== null && String(filters.type).trim() !== "") {
+      const normalizedType = normalizeQuestionType(filters.type, null);
+      if (!normalizedType) {
+        throw new AppDatabaseError({
+          code: "VALIDATION_ERROR",
+          httpStatus: 400,
+          message: `Unsupported question type filter "${String(filters.type)}".`
+        });
+      }
+      params.push(normalizedType);
+      clauses.push(`type = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM question_bank ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${QUESTION_BANK_COLUMNS}
+         FROM question_bank ${where}
+         ORDER BY created_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapQuestionBankRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findById(questionId, tx) {
+    const cleanId = assertNonEmpty7(questionId, "Question id");
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${QUESTION_BANK_COLUMNS} FROM question_bank WHERE id = $1`,
+        [cleanId]
+      );
+      return res.rows[0] ? mapQuestionBankRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async insertQuestionRow(client, q) {
+    const correctAnswerParam = q.correctAnswer === null || q.correctAnswer === void 0 ? null : JSON.stringify(q.correctAnswer);
+    const res = await client.query(
+      `INSERT INTO question_bank (
+         id, text, type, options, correct_answer, tolerance, explanation,
+         points, subject_id, class_id, chapter_name, difficulty, teacher_id,
+         image_url, created_at
+       ) VALUES (
+         $1, $2, $3, $4::jsonb, $5::jsonb, $6, $7,
+         $8, $9, $10, $11, $12, $13, $14, $15
+       )
+       RETURNING ${QUESTION_BANK_COLUMNS}`,
+      [
+        q.id,
+        q.text,
+        q.type,
+        JSON.stringify(q.options),
+        correctAnswerParam,
+        q.tolerance ?? null,
+        q.explanation ?? null,
+        q.points,
+        q.subjectId,
+        q.classId,
+        q.chapterName,
+        q.difficulty,
+        q.teacherId ?? null,
+        q.imageUrl ?? null,
+        q.createdAt
+      ]
+    );
+    return mapQuestionBankRow(res.rows[0]);
+  }
+  async createQuestion(question, tx, actor) {
+    const normalized = this.prepareNormalizedQuestion(question, actor);
+    try {
+      return await this.runInTx(tx, async (client) => {
+        await this.verifyClassAndSubject(client, normalized.classId, normalized.subjectId);
+        if (actor?.role === "teacher") {
+          await this.verifyTeacherScope(client, actor.id, normalized.classId, normalized.subjectId);
+        }
+        return await this.insertQuestionRow(client, normalized);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createQuestionsBulk(questions, tx, actor) {
+    if (!Array.isArray(questions) || questions.length === 0) {
+      throw new AppDatabaseError({
+        code: "VALIDATION_ERROR",
+        httpStatus: 400,
+        message: "Questions array is required and must not be empty."
+      });
+    }
+    const normalizedList = questions.map((q) => this.prepareNormalizedQuestion(q, actor));
+    try {
+      return await this.runInTx(tx, async (client) => {
+        for (const item of normalizedList) {
+          await this.verifyClassAndSubject(client, item.classId, item.subjectId);
+          if (actor?.role === "teacher") {
+            await this.verifyTeacherScope(client, actor.id, item.classId, item.subjectId);
+          }
+        }
+        const inserted = [];
+        for (const item of normalizedList) {
+          inserted.push(await this.insertQuestionRow(client, item));
+        }
+        return inserted;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updateQuestion(questionId, patch, tx, actor) {
+    const cleanId = assertNonEmpty7(questionId, "Question id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(
+          `SELECT ${QUESTION_BANK_COLUMNS} FROM question_bank WHERE id = $1 FOR UPDATE`,
+          [cleanId]
+        );
+        if (curRes.rows.length === 0) return null;
+        const current = mapQuestionBankRow(curRes.rows[0]);
+        if (patch.id !== void 0 && patch.id !== current.id || patch.teacherId !== void 0 && patch.teacherId !== current.teacherId || patch.createdAt !== void 0 && patch.createdAt !== current.createdAt) {
+          throw new AppDatabaseError({
+            code: "FORBIDDEN_FIELD_UPDATE",
+            httpStatus: 403,
+            message: "Question identifier, teacherId, and createdAt are immutable."
+          });
+        }
+        if (actor?.role === "teacher") {
+          if (current.teacherId && current.teacherId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only modify your own questions."
+            });
+          }
+          await this.verifyTeacherScope(client, actor.id, current.classId, current.subjectId);
+        }
+        const nextClassId = patch.classId !== void 0 ? patch.classId : current.classId;
+        const nextSubjectId = patch.subjectId !== void 0 ? patch.subjectId : current.subjectId;
+        await this.verifyClassAndSubject(client, nextClassId, nextSubjectId);
+        if (actor?.role === "teacher") {
+          await this.verifyTeacherScope(client, actor.id, nextClassId, nextSubjectId);
+        }
+        const candidate = this.prepareNormalizedQuestion({
+          id: current.id,
+          text: patch.text !== void 0 ? patch.text : current.text,
+          type: patch.type !== void 0 ? patch.type : current.type,
+          options: patch.options !== void 0 ? patch.options : current.options,
+          correctAnswer: patch.correctAnswer !== void 0 ? patch.correctAnswer : current.correctAnswer,
+          tolerance: patch.tolerance !== void 0 ? patch.tolerance : current.tolerance,
+          explanation: patch.explanation !== void 0 ? patch.explanation : current.explanation,
+          points: patch.points !== void 0 ? patch.points : current.points,
+          subjectId: nextSubjectId,
+          classId: nextClassId,
+          chapterName: patch.chapterName !== void 0 ? patch.chapterName : current.chapterName,
+          difficulty: patch.difficulty !== void 0 ? patch.difficulty : current.difficulty,
+          teacherId: current.teacherId ?? null,
+          imageUrl: patch.imageUrl !== void 0 ? patch.imageUrl : current.imageUrl,
+          createdAt: current.createdAt
+        });
+        const correctAnswerParam = candidate.correctAnswer === null || candidate.correctAnswer === void 0 ? null : JSON.stringify(candidate.correctAnswer);
+        const updRes = await client.query(
+          `UPDATE question_bank
+           SET text = $1,
+               type = $2,
+               options = $3::jsonb,
+               correct_answer = $4::jsonb,
+               tolerance = $5,
+               explanation = $6,
+               points = $7,
+               subject_id = $8,
+               class_id = $9,
+               chapter_name = $10,
+               difficulty = $11,
+               image_url = $12,
+               updated_at = NOW()
+           WHERE id = $13
+           RETURNING ${QUESTION_BANK_COLUMNS}`,
+          [
+            candidate.text,
+            candidate.type,
+            JSON.stringify(candidate.options),
+            correctAnswerParam,
+            candidate.tolerance ?? null,
+            candidate.explanation ?? null,
+            candidate.points,
+            candidate.subjectId,
+            candidate.classId,
+            candidate.chapterName,
+            candidate.difficulty,
+            candidate.imageUrl ?? null,
+            cleanId
+          ]
+        );
+        return mapQuestionBankRow(updRes.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteQuestion(questionId, tx, actor) {
+    const cleanId = assertNonEmpty7(questionId, "Question id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (actor?.role === "teacher") {
+          const curRes = await client.query(
+            `SELECT ${QUESTION_BANK_COLUMNS} FROM question_bank WHERE id = $1 FOR UPDATE`,
+            [cleanId]
+          );
+          if (curRes.rows.length === 0) return false;
+          const current = mapQuestionBankRow(curRes.rows[0]);
+          if (current.teacherId && current.teacherId !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "You can only delete your own questions."
+            });
+          }
+          await this.verifyTeacherScope(client, actor.id, current.classId, current.subjectId);
+        }
+        const delRes = await client.query("DELETE FROM question_bank WHERE id = $1", [cleanId]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/storage-metadata.repository.ts
+var FILE_META_COLUMNS = `filename, uploaded_by, uploader_role, is_private, created_at`;
+function validateSafeFilename(filename) {
+  const s = typeof filename === "string" ? filename.trim() : "";
+  if (!s || s.includes("/") || s.includes("\\") || s.includes("..") || s.includes("\0")) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: "Invalid storage filename."
+    });
+  }
+  return s;
+}
+function assertNonEmpty8(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination9(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+function mapFileMetaRow(row) {
+  return {
+    filename: String(row.filename),
+    uploadedBy: row.uploaded_by ?? null,
+    uploaderRole: String(row.uploader_role),
+    isPrivate: Boolean(row.is_private),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+  };
+}
+function isPrivateFile(meta) {
+  return meta.isPrivate || meta.filename.startsWith("private_") || meta.filename.startsWith("private-");
+}
+var PostgresStorageMetadataRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  async findByFilename(filename, tx, actor) {
+    const cleanName = validateSafeFilename(filename);
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${FILE_META_COLUMNS} FROM uploaded_files WHERE filename = $1`,
+        [cleanName]
+      );
+      if (res.rows.length === 0) return null;
+      const meta = mapFileMetaRow(res.rows[0]);
+      if (isPrivateFile(meta) && actor && actor.role !== "superadmin" && meta.uploadedBy !== actor.id) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_ACCESS",
+          httpStatus: 403,
+          message: "Access denied: you are not authorized to access this private file metadata."
+        });
+      }
+      return meta;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listFileMetadata(filters = {}, pagination, tx, actor) {
+    const { page, limit, offset } = normalizePagination9(pagination);
+    const clauses = [];
+    const params = [];
+    if (actor && actor.role !== "superadmin") {
+      params.push(actor.id);
+      clauses.push(`(is_private = FALSE OR uploaded_by = $${params.length})`);
+    }
+    if (filters.uploadedBy) {
+      params.push(filters.uploadedBy.trim());
+      clauses.push(`uploaded_by = $${params.length}`);
+    }
+    if (typeof filters.isPrivate === "boolean") {
+      params.push(filters.isPrivate);
+      clauses.push(`is_private = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM uploaded_files ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${FILE_META_COLUMNS}
+         FROM uploaded_files ${where}
+         ORDER BY created_at DESC, filename ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapFileMetaRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async upsertFileMetadata(meta, tx, actor) {
+    const filename = validateSafeFilename(meta?.filename);
+    const uploaderRole = assertNonEmpty8(meta?.uploaderRole, "Uploader role");
+    if (actor && actor.role !== "superadmin") {
+      if (meta.uploadedBy && meta.uploadedBy !== actor.id) {
+        throw new AppDatabaseError({
+          code: "FORBIDDEN_OWNERSHIP",
+          httpStatus: 403,
+          message: "Cannot claim another user ownership for uploaded file metadata."
+        });
+      }
+    }
+    const effectiveOwner = actor && actor.role !== "superadmin" ? actor.id : meta.uploadedBy ?? null;
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const existingRes = await client.query(
+          `SELECT ${FILE_META_COLUMNS} FROM uploaded_files WHERE filename = $1 FOR UPDATE`,
+          [filename]
+        );
+        if (existingRes.rows.length > 0 && actor && actor.role !== "superadmin") {
+          const existing = mapFileMetaRow(existingRes.rows[0]);
+          if (existing.uploadedBy !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "Cannot overwrite another user file metadata."
+            });
+          }
+        }
+        const res = await client.query(
+          `INSERT INTO uploaded_files (filename, uploaded_by, uploader_role, is_private, created_at)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (filename) DO UPDATE
+           SET uploaded_by = EXCLUDED.uploaded_by,
+               uploader_role = EXCLUDED.uploader_role,
+               is_private = EXCLUDED.is_private
+           RETURNING ${FILE_META_COLUMNS}`,
+          [
+            filename,
+            effectiveOwner,
+            uploaderRole,
+            Boolean(meta.isPrivate),
+            meta.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+          ]
+        );
+        return mapFileMetaRow(res.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  /**
+   * Deletes metadata row only; physical file lifecycle is handled separately.
+   */
+  async deleteFileMetadata(filename, tx, actor) {
+    const cleanName = validateSafeFilename(filename);
+    if (actor && actor.role !== "superadmin" && actor.role !== "teacher") {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_ACCESS",
+        httpStatus: 403,
+        message: "Only teachers or superadmin may delete storage metadata."
+      });
+    }
+    try {
+      return await this.runInTx(tx, async (client) => {
+        if (actor && actor.role !== "superadmin") {
+          const curRes = await client.query(
+            `SELECT ${FILE_META_COLUMNS} FROM uploaded_files WHERE filename = $1 FOR UPDATE`,
+            [cleanName]
+          );
+          if (curRes.rows.length === 0) return false;
+          const cur = mapFileMetaRow(curRes.rows[0]);
+          if (cur.uploadedBy !== actor.id) {
+            throw new AppDatabaseError({
+              code: "FORBIDDEN_OWNERSHIP",
+              httpStatus: 403,
+              message: "Unauthorized: you can only delete metadata for files you uploaded."
+            });
+          }
+        }
+        const delRes = await client.query("DELETE FROM uploaded_files WHERE filename = $1", [cleanName]);
+        return (delRes.rowCount ?? 0) > 0;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/user-auth.repository.ts
+var PUBLIC_USER_COLUMNS = `
+  id, name, username, email, phone, role, must_change_password,
+  roll_no, employee_id, class_id, division_id, bonus_points, created_at, updated_at
+`;
+function mapPublicUserRow(row) {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    username: String(row.username),
+    email: row.email ?? null,
+    phone: row.phone ?? null,
+    role: row.role,
+    mustChangePassword: Boolean(row.must_change_password),
+    rollNo: row.roll_no ?? null,
+    employeeId: row.employee_id ?? null,
+    classId: row.class_id ?? null,
+    divisionId: row.division_id ?? null,
+    bonusPoints: Number(row.bonus_points ?? 0),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+    updatedAt: row.updated_at ? row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at) : null
+  };
+}
+function mapLoginAuditRow(row) {
+  return {
+    id: String(row.id),
+    occurredAt: row.occurred_at instanceof Date ? row.occurred_at.toISOString() : String(row.occurred_at),
+    userId: row.user_id ?? null,
+    userName: row.user_name ?? null,
+    role: String(row.role),
+    identifier: String(row.identifier),
+    ipAddress: row.ip_address ?? null,
+    userAgent: row.user_agent ?? null,
+    status: row.status,
+    failureReason: row.failure_reason ?? null
+  };
+}
+function assertNonEmpty9(val, field) {
+  const s = typeof val === "string" ? val.trim() : "";
+  if (!s) {
+    throw new AppDatabaseError({
+      code: "VALIDATION_ERROR",
+      httpStatus: 400,
+      message: `${field} is required and cannot be empty.`
+    });
+  }
+  return s;
+}
+function normalizePagination10(pagination) {
+  const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
+  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  return { page, limit, offset: (page - 1) * limit };
+}
+var PostgresUserAuthRepository = class {
+  constructor(pool2) {
+    this.pool = pool2;
+  }
+  query(tx, sql, params) {
+    return tx ? tx.query(sql, params) : this.pool.query(sql, params);
+  }
+  async runInTx(tx, fn) {
+    if (tx) return fn(tx);
+    return withTransaction(this.pool, fn);
+  }
+  // ---------------------------------------------------------------------------
+  // User Queries & CRUD (Never returns password_hash)
+  // ---------------------------------------------------------------------------
+  async listUsers(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination10(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.role) {
+      params.push(filters.role);
+      clauses.push(`role = $${params.length}`);
+    }
+    if (filters.classId) {
+      params.push(filters.classId.trim());
+      clauses.push(`class_id = $${params.length}`);
+    }
+    if (filters.divisionId) {
+      params.push(filters.divisionId.trim());
+      clauses.push(`division_id = $${params.length}`);
+    }
+    if (filters.search && filters.search.trim()) {
+      params.push(`%${filters.search.trim().toLowerCase()}%`);
+      clauses.push(`(LOWER(name) LIKE $${params.length} OR LOWER(username) LIKE $${params.length})`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM users ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT ${PUBLIC_USER_COLUMNS} FROM users ${where} ORDER BY role ASC, name ASC, id ASC LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapPublicUserRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findById(userId, tx) {
+    const cleanId = assertNonEmpty9(userId, "User id");
+    try {
+      const res = await this.query(tx, `SELECT ${PUBLIC_USER_COLUMNS} FROM users WHERE id = $1`, [cleanId]);
+      return res.rows[0] ? mapPublicUserRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async findByIdentifier(identifier, tx) {
+    const clean = assertNonEmpty9(identifier, "Identifier").toLowerCase();
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT ${PUBLIC_USER_COLUMNS} FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $1 LIMIT 1`,
+        [clean]
+      );
+      return res.rows[0] ? mapPublicUserRow(res.rows[0]) : null;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  /**
+   * Narrowly scoped credential lookup for authentication verification only.
+   */
+  async findAuthCredentialsByIdentifier(identifier, expectedRole, tx) {
+    const clean = assertNonEmpty9(identifier, "Identifier").toLowerCase();
+    try {
+      const params = [clean];
+      const roleClause = expectedRole ? `AND role = $2` : "";
+      if (expectedRole) params.push(expectedRole);
+      const res = await this.query(
+        tx,
+        `SELECT id, username, role, password_hash, must_change_password
+         FROM users
+         WHERE (LOWER(username) = $1 OR LOWER(email) = $1) ${roleClause}
+         LIMIT 1`,
+        params
+      );
+      if (!res.rows[0]) return null;
+      const r = res.rows[0];
+      return {
+        id: String(r.id),
+        username: String(r.username),
+        role: r.role,
+        passwordHash: String(r.password_hash),
+        mustChangePassword: Boolean(r.must_change_password)
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async createUser(user, tx) {
+    const id = assertNonEmpty9(user?.id, "User id");
+    const name = assertNonEmpty9(user?.name, "User name");
+    const username = assertNonEmpty9(user?.username, "Username");
+    const passwordHash = assertNonEmpty9(user?.passwordHash, "Password hash");
+    const role = user?.role;
+    if (!["superadmin", "teacher", "parent", "student"].includes(String(role))) {
+      throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Invalid user role." });
+    }
+    const email = user.email ? String(user.email).trim() : null;
+    const phone = user.phone ? String(user.phone).trim() : null;
+    try {
+      const res = await this.query(
+        tx,
+        `INSERT INTO users (
+           id, name, username, email, phone, role, password_hash,
+           must_change_password, roll_no, employee_id, class_id, division_id, bonus_points, created_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         RETURNING ${PUBLIC_USER_COLUMNS}`,
+        [
+          id,
+          name,
+          username,
+          email,
+          phone,
+          role,
+          passwordHash,
+          Boolean(user.mustChangePassword),
+          user.rollNo ?? null,
+          user.employeeId ?? null,
+          user.classId ?? null,
+          user.divisionId ?? null,
+          Math.max(0, Number(user.bonusPoints ?? 0) || 0),
+          user.createdAt || (/* @__PURE__ */ new Date()).toISOString()
+        ]
+      );
+      return mapPublicUserRow(res.rows[0]);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  /**
+   * Profile-allowlisted update: never alters role, id, or password_hash.
+   */
+  async updateUser(userId, patch, tx) {
+    const cleanId = assertNonEmpty9(userId, "User id");
+    if (patch?.role !== void 0 || patch?.passwordHash !== void 0 || patch?.password !== void 0) {
+      throw new AppDatabaseError({
+        code: "FORBIDDEN_FIELD_UPDATE",
+        httpStatus: 403,
+        message: "Role and password fields cannot be modified via profile update."
+      });
+    }
+    if (patch.name !== void 0) assertNonEmpty9(patch.name, "User name");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const curRes = await client.query(`SELECT ${PUBLIC_USER_COLUMNS} FROM users WHERE id = $1 FOR UPDATE`, [
+          cleanId
+        ]);
+        if (curRes.rows.length === 0) return null;
+        const cur = mapPublicUserRow(curRes.rows[0]);
+        const upd = await client.query(
+          `UPDATE users
+           SET name = $1,
+               email = $2,
+               phone = $3,
+               roll_no = $4,
+               employee_id = $5,
+               class_id = $6,
+               division_id = $7,
+               must_change_password = $8,
+               updated_at = NOW()
+           WHERE id = $9
+           RETURNING ${PUBLIC_USER_COLUMNS}`,
+          [
+            patch.name !== void 0 ? patch.name.trim() : cur.name,
+            patch.email !== void 0 ? patch.email ? String(patch.email).trim() : null : cur.email,
+            patch.phone !== void 0 ? patch.phone ? String(patch.phone).trim() : null : cur.phone,
+            patch.rollNo !== void 0 ? patch.rollNo : cur.rollNo,
+            patch.employeeId !== void 0 ? patch.employeeId : cur.employeeId,
+            patch.classId !== void 0 ? patch.classId : cur.classId,
+            patch.divisionId !== void 0 ? patch.divisionId : cur.divisionId,
+            patch.mustChangePassword !== void 0 ? Boolean(patch.mustChangePassword) : cur.mustChangePassword,
+            cleanId
+          ]
+        );
+        return mapPublicUserRow(upd.rows[0]);
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async updatePasswordHash(userId, passwordHash, mustChangePassword, tx) {
+    const cleanId = assertNonEmpty9(userId, "User id");
+    const cleanHash = assertNonEmpty9(passwordHash, "Password hash");
+    try {
+      const res = await this.query(
+        tx,
+        "UPDATE users SET password_hash = $1, must_change_password = $2, updated_at = NOW() WHERE id = $3",
+        [cleanHash, Boolean(mustChangePassword), cleanId]
+      );
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async deleteUser(userId, audit, tx) {
+    const cleanId = assertNonEmpty9(userId, "User id");
+    const auditId = assertNonEmpty9(audit?.id, "Audit id");
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const delRes = await client.query("DELETE FROM users WHERE id = $1", [cleanId]);
+        if ((delRes.rowCount ?? 0) === 0) return false;
+        await client.query(
+          `INSERT INTO deleted_credential_audits
+             (id, deleted_user_id, deleted_user_name, role, identifier, deleted_by, reason)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [
+            auditId,
+            cleanId,
+            audit.deletedUserName,
+            audit.role,
+            audit.identifier,
+            audit.deletedBy,
+            audit.reason ?? null
+          ]
+        );
+        return true;
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Parent-Child Relationships
+  // ---------------------------------------------------------------------------
+  async verifyParentAndStudentRoles(client, parentId, studentId) {
+    if (parentId === studentId) {
+      throw new AppDatabaseError({
+        code: "INVALID_RELATIONSHIP",
+        httpStatus: 400,
+        message: "A user cannot be linked to themselves."
+      });
+    }
+    const res = await client.query("SELECT id, role FROM users WHERE id = ANY($1::text[])", [[parentId, studentId]]);
+    const parent = res.rows.find((r) => r.id === parentId);
+    const student = res.rows.find((r) => r.id === studentId);
+    if (!parent) {
+      throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Parent "${parentId}" not found.` });
+    }
+    if (parent.role !== "parent") {
+      throw new AppDatabaseError({
+        code: "INVALID_ROLE",
+        httpStatus: 400,
+        message: `User "${parentId}" does not have parent role.`
+      });
+    }
+    if (!student) {
+      throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Student "${studentId}" not found.` });
+    }
+    if (student.role !== "student") {
+      throw new AppDatabaseError({
+        code: "INVALID_ROLE",
+        httpStatus: 400,
+        message: `User "${studentId}" does not have student role.`
+      });
+    }
+  }
+  async getLinkedChildIds(parentId, tx) {
+    const cleanId = assertNonEmpty9(parentId, "Parent id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT student_id FROM parent_children WHERE parent_id = $1 ORDER BY student_id ASC",
+        [cleanId]
+      );
+      return res.rows.map((r) => String(r.student_id));
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async getLinkedParentIds(studentId, tx) {
+    const cleanId = assertNonEmpty9(studentId, "Student id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT parent_id FROM parent_children WHERE student_id = $1 ORDER BY parent_id ASC",
+        [cleanId]
+      );
+      return res.rows.map((r) => String(r.parent_id));
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async linkParentChild(parentId, studentId, tx) {
+    const pId = assertNonEmpty9(parentId, "Parent id");
+    const sId = assertNonEmpty9(studentId, "Student id");
+    try {
+      await this.runInTx(tx, async (client) => {
+        await this.verifyParentAndStudentRoles(client, pId, sId);
+        await client.query(
+          "INSERT INTO parent_children (parent_id, student_id) VALUES ($1, $2)",
+          [pId, sId]
+        );
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async unlinkParentChild(parentId, studentId, tx) {
+    const pId = assertNonEmpty9(parentId, "Parent id");
+    const sId = assertNonEmpty9(studentId, "Student id");
+    try {
+      const res = await this.query(
+        tx,
+        "DELETE FROM parent_children WHERE parent_id = $1 AND student_id = $2",
+        [pId, sId]
+      );
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async replaceParentChildren(parentId, studentIds, tx) {
+    const pId = assertNonEmpty9(parentId, "Parent id");
+    const uniqueStudents = [...new Set((studentIds || []).map((s) => assertNonEmpty9(s, "Student id")))];
+    try {
+      await this.runInTx(tx, async (client) => {
+        const pRes = await client.query("SELECT id, role FROM users WHERE id = $1 FOR UPDATE", [pId]);
+        if (pRes.rows.length === 0) {
+          throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Parent "${pId}" not found.` });
+        }
+        if (pRes.rows[0].role !== "parent") {
+          throw new AppDatabaseError({
+            code: "INVALID_ROLE",
+            httpStatus: 400,
+            message: `User "${pId}" does not have parent role.`
+          });
+        }
+        for (const sId of uniqueStudents) {
+          await this.verifyParentAndStudentRoles(client, pId, sId);
+        }
+        await client.query("DELETE FROM parent_children WHERE parent_id = $1", [pId]);
+        for (const sId of uniqueStudents) {
+          await client.query("INSERT INTO parent_children (parent_id, student_id) VALUES ($1, $2)", [pId, sId]);
+        }
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Teacher Assignments
+  // ---------------------------------------------------------------------------
+  async validateTeacherAssignmentRefs(client, a) {
+    const teacherId = assertNonEmpty9(a?.teacherId, "Teacher id");
+    const classId = assertNonEmpty9(a?.classId, "Class id");
+    const subjectId = assertNonEmpty9(a?.subjectId, "Subject id");
+    const divisionId = a?.divisionId && String(a.divisionId).trim() !== "" && a.divisionId !== "all" ? String(a.divisionId).trim() : null;
+    const tRes = await client.query("SELECT id, role FROM users WHERE id = $1", [teacherId]);
+    if (tRes.rows.length === 0 || tRes.rows[0].role !== "teacher") {
+      throw new AppDatabaseError({
+        code: "INVALID_TEACHER",
+        httpStatus: 400,
+        message: `User "${teacherId}" is not a valid teacher.`
+      });
+    }
+    const cRes = await client.query("SELECT id FROM classes WHERE id = $1", [classId]);
+    if (cRes.rows.length === 0) {
+      throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 400, message: `Class "${classId}" not found.` });
+    }
+    const sRes = await client.query("SELECT id FROM subjects WHERE id = $1", [subjectId]);
+    if (sRes.rows.length === 0) {
+      throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 400, message: `Subject "${subjectId}" not found.` });
+    }
+    if (divisionId !== null) {
+      const dRes = await client.query("SELECT id, class_id FROM divisions WHERE id = $1", [divisionId]);
+      if (dRes.rows.length === 0 || dRes.rows[0].class_id !== classId) {
+        throw new AppDatabaseError({
+          code: "INVALID_DIVISION_CLASS_MISMATCH",
+          httpStatus: 400,
+          message: `Division "${divisionId}" does not belong to class "${classId}".`
+        });
+      }
+    }
+    return { teacherId, classId, divisionId, subjectId };
+  }
+  async getTeacherAssignments(teacherId, tx) {
+    const cleanId = assertNonEmpty9(teacherId, "Teacher id");
+    try {
+      const res = await this.query(
+        tx,
+        "SELECT teacher_id, class_id, division_id, subject_id FROM teacher_assignments WHERE teacher_id = $1 ORDER BY class_id ASC, subject_id ASC",
+        [cleanId]
+      );
+      return res.rows.map((r) => ({
+        teacherId: String(r.teacher_id),
+        classId: String(r.class_id),
+        divisionId: r.division_id ?? null,
+        subjectId: String(r.subject_id)
+      }));
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listTeachersByClassOrSubject(filters, tx) {
+    const classId = assertNonEmpty9(filters?.classId, "Class id");
+    const params = [classId];
+    const clauses = ["ta.class_id = $1", "u.role = 'teacher'"];
+    if (filters.divisionId) {
+      params.push(filters.divisionId.trim());
+      clauses.push(`(ta.division_id IS NULL OR ta.division_id = $${params.length})`);
+    }
+    if (filters.subjectId) {
+      params.push(filters.subjectId.trim());
+      clauses.push(`ta.subject_id = $${params.length}`);
+    }
+    try {
+      const res = await this.query(
+        tx,
+        `SELECT DISTINCT ${PUBLIC_USER_COLUMNS.split(",").map((c) => `u.${c.trim()}`).join(", ")}
+         FROM users u
+         INNER JOIN teacher_assignments ta ON ta.teacher_id = u.id
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY u.name ASC, u.id ASC`,
+        params
+      );
+      return res.rows.map(mapPublicUserRow);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async addTeacherAssignment(assignment, tx) {
+    try {
+      return await this.runInTx(tx, async (client) => {
+        const clean = await this.validateTeacherAssignmentRefs(client, assignment);
+        const res = await client.query(
+          `INSERT INTO teacher_assignments (teacher_id, class_id, division_id, subject_id)
+           VALUES ($1, $2, $3, $4)
+           RETURNING teacher_id, class_id, division_id, subject_id`,
+          [clean.teacherId, clean.classId, clean.divisionId, clean.subjectId]
+        );
+        return {
+          teacherId: String(res.rows[0].teacher_id),
+          classId: String(res.rows[0].class_id),
+          divisionId: res.rows[0].division_id ?? null,
+          subjectId: String(res.rows[0].subject_id)
+        };
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async removeTeacherAssignment(assignment, tx) {
+    const teacherId = assertNonEmpty9(assignment?.teacherId, "Teacher id");
+    const classId = assertNonEmpty9(assignment?.classId, "Class id");
+    const subjectId = assertNonEmpty9(assignment?.subjectId, "Subject id");
+    const divKey = assignment?.divisionId ? String(assignment.divisionId).trim() : "";
+    try {
+      const res = await this.query(
+        tx,
+        `DELETE FROM teacher_assignments
+         WHERE teacher_id = $1 AND class_id = $2 AND subject_id = $3 AND COALESCE(division_id, '') = $4`,
+        [teacherId, classId, subjectId, divKey]
+      );
+      return (res.rowCount ?? 0) > 0;
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async replaceTeacherAssignments(teacherId, assignments, tx) {
+    const cleanTeacherId = assertNonEmpty9(teacherId, "Teacher id");
+    try {
+      await this.runInTx(tx, async (client) => {
+        const tRes = await client.query("SELECT id, role FROM users WHERE id = $1 FOR UPDATE", [cleanTeacherId]);
+        if (tRes.rows.length === 0 || tRes.rows[0].role !== "teacher") {
+          throw new AppDatabaseError({
+            code: "INVALID_TEACHER",
+            httpStatus: 400,
+            message: `User "${cleanTeacherId}" is not a valid teacher.`
+          });
+        }
+        const validated = [];
+        for (const item of assignments || []) {
+          validated.push(
+            await this.validateTeacherAssignmentRefs(client, { ...item, teacherId: cleanTeacherId })
+          );
+        }
+        await client.query("DELETE FROM teacher_assignments WHERE teacher_id = $1", [cleanTeacherId]);
+        for (const v of validated) {
+          await client.query(
+            "INSERT INTO teacher_assignments (teacher_id, class_id, division_id, subject_id) VALUES ($1, $2, $3, $4)",
+            [v.teacherId, v.classId, v.divisionId, v.subjectId]
+          );
+        }
+      });
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  // ---------------------------------------------------------------------------
+  // Bonus Points & Login Audits
+  // ---------------------------------------------------------------------------
+  async adjustStudentBonusPoints(studentId, delta, tx) {
+    const cleanId = assertNonEmpty9(studentId, "Student id");
+    const numericDelta = Number(delta);
+    if (!Number.isFinite(numericDelta)) {
+      throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Invalid bonus delta." });
+    }
+    try {
+      const res = await this.query(
+        tx,
+        `UPDATE users
+         SET bonus_points = GREATEST(0, bonus_points + $1), updated_at = NOW()
+         WHERE id = $2 AND role = 'student'
+         RETURNING bonus_points`,
+        [numericDelta, cleanId]
+      );
+      if (res.rows.length === 0) {
+        throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: `Student "${cleanId}" not found.` });
+      }
+      return Number(res.rows[0].bonus_points);
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async recordLoginAudit(audit, tx) {
+    const id = assertNonEmpty9(audit?.id, "Audit id");
+    const role = assertNonEmpty9(audit?.role, "Audit role");
+    const identifier = assertNonEmpty9(audit?.identifier, "Audit identifier");
+    if (audit?.status !== "Success" && audit?.status !== "Failed") {
+      throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Invalid audit status." });
+    }
+    try {
+      await this.query(
+        tx,
+        `INSERT INTO login_audits
+           (id, occurred_at, user_id, user_name, role, identifier, ip_address, user_agent, status, failure_reason)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [
+          id,
+          audit.occurredAt || (/* @__PURE__ */ new Date()).toISOString(),
+          audit.userId ?? null,
+          audit.userName ?? null,
+          role,
+          identifier,
+          audit.ipAddress ?? null,
+          audit.userAgent ?? null,
+          audit.status,
+          audit.failureReason ?? null
+        ]
+      );
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+  async listLoginAudits(filters = {}, pagination, tx) {
+    const { page, limit, offset } = normalizePagination10(pagination);
+    const clauses = [];
+    const params = [];
+    if (filters.userId) {
+      params.push(filters.userId.trim());
+      clauses.push(`user_id = $${params.length}`);
+    }
+    if (filters.status) {
+      params.push(filters.status);
+      clauses.push(`status = $${params.length}`);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    try {
+      const countRes = await this.query(tx, `SELECT COUNT(*)::int AS total FROM login_audits ${where}`, params);
+      const total = Number(countRes.rows[0]?.total ?? 0);
+      const listParams = [...params, limit, offset];
+      const listRes = await this.query(
+        tx,
+        `SELECT id, occurred_at, user_id, user_name, role, identifier, ip_address, user_agent, status, failure_reason
+         FROM login_audits ${where}
+         ORDER BY occurred_at DESC, id ASC
+         LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+        listParams
+      );
+      return {
+        items: listRes.rows.map(mapLoginAuditRow),
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit))
+      };
+    } catch (err) {
+      throw mapPostgresError(err);
+    }
+  }
+};
+
+// server/postgres/adapter.ts
+var PostgresAdapter = class _PostgresAdapter {
+  constructor(poolManager = new PostgresPoolManager()) {
+    this.poolManager = poolManager;
+    this.mode = "postgres";
+    this.bundle = null;
+    this.tracker = null;
+  }
+  /**
+   * Convenience factory for isolated testing with a pre-created PoolLike (e.g. stateful mock).
+   */
+  static fromPool(pool2) {
+    const manager = new PostgresPoolManager(() => pool2);
+    return new _PostgresAdapter(manager);
+  }
+  get repositories() {
+    if (!this.bundle) {
+      const pool2 = this.poolManager.getPool();
+      this.bundle = {
+        academicStructure: new PostgresAcademicStructureRepository(pool2),
+        userAuth: new PostgresUserAuthRepository(pool2),
+        questionBank: new PostgresQuestionBankRepository(pool2),
+        exams: new PostgresExamRepository(pool2),
+        attemptsAndSubmissions: new PostgresAttemptSubmissionRepository(pool2),
+        notifications: new PostgresNotificationRepository(pool2),
+        communications: new PostgresCommunicationRepository(pool2),
+        storageMetadata: new PostgresStorageMetadataRepository(pool2),
+        audits: new PostgresAuditRepository(pool2)
+      };
+    }
+    return this.bundle;
+  }
+  getMigrationTracker() {
+    if (!this.tracker) {
+      this.poolManager.getPool();
+      this.tracker = new MigrationTracker();
+    }
+    return this.tracker;
+  }
+  async initialize(env = process.env) {
+    await this.poolManager.initialize(env);
+    void this.repositories;
+  }
+  async healthCheck() {
+    return this.poolManager.healthCheck();
+  }
+  getPoolStats() {
+    return this.poolManager.getPoolStats();
+  }
+  async shutdown() {
+    this.bundle = null;
+    this.tracker = null;
+    await this.poolManager.shutdown();
+  }
+  async withTransaction(fn, options) {
+    return withTransaction(this.poolManager.getPool(), fn, options);
+  }
+};
+
+// server/storage/runtime-storage.ts
+var RuntimeStorageManager = class {
+  constructor() {
+    this.adapter = null;
+    this.activeMode = null;
+  }
+  isInitialized() {
+    return this.adapter !== null && this.activeMode !== null;
+  }
+  getMode() {
+    if (!this.activeMode) {
+      throw new Error("RuntimeStorageManager is not initialized.");
+    }
+    return this.activeMode;
+  }
+  getAdapter() {
+    if (!this.adapter) {
+      throw new Error("RuntimeStorageManager is not initialized.");
+    }
+    return this.adapter;
+  }
+  getRepositories() {
+    return this.getAdapter().repositories;
+  }
+  async initialize(options) {
+    if (this.adapter) {
+      return this.adapter;
+    }
+    const env = options.env ?? process.env;
+    const configResult = resolveStorageConfig(env);
+    if (!configResult.ok) {
+      throw new Error(configResult.error);
+    }
+    if (configResult.mode === "postgres") {
+      const poolManager = options.postgresPoolFactory ? new PostgresPoolManager(options.postgresPoolFactory) : new PostgresPoolManager();
+      const pgAdapter = new PostgresAdapter(poolManager);
+      await pgAdapter.initialize(env);
+      this.adapter = pgAdapter;
+      this.activeMode = "postgres";
+      return pgAdapter;
+    }
+    const jsonAdapter = new JsonStorageAdapter(options.stateFilePath, options.jsonHooks);
+    await jsonAdapter.initialize();
+    this.adapter = jsonAdapter;
+    this.activeMode = "json";
+    return jsonAdapter;
+  }
+  async healthCheck() {
+    if (!this.adapter || !this.activeMode) {
+      return { ok: false, mode: "uninitialized", host: null, latencyMs: 0, error: "Storage not initialized" };
+    }
+    const res = await this.adapter.healthCheck();
+    return { ...res, mode: this.activeMode };
+  }
+  getPoolStats() {
+    if (!this.adapter || typeof this.adapter.getPoolStats !== "function") {
+      return null;
+    }
+    return this.adapter.getPoolStats();
+  }
+  async withTransaction(fn, options) {
+    return this.getAdapter().withTransaction(fn, options);
+  }
+  async shutdown() {
+    if (!this.adapter) return;
+    const active = this.adapter;
+    this.adapter = null;
+    this.activeMode = null;
+    await active.shutdown();
+  }
+};
+
+// server/storage/pg-error-http.ts
+function sendPgRouteError(res, err) {
+  if (err instanceof AppDatabaseError) {
+    return res.status(err.httpStatus).json({
+      error: err.message,
+      code: err.code
+    });
+  }
+  return res.status(500).json({
+    error: "Internal database error.",
+    code: "DB_INTERNAL_ERROR"
+  });
+}
+
+// server/ops/logger.ts
+var SENSITIVE_KEY_PATTERN = /^(password|rawPassword|passwordHash|token|accessToken|refreshToken|jwt|jwtSecret|secret|authorization|cookie|connectionString|databaseUrl|pgPassword|apiKey)$/i;
+function sanitizeLogText(input) {
+  if (!input) return input;
+  return input.replace(/postgres(?:ql)?:\/\/([^:\s/@]+):([^@\s/]+)@/gi, "postgresql://$1:***REDACTED***@").replace(/Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+/gi, "Bearer ***REDACTED***").replace(/Bearer\s+[^\s"']+/gi, "Bearer ***REDACTED***").replace(/(PGPASSWORD|JWT_SECRET|DATABASE_URL|API_KEY)\s*=\s*[^\s"';]+/gi, "$1=***REDACTED***").replace(/(password|token|secret)\s*[:=]\s*["']?[^"'\s,}]+["']?/gi, "$1=***REDACTED***");
+}
+function sanitizeLogValue(value, depth = 0) {
+  if (depth > 4) return "[TRUNCATED]";
+  if (value === null || value === void 0) return value;
+  if (typeof value === "string") return sanitizeLogText(value);
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (value instanceof Error) {
+    return sanitizeLogText(value.message);
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 20).map((item) => sanitizeLogValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEY_PATTERN.test(k)) {
+        out[k] = "***REDACTED***";
+      } else {
+        out[k] = sanitizeLogValue(v, depth + 1);
+      }
+    }
+    return out;
+  }
+  return String(value);
+}
+function formatStructuredLog(level, payload) {
+  const safePayload = sanitizeLogValue(payload);
+  const record = {
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    level,
+    service: "nexus-ranaji-exam-server",
+    environment: process.env.NODE_ENV || "development",
+    ...safePayload
+  };
+  return JSON.stringify(record);
+}
+var opsLogger = {
+  info(payload) {
+    try {
+      console.log(formatStructuredLog("info", payload));
+    } catch {
+    }
+  },
+  warn(payload) {
+    try {
+      console.warn(formatStructuredLog("warn", payload));
+    } catch {
+    }
+  },
+  error(payload) {
+    try {
+      console.error(formatStructuredLog("error", payload));
+    } catch {
+    }
+  },
+  security(payload) {
+    try {
+      console.warn(formatStructuredLog("security", payload));
+    } catch {
+    }
+  }
+};
+
+// server/ops/metrics.ts
+var OpsMetricsCollector = class {
+  constructor() {
+    this.startedAt = (/* @__PURE__ */ new Date()).toISOString();
+    this.totalRequests = 0;
+    this.status2xx3xx = 0;
+    this.status4xx = 0;
+    this.status5xx = 0;
+    this.totalLatencyMs = 0;
+    this.maxLatencyMs = 0;
+    this.authFailures401 = 0;
+    this.forbidden403 = 0;
+    this.rateLimited429 = 0;
+    this.adminActions = 0;
+  }
+  recordRequest(statusCode, latencyMs) {
+    this.totalRequests += 1;
+    const safeLatency = Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 0;
+    this.totalLatencyMs += safeLatency;
+    if (safeLatency > this.maxLatencyMs) {
+      this.maxLatencyMs = safeLatency;
+    }
+    if (statusCode >= 500) {
+      this.status5xx += 1;
+    } else if (statusCode >= 400) {
+      this.status4xx += 1;
+    } else {
+      this.status2xx3xx += 1;
+    }
+  }
+  recordSecurityEvent(kind) {
+    if (kind === "auth_401") this.authFailures401 += 1;
+    else if (kind === "forbidden_403") this.forbidden403 += 1;
+    else if (kind === "rate_limit_429") this.rateLimited429 += 1;
+    else if (kind === "admin_action") this.adminActions += 1;
+  }
+  getSnapshot(storage) {
+    const avgLatencyMs = this.totalRequests > 0 ? Math.round(this.totalLatencyMs / this.totalRequests * 100) / 100 : 0;
+    return {
+      note: "In-memory aggregate metrics; counters reset on process restart.",
+      startedAt: this.startedAt,
+      uptimeSeconds: Math.round(process.uptime()),
+      requests: {
+        total: this.totalRequests,
+        status2xx3xx: this.status2xx3xx,
+        status4xx: this.status4xx,
+        status5xx: this.status5xx,
+        avgLatencyMs,
+        maxLatencyMs: this.maxLatencyMs
+      },
+      securityEvents: {
+        authFailures401: this.authFailures401,
+        forbidden403: this.forbidden403,
+        rateLimited429: this.rateLimited429,
+        adminActions: this.adminActions
+      },
+      storage
+    };
+  }
+};
+var opsMetrics = new OpsMetricsCollector();
 
 // server.ts
 var GeminiServicePool = class _GeminiServicePool {
@@ -1497,7 +7409,7 @@ if (process.env.NODE_ENV === "production" && (!process.env.JWT_SECRET || process
   console.error("[FATAL] In production mode, JWT_SECRET environment variable must be set with at least 32 characters.");
   process.exit(1);
 }
-var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto.randomBytes(32).toString("hex");
+var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto2.randomBytes(32).toString("hex");
 var app = express();
 var PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3e3;
 app.disable("x-powered-by");
@@ -1539,8 +7451,6 @@ var corsOptions = {
     "Authorization",
     "X-Requested-With",
     "X-Request-Id",
-    "x-user-id",
-    "x-userid",
     "Idempotency-Key"
   ]
 };
@@ -1555,7 +7465,7 @@ app.use((req, res, next) => {
   const frameAncestors = process.env.ALLOWED_FRAME_ANCESTORS || "*";
   res.setHeader(
     "Content-Security-Policy",
-    `default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' data: blob: https:; connect-src 'self' https: wss: blob: data: https://generativelanguage.googleapis.com; frame-ancestors ${frameAncestors};`
+    `default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net data:; img-src 'self' data: blob: https:; connect-src 'self' https: wss: blob: data: https://generativelanguage.googleapis.com; frame-ancestors ${frameAncestors};`
   );
   next();
 });
@@ -1576,17 +7486,26 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     inFlightRequests--;
     const durationMs = Date.now() - startTime;
+    if (req.path.startsWith("/api")) {
+      opsMetrics.recordRequest(res.statusCode, durationMs);
+    }
     if (req.path.startsWith("/api") || res.statusCode >= 400) {
-      const logEntry = {
+      const payload = {
+        event: "HTTP_REQUEST",
         requestId,
-        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
         method: req.method,
         path: req.path,
         status: res.statusCode,
         ms: durationMs,
-        userId: req.user?.id || req.headers["x-user-id"] || null
+        userId: req.user?.id || null
       };
-      console.log(JSON.stringify(logEntry));
+      if (res.statusCode >= 500) {
+        opsLogger.error(payload);
+      } else if (res.statusCode >= 400) {
+        opsLogger.warn(payload);
+      } else {
+        opsLogger.info(payload);
+      }
     }
   });
   next();
@@ -1620,10 +7539,10 @@ function paginateArray(items, req, defaultLimit = 50, maxLimit = 100) {
     }
   };
 }
-var UPLOAD_DIR = path2.join(process.cwd(), "uploads");
-if (!fs2.existsSync(UPLOAD_DIR)) {
+var UPLOAD_DIR = process.env.UPLOAD_DIR?.trim() ? path3.resolve(process.env.UPLOAD_DIR.trim()) : path3.join(process.cwd(), "uploads");
+if (!fs3.existsSync(UPLOAD_DIR)) {
   try {
-    fs2.mkdirSync(UPLOAD_DIR, { recursive: true });
+    fs3.mkdirSync(UPLOAD_DIR, { recursive: true });
   } catch (err) {
     console.error("Failed to create uploads directory:", err);
   }
@@ -1633,11 +7552,11 @@ function deleteStorageFileIfLocal(imageUrl) {
   if (imageUrl.includes("/api/storage/files/")) {
     const filename = imageUrl.split("/api/storage/files/")[1]?.split("?")[0];
     if (filename) {
-      const sanitized = path2.basename(filename);
-      const filepath = path2.join(UPLOAD_DIR, sanitized);
-      if (fs2.existsSync(filepath)) {
+      const sanitized = path3.basename(filename);
+      const filepath = path3.join(UPLOAD_DIR, sanitized);
+      if (fs3.existsSync(filepath)) {
         try {
-          fs2.unlinkSync(filepath);
+          fs3.unlinkSync(filepath);
           console.log(`[Storage] Automatically deleted linked image file: ${sanitized}`);
         } catch (e) {
           console.error("[Storage] Error deleting linked image file:", e);
@@ -1743,31 +7662,6 @@ var users = [
     mustChangePassword: false
   }
 ];
-var SEED_PASSWORDS = {
-  "admin": "Admin@Nexus2026",
-  "teacher.demo": "Teacher@Nexus2026",
-  "parent.demo": "Parent@Nexus2026",
-  "student.demo": "Student@Nexus2026"
-};
-function getRoleDefaultPassword(role) {
-  switch (role) {
-    case "superadmin":
-      return "Admin@Nexus2026";
-    case "teacher":
-      return "Teacher@Nexus2026";
-    case "parent":
-      return "Parent@Nexus2026";
-    case "student":
-    default:
-      return "Student@Nexus2026";
-  }
-}
-for (const u of users) {
-  if (!u.password) {
-    const plain = SEED_PASSWORDS[u.username] || u.email && SEED_PASSWORDS[u.email] || getRoleDefaultPassword(u.role);
-    u.password = bcrypt.hashSync(plain, 10);
-  }
-}
 var aiThreads = [
   {
     id: "thread-seed-aarav-1",
@@ -2870,9 +8764,9 @@ var supportTickets = [
     ]
   }
 ];
-app.post("/api/storage/upload", requireAuth, (req, res) => {
+app.post("/api/storage/upload", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   try {
-    const { filename, contentType } = req.body;
+    const { filename, contentType, visibility, isPrivate } = req.body;
     const base64Data = req.body.base64Data || req.body.dataUrl;
     if (!base64Data) {
       return res.status(400).json({ error: "No base64 file data provided" });
@@ -2889,10 +8783,34 @@ app.post("/api/storage/upload", requireAuth, (req, res) => {
     const cleanBase64 = base64Data.replace(/^data:image\/\w+;base64,/, "");
     const buffer = Buffer.from(cleanBase64, "base64");
     const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : ".jpg";
-    const cleanName = (filename || `question-diagram-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-    const uniqueFileName = `${cleanName}-${Date.now()}${ext}`;
-    const destination = path2.join(UPLOAD_DIR, uniqueFileName);
-    fs2.writeFileSync(destination, buffer);
+    const rawClean = (filename || "asset").replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+/, "").slice(0, 32) || "asset";
+    const entropy = crypto2.randomBytes(12).toString("hex");
+    const uniqueFileName = `${rawClean}-${entropy}${ext}`;
+    const destination = path3.join(UPLOAD_DIR, uniqueFileName);
+    fs3.writeFileSync(destination, buffer);
+    const fileIsPrivate = Boolean(isPrivate) || String(visibility || "").toLowerCase() === "private";
+    if (isPostgresMode()) {
+      await runtimeStorage.getRepositories().storageMetadata.upsertFileMetadata(
+        {
+          filename: uniqueFileName,
+          uploadedBy: req.user.id,
+          uploaderRole: req.user.role,
+          isPrivate: fileIsPrivate,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+    } else {
+      uploadedFiles = uploadedFiles.filter((f) => f.filename !== uniqueFileName);
+      uploadedFiles.push({
+        filename: uniqueFileName,
+        uploadedBy: req.user.id,
+        uploaderRole: req.user.role,
+        isPrivate: fileIsPrivate,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
     const publicUrl = `/api/storage/files/${uniqueFileName}`;
     console.log(`[Storage] Uploaded image successfully: ${uniqueFileName} (${buffer.length} bytes)`);
     return res.status(201).json({
@@ -2900,34 +8818,82 @@ app.post("/api/storage/upload", requireAuth, (req, res) => {
       url: publicUrl,
       filename: uniqueFileName,
       size: buffer.length,
-      contentType: mime
+      contentType: mime,
+      visibility: fileIsPrivate ? "private" : "public"
     });
   } catch (error) {
     console.error("[Storage] Error during file upload:", error);
     return res.status(500).json({ error: "Storage upload failed: " + error.message });
   }
 });
-app.get("/api/storage/files/:filename", (req, res) => {
+app.get("/api/storage/files/:filename", async (req, res) => {
   const { filename } = req.params;
-  const sanitized = path2.basename(filename);
-  const filePath = path2.join(UPLOAD_DIR, sanitized);
-  if (!fs2.existsSync(filePath)) {
+  if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes("\0")) {
+    return res.status(400).json({ error: "Invalid filename." });
+  }
+  const sanitized = path3.basename(filename);
+  const filePath = path3.join(UPLOAD_DIR, sanitized);
+  const meta = isPostgresMode() ? await runtimeStorage.getRepositories().storageMetadata.findByFilename(sanitized) : uploadedFiles.find((f) => f.filename === sanitized);
+  const requiresPrivateAuth = Boolean(meta?.isPrivate) || sanitized.startsWith("private_") || sanitized.startsWith("private-");
+  if (requiresPrivateAuth) {
+    const authResult = await authenticateBearerRequest(req);
+    if (!("user" in authResult)) {
+      return res.status(authResult.status).json(authResult.body);
+    }
+    const caller = authResult.user;
+    const isOwnerOrAdmin = caller.role === "superadmin" || meta && meta.uploadedBy === caller.id;
+    if (!isOwnerOrAdmin) {
+      return res.status(403).json({ error: "Access denied: you are not authorized to access this private file." });
+    }
+  }
+  if (!fs3.existsSync(filePath)) {
     return res.status(404).json({ error: "Requested file not found in storage bucket." });
   }
-  const ext = path2.extname(sanitized).toLowerCase();
+  const ext = path3.extname(sanitized).toLowerCase();
   let mime = "image/jpeg";
   if (ext === ".png") mime = "image/png";
   if (ext === ".webp") mime = "image/webp";
   res.setHeader("Content-Type", mime);
   return res.sendFile(filePath);
 });
-app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const { filename } = req.params;
-  const sanitized = path2.basename(filename);
-  const filePath = path2.join(UPLOAD_DIR, sanitized);
-  if (fs2.existsSync(filePath)) {
+  if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes("\0")) {
+    return res.status(400).json({ error: "Invalid filename." });
+  }
+  const sanitized = path3.basename(filename);
+  const filePath = path3.join(UPLOAD_DIR, sanitized);
+  if (isPostgresMode()) {
     try {
-      fs2.unlinkSync(filePath);
+      const repos = runtimeStorage.getRepositories();
+      const meta = await repos.storageMetadata.findByFilename(sanitized);
+      if (req.user.role === "teacher" && (!meta || meta.uploadedBy !== req.user.id)) {
+        return res.status(403).json({ error: "Unauthorized: you can only delete files you uploaded." });
+      }
+      if (!fs3.existsSync(filePath)) {
+        return res.status(404).json({ error: "File not found in storage" });
+      }
+      fs3.unlinkSync(filePath);
+      await repos.storageMetadata.deleteFileMetadata(sanitized, void 0, { id: req.user.id, role: req.user.role });
+      return res.json({ message: "File deleted from storage" });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  if (req.user.role === "teacher") {
+    const meta = uploadedFiles.find((f) => f.filename === sanitized);
+    const fileUrl = `/api/storage/files/${sanitized}`;
+    const referencedByOtherTeacher = exams.some((e) => e.teacherId && e.teacherId !== req.user.id && Array.isArray(e.questions) && e.questions.some((q) => q.imageUrl && String(q.imageUrl).includes(fileUrl))) || questionBank.some((q) => q.teacherId && q.teacherId !== req.user.id && q.imageUrl && String(q.imageUrl).includes(fileUrl)) || studyMaterials.some((m) => m.teacherId && m.teacherId !== req.user.id && m.url && String(m.url).includes(fileUrl));
+    const ownedViaResource = exams.some((e) => e.teacherId === req.user.id && Array.isArray(e.questions) && e.questions.some((q) => q.imageUrl && String(q.imageUrl).includes(fileUrl))) || questionBank.some((q) => q.teacherId === req.user.id && q.imageUrl && String(q.imageUrl).includes(fileUrl)) || studyMaterials.some((m) => m.teacherId === req.user.id && m.url && String(m.url).includes(fileUrl));
+    const isOwner = meta ? meta.uploadedBy === req.user.id : ownedViaResource;
+    if (!isOwner || referencedByOtherTeacher) {
+      return res.status(403).json({ error: "Unauthorized: you can only delete files you uploaded." });
+    }
+  }
+  if (fs3.existsSync(filePath)) {
+    try {
+      fs3.unlinkSync(filePath);
+      uploadedFiles = uploadedFiles.filter((f) => f.filename !== sanitized);
       return res.json({ message: "File deleted from storage" });
     } catch (err) {
       return res.status(500).json({ error: "Failed to delete file from storage: " + err.message });
@@ -2935,9 +8901,11 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
   }
   return res.status(404).json({ error: "File not found in storage" });
 });
-var DATA_DIR = path2.join(process.cwd(), "data");
-var STATE_FILE = process.env.DB_FILE ? path2.resolve(process.env.DB_FILE) : path2.join(DATA_DIR, "nexus_school_db.json");
+var DATA_DIR = path3.join(process.cwd(), "data");
+var STATE_FILE = process.env.DB_FILE ? path3.resolve(process.env.DB_FILE) : path3.join(DATA_DIR, "nexus_school_db.json");
 var examAttempts = [];
+var submissionAudits = [];
+var uploadedFiles = [];
 function getSystemStatePayload() {
   return {
     academicYears,
@@ -2955,9 +8923,11 @@ function getSystemStatePayload() {
     appNotifications,
     exams,
     submissions,
+    submissionAudits,
     studyMaterials,
     supportTickets,
-    examAttempts
+    examAttempts,
+    uploadedFiles
   };
 }
 function applyLoadedState(loaded) {
@@ -2979,30 +8949,43 @@ function applyLoadedState(loaded) {
   if (Array.isArray(loaded.appNotifications)) appNotifications = loaded.appNotifications;
   if (Array.isArray(loaded.exams) && loaded.exams.length > 0) exams = loaded.exams;
   if (Array.isArray(loaded.submissions) && loaded.submissions.length > 0) submissions = loaded.submissions;
+  if (Array.isArray(loaded.submissionAudits)) submissionAudits = loaded.submissionAudits;
   if (Array.isArray(loaded.studyMaterials) && loaded.studyMaterials.length > 0) studyMaterials = loaded.studyMaterials;
   if (Array.isArray(loaded.supportTickets) && loaded.supportTickets.length > 0) supportTickets = loaded.supportTickets;
   if (Array.isArray(loaded.examAttempts)) examAttempts = loaded.examAttempts;
+  if (Array.isArray(loaded.uploadedFiles)) uploadedFiles = loaded.uploadedFiles;
 }
+var runtimeStorage = new RuntimeStorageManager();
 function saveStateToDisk() {
-  const payload = getSystemStatePayload();
-  try {
-    if (!fs2.existsSync(DATA_DIR)) {
-      fs2.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs2.writeFileSync(STATE_FILE, JSON.stringify(payload, null, 2), "utf-8");
-  } catch (err) {
-    console.error("Failed to save state to disk:", err.message);
+  if (runtimeStorage.isInitialized() && runtimeStorage.getMode() === "postgres") {
+    return;
   }
-  if (isDatabaseConfigured()) {
-    saveStateToPostgres(payload).catch((err) => {
-      console.warn("[DB] Supabase async sync error:", err.message);
-    });
+  const payload = getSystemStatePayload();
+  const serialized = JSON.stringify(payload, null, 2);
+  try {
+    const targetDir = path3.dirname(STATE_FILE);
+    if (!fs3.existsSync(targetDir)) {
+      fs3.mkdirSync(targetDir, { recursive: true });
+    }
+    const tempFile = `${STATE_FILE}.tmp.${process.pid}`;
+    fs3.writeFileSync(tempFile, serialized, "utf-8");
+    fs3.renameSync(tempFile, STATE_FILE);
+  } catch (err) {
+    try {
+      fs3.writeFileSync(STATE_FILE, serialized, "utf-8");
+    } catch (fallbackErr) {
+      console.error("Failed to save state to disk:", fallbackErr.message || err.message);
+    }
   }
 }
 function loadStateFromDisk() {
+  const storageCfg = resolveStorageConfig(process.env);
+  if (!storageCfg.ok || storageCfg.mode !== "json") {
+    return;
+  }
   try {
-    if (fs2.existsSync(STATE_FILE)) {
-      const raw = fs2.readFileSync(STATE_FILE, "utf-8");
+    if (fs3.existsSync(STATE_FILE)) {
+      const raw = fs3.readFileSync(STATE_FILE, "utf-8");
       const loaded = JSON.parse(raw);
       applyLoadedState(loaded);
       console.log("\u2705 Loaded state from local disk cache.");
@@ -3015,56 +8998,36 @@ function loadStateFromDisk() {
   }
 }
 loadStateFromDisk();
-async function initCloudDatabasePersistence() {
-  if (isDatabaseConfigured()) {
-    try {
-      console.log("[DB] Connecting to Supabase Cloud PostgreSQL...");
-      const cloudPayload = await loadStateFromPostgres();
-      if (cloudPayload) {
-        applyLoadedState(cloudPayload);
-        console.log("\u2705 [DB] Successfully hydrated persistent examination state from Supabase PostgreSQL!");
-      } else {
-        console.log("[DB] No previous state in Supabase. Initializing database with current system records...");
-        await saveStateToPostgres(getSystemStatePayload());
-        console.log("\u2705 [DB] Initial state synced to Supabase PostgreSQL successfully.");
-      }
-    } catch (err) {
-      console.warn("[DB] Failed initializing state from Supabase:", err.message);
-    }
-  }
-}
-initCloudDatabasePersistence();
 function ensureHashedPasswords() {
   let modified = false;
   let hasRawStored = false;
   for (const u of users) {
-    if (u.rawPassword) {
+    if ("rawPassword" in u) {
       hasRawStored = true;
       break;
     }
   }
-  if (hasRawStored && fs2.existsSync(STATE_FILE)) {
+  if (hasRawStored && fs3.existsSync(STATE_FILE)) {
     try {
-      const purgeBackup = path2.join(path2.dirname(STATE_FILE), `nexus_school_db.pre-plaintext-purge-${Date.now()}.json`);
-      fs2.copyFileSync(STATE_FILE, purgeBackup);
+      const purgeBackup = path3.join(path3.dirname(STATE_FILE), `nexus_school_db.pre-plaintext-purge-${Date.now()}.json`);
+      fs3.copyFileSync(STATE_FILE, purgeBackup);
       console.log(`[Security] Safe backup before purging plaintext passwords created at: ${purgeBackup}`);
     } catch (e) {
       console.warn("[Security] Could not create pre-plaintext-purge backup:", e.message);
     }
   }
   for (const u of users) {
-    const defaultPlain = SEED_PASSWORDS[u.username] || u.email && SEED_PASSWORDS[u.email] || getRoleDefaultPassword(u.role);
     if (!u.password || typeof u.password !== "string" || u.password.trim().length === 0) {
-      u.password = bcrypt.hashSync(defaultPlain, 10);
+      u.password = bcrypt.hashSync(generateSecureTemporaryPassword(), 12);
       u.mustChangePassword = true;
       modified = true;
     } else if (!u.password.startsWith("$2a$") && !u.password.startsWith("$2b$") && !u.password.startsWith("$2y$")) {
       const plain = u.password.trim();
-      u.password = bcrypt.hashSync(plain, 10);
+      u.password = bcrypt.hashSync(plain, 12);
       u.mustChangePassword = true;
       modified = true;
     }
-    if (u.rawPassword) {
+    if ("rawPassword" in u) {
       delete u.rawPassword;
       modified = true;
     }
@@ -3091,43 +9054,248 @@ function publicUser(u) {
 }
 function generateSecureTemporaryPassword() {
   const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*";
-  const bytes = crypto.randomBytes(16);
+  const bytes = crypto2.randomBytes(16);
   let result = "";
   for (let i = 0; i < 16; i++) {
     result += chars[bytes[i] % chars.length];
   }
   return result;
 }
-function requireAuth(req, res, next) {
+var ALLOWED_PORTAL_ROLES = ["student", "parent", "teacher", "superadmin"];
+function normalizePhone(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const digits = String(raw).replace(/\D/g, "");
+  if (!digits) return null;
+  if (digits.length === 10) return digits;
+  if (digits.length === 11 && digits.startsWith("0")) return digits.slice(1);
+  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
+  if (digits.length === 14 && digits.startsWith("0091")) return digits.slice(4);
+  if (digits.length >= 11 && digits.length <= 15 && !digits.startsWith("0") && !digits.startsWith("91")) {
+    return digits;
+  }
+  return null;
+}
+function findParentByExactPhone(rawPhone) {
+  const normalizedPhone = normalizePhone(rawPhone);
+  if (!normalizedPhone) return { normalizedPhone: null };
+  const matches = users.filter((u) => u.role === "parent" && normalizePhone(u.phone) === normalizedPhone);
+  if (matches.length > 1) {
+    return { ambiguous: true, normalizedPhone };
+  }
+  if (matches.length === 1) {
+    return { parent: matches[0], normalizedPhone };
+  }
+  return { normalizedPhone };
+}
+function generateUniqueUserId(prefix, extraUsers = []) {
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const suffix = crypto2.randomUUID().replace(/-/g, "").slice(0, 12);
+    const candidate = `usr-${prefix}-${suffix}`;
+    const taken = users.some((u) => u.id === candidate) || extraUsers.some((u) => u.id === candidate);
+    if (!taken) return candidate;
+  }
+  throw new Error("Unable to generate unique user ID.");
+}
+function isUsernameTaken(username, excludeUserId, extraUsers = []) {
+  const target = username.trim().toLowerCase();
+  if (!target) return true;
+  return users.some((u) => u.id !== excludeUserId && u.username && u.username.toLowerCase() === target) || extraUsers.some((u) => u.id !== excludeUserId && u.username && u.username.toLowerCase() === target);
+}
+function isEmailTaken(email, excludeUserId, extraUsers = []) {
+  const target = email.trim().toLowerCase();
+  if (!target) return false;
+  return users.some((u) => u.id !== excludeUserId && u.email && u.email.toLowerCase() === target) || extraUsers.some((u) => u.id !== excludeUserId && u.email && u.email.toLowerCase() === target);
+}
+function generateUniqueUsername(prefix, fullName, extraUsers = []) {
+  const sanitized = fullName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10) || "user";
+  const base = `${prefix}.${sanitized}`;
+  if (!isUsernameTaken(base, void 0, extraUsers)) {
+    return base;
+  }
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const rand = crypto2.randomInt(100, 1e3);
+    const candidate = `${base}${rand}`;
+    if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
+  }
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const hex = crypto2.randomBytes(4).toString("hex");
+    const candidate = `${base}_${hex}`;
+    if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
+  }
+  throw new Error("Unable to generate unique username after maximum attempts.");
+}
+var PASSWORD_CHANGE_EXEMPT_PATHS = /* @__PURE__ */ new Set([
+  "/api/auth/me",
+  "/api/auth/change-password",
+  "/api/auth/logout"
+]);
+var isPostgresMode = () => runtimeStorage.isInitialized() && runtimeStorage.getMode() === "postgres";
+async function hydratePgUserForAuth(u) {
+  const repos = runtimeStorage.getRepositories();
+  const hydrated = { ...u };
+  if (u.role === "parent") {
+    hydrated.childrenIds = await repos.userAuth.getLinkedChildIds(u.id);
+  } else if (u.role === "teacher") {
+    hydrated.assignedSubjects = await repos.userAuth.getTeacherAssignments(u.id);
+  }
+  return hydrated;
+}
+async function authenticateBearerRequest(req) {
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
-  if (token) {
-    try {
-      const payload = jwt.verify(token, JWT_SECRET);
-      const user = users.find((u) => u.id === payload.sub);
-      if (user) {
-        req.user = user;
-        return next();
-      }
-    } catch (err) {
-    }
+  if (!token) {
+    return { ok: false, status: 401, body: { error: "Authentication required" } };
   }
-  const userIdHeader = req.headers["x-user-id"] || req.headers["x-userid"];
-  if (userIdHeader) {
-    const user = users.find((u) => u.id === userIdHeader || u.username === userIdHeader || u.email === userIdHeader);
-    if (user) {
-      req.user = user;
-      return next();
+  try {
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (!payload || typeof payload.sub !== "string" || payload.sub.length === 0) {
+      return { ok: false, status: 401, body: { error: "Authentication required" } };
     }
+    let user = null;
+    if (isPostgresMode()) {
+      const pgUser = await runtimeStorage.getRepositories().userAuth.findById(payload.sub);
+      if (pgUser) user = await hydratePgUserForAuth(pgUser);
+    } else {
+      user = users.find((u) => u.id === payload.sub);
+    }
+    if (!user) {
+      return { ok: false, status: 401, body: { error: "Authentication required" } };
+    }
+    if (typeof payload.role !== "string" || payload.role.length === 0 || payload.role !== user.role) {
+      return { ok: false, status: 401, body: { error: "Authentication required" } };
+    }
+    if (user.mustChangePassword === true && !PASSWORD_CHANGE_EXEMPT_PATHS.has(req.path)) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          error: "Password change required before accessing portal resources.",
+          code: "PASSWORD_CHANGE_REQUIRED"
+        }
+      };
+    }
+    return { ok: true, user };
+  } catch {
+    return { ok: false, status: 401, body: { error: "Authentication required" } };
   }
-  return res.status(401).json({ error: "Authentication required" });
+}
+async function requireAuth(req, res, next) {
+  const authResult = await authenticateBearerRequest(req);
+  if (!("user" in authResult)) {
+    opsMetrics.recordSecurityEvent("auth_401");
+    opsLogger.security({
+      event: "AUTH_REJECTED",
+      requestId: req.requestId || null,
+      method: req.method,
+      path: req.path,
+      status: authResult.status
+    });
+    return res.status(authResult.status).json(authResult.body);
+  }
+  req.user = authResult.user;
+  return next();
+}
+async function hydratePgExams(examRows) {
+  if (!Array.isArray(examRows) || examRows.length === 0) return [];
+  const repos = runtimeStorage.getRepositories();
+  const [pgClasses, pgDivisions, pgSubjects, teachersRes] = await Promise.all([
+    repos.academicStructure.listClasses(true),
+    repos.academicStructure.listDivisions(void 0, true),
+    repos.academicStructure.listSubjects(),
+    repos.userAuth.listUsers({ role: "teacher" }, { page: 1, limit: 1e3 })
+  ]);
+  const clsMap = new Map(pgClasses.map((c) => [c.id, c.name]));
+  const divMap = new Map(pgDivisions.map((d) => [d.id, d.name]));
+  const subMap = new Map(pgSubjects.map((s) => [s.id, s.name]));
+  const tchMap = new Map(teachersRes.items.map((t) => [t.id, t.name]));
+  return examRows.map((e) => ({
+    ...e,
+    targetClassId: e.classId,
+    targetDivisionId: e.isAllDivisions ? "all" : e.divisionId || "all",
+    subjectName: e.subjectName || subMap.get(e.subjectId) || null,
+    className: e.className || clsMap.get(e.classId) || null,
+    divisionName: e.divisionName || (e.isAllDivisions ? "All Divisions" : e.divisionId ? divMap.get(e.divisionId) || null : null),
+    teacherName: e.teacherName || (e.teacherId ? tchMap.get(e.teacherId) || null : null),
+    questionCount: Array.isArray(e.questions) ? e.questions.length : Number(e.questionCount || 0)
+  }));
+}
+async function hydratePgMaterials(materialRows) {
+  if (!Array.isArray(materialRows) || materialRows.length === 0) return [];
+  const repos = runtimeStorage.getRepositories();
+  const [pgClasses, pgDivisions, pgSubjects, teachersRes, adminsRes] = await Promise.all([
+    repos.academicStructure.listClasses(true),
+    repos.academicStructure.listDivisions(void 0, true),
+    repos.academicStructure.listSubjects(),
+    repos.userAuth.listUsers({ role: "teacher" }, { page: 1, limit: 1e3 }),
+    repos.userAuth.listUsers({ role: "superadmin" }, { page: 1, limit: 100 })
+  ]);
+  const clsMap = new Map(pgClasses.map((c) => [c.id, c.name]));
+  const divMap = new Map(pgDivisions.map((d) => [d.id, d.name]));
+  const subMap = new Map(pgSubjects.map((s) => [s.id, s.name]));
+  const userMap = new Map([...teachersRes.items, ...adminsRes.items].map((u) => [u.id, u.name]));
+  return materialRows.map((m) => ({
+    ...m,
+    subjectName: m.subjectName || subMap.get(m.subjectId) || null,
+    className: m.className || clsMap.get(m.classId) || null,
+    divisionName: m.divisionName || (m.divisionId === "all" ? "All Divisions" : m.divisionId ? divMap.get(m.divisionId) || null : null),
+    teacherName: m.teacherName || (m.teacherId ? userMap.get(m.teacherId) || null : null)
+  }));
+}
+async function hydratePgSubmissions(subRows) {
+  if (!Array.isArray(subRows) || subRows.length === 0) return [];
+  const repos = runtimeStorage.getRepositories();
+  const [examsRes, pgSubjects, pgClasses, pgDivisions, studentsRes] = await Promise.all([
+    repos.exams.listExams({}, { page: 1, limit: 5e3 }),
+    repos.academicStructure.listSubjects(),
+    repos.academicStructure.listClasses(true),
+    repos.academicStructure.listDivisions(void 0, true),
+    repos.userAuth.listUsers({ role: "student" }, { page: 1, limit: 5e3 })
+  ]);
+  const examMap = new Map(examsRes.items.map((e) => [e.id, e]));
+  const subMap = new Map(pgSubjects.map((s) => [s.id, s.name]));
+  const clsMap = new Map(pgClasses.map((c) => [c.id, c.name]));
+  const divMap = new Map(pgDivisions.map((d) => [d.id, d.name]));
+  const stuMap = new Map(studentsRes.items.map((s) => [s.id, s]));
+  return subRows.map((sub) => {
+    const ex = examMap.get(sub.examId);
+    const stu = stuMap.get(sub.studentId);
+    return {
+      ...sub,
+      examTitle: sub.examTitle || ex?.title || null,
+      subjectId: sub.subjectId || ex?.subjectId || null,
+      subjectName: sub.subjectName || (ex?.subjectId ? subMap.get(ex.subjectId) || null : null),
+      studentName: sub.studentName || stu?.name || null,
+      studentRollNo: sub.studentRollNo || stu?.rollNo || null,
+      className: sub.className || clsMap.get(sub.classId) || null,
+      divisionName: sub.divisionName || (sub.divisionId ? divMap.get(sub.divisionId) || null : null)
+    };
+  });
 }
 function requireRole(...roles) {
   return (req, res, next) => {
     if (!req.user) {
+      opsMetrics.recordSecurityEvent("auth_401");
+      opsLogger.security({
+        event: "AUTH_REQUIRED_MISSING_USER",
+        requestId: req.requestId || null,
+        method: req.method,
+        path: req.path,
+        status: 401
+      });
       return res.status(401).json({ error: "Authentication required" });
     }
     if (!roles.includes(req.user.role)) {
+      opsMetrics.recordSecurityEvent("forbidden_403");
+      opsLogger.security({
+        event: "RBAC_FORBIDDEN",
+        requestId: req.requestId || null,
+        method: req.method,
+        path: req.path,
+        status: 403,
+        userId: req.user.id,
+        role: req.user.role,
+        requiredRoles: roles
+      });
       return res.status(403).json({ error: "Forbidden: Insufficient privileges" });
     }
     next();
@@ -3147,14 +9315,465 @@ function canTeacherAccessClass(user, classId) {
   if (user.role === "superadmin") return true;
   if (user.role !== "teacher") return false;
   const assigned = getTeacherAssignedClassIds(user);
-  if (assigned.size === 0) return true;
-  return assigned.has(classId);
+  if (assigned.size === 0) return false;
+  return Boolean(classId) && assigned.has(classId);
+}
+function canTeacherAccessSubject(user, classId, subjectId) {
+  if (!user) return false;
+  if (user.role === "superadmin") return true;
+  if (!canTeacherAccessClass(user, classId)) return false;
+  if (!subjectId) return false;
+  const assignments = Array.isArray(user.assignedSubjects) ? user.assignedSubjects : [];
+  return assignments.some((asg) => asg.classId === classId && (!asg.subjectId || asg.subjectId === subjectId));
+}
+var EXAM_SUBMIT_GRACE_MS2 = 60 * 1e3;
+function getActiveSubmissions() {
+  return (submissions || []).filter((s) => s && !s.rescheduled && !s.deleted);
+}
+function getActiveExamAttempt(examId, studentId) {
+  return (examAttempts || []).find(
+    (a) => a && a.examId === examId && a.studentId === studentId && !a.rescheduled && a.status !== "rescheduled"
+  );
+}
+function getExamCheatingAuditsForAttempt(studentId, examId, attemptId) {
+  return (cheatingAudits || []).filter((c) => {
+    if (!c || c.studentId !== studentId || c.examId !== examId || c.superseded) return false;
+    if (attemptId && c.attemptId && c.attemptId !== attemptId) return false;
+    return true;
+  });
+}
+function reverseSubmissionBonusPointsOnce(submission, targetStudent) {
+  if (!submission || submission.bonusPointsReversed) return;
+  const student = targetStudent || users.find((u) => u.id === submission.studentId && u.role === "student");
+  const awarded = Math.max(0, Number(submission.bonusPointsAwarded) || 0);
+  if (student && awarded > 0) {
+    student.bonusPoints = Math.max(0, (Number(student.bonusPoints) || 0) - awarded);
+  }
+  submission.bonusPointsReversed = true;
+}
+function getQuestionPoints(q, fallback = 10) {
+  return normalizeQuestionPoints(q, fallback);
+}
+function normalizeAndValidateExamQuestionsList(questionsList, defaultPoints = 10) {
+  if (!Array.isArray(questionsList)) {
+    return { ok: false, error: "questions must be an array." };
+  }
+  const normalized = [];
+  for (let i = 0; i < questionsList.length; i++) {
+    const res = validateAndNormalizeQuestionInput(questionsList[i], { defaultPoints });
+    if ("error" in res) {
+      return { ok: false, error: `Question #${i + 1}: ${res.error}` };
+    }
+    normalized.push(res.question);
+  }
+  return { ok: true, questions: normalized };
+}
+function doesExamMatchStudent(exam, student) {
+  const effectiveClassId = String(exam?.classId || exam?.targetClassId || "").trim();
+  const matchesClass = Boolean(effectiveClassId) && Boolean(student?.classId) && effectiveClassId === student.classId;
+  const effectiveDivId = String(exam?.divisionId || exam?.targetDivisionId || "").trim();
+  const matchesDiv = Boolean(exam?.isAllDivisions) || effectiveDivId === "all" || Boolean(effectiveDivId) && Boolean(student?.divisionId) && effectiveDivId === student.divisionId;
+  return { matchesClass, matchesDiv };
+}
+function computeQuestionsTotalMarks(questionsList, defaultPoints = 1) {
+  return (Array.isArray(questionsList) ? questionsList : []).reduce(
+    (sum, q) => sum + getQuestionPoints(q, defaultPoints),
+    0
+  );
+}
+function getAttemptTiming(exam, attempt, nowMs = Date.now()) {
+  const rawDur = Number(exam?.durationMinutes);
+  const validDurationMin = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 30;
+  const totalDurationMs = validDurationMin * 60 * 1e3;
+  const windowEndMs = exam?.endTime ? new Date(exam.endTime).getTime() : NaN;
+  const hasWindowEnd = Number.isFinite(windowEndMs);
+  let personalDeadlineMs = hasWindowEnd ? windowEndMs : nowMs + totalDurationMs;
+  if (attempt?.startedAt) {
+    const startedMs = new Date(attempt.startedAt).getTime();
+    if (Number.isFinite(startedMs)) {
+      const personalOnlyMs = startedMs + totalDurationMs;
+      personalDeadlineMs = hasWindowEnd ? Math.min(personalOnlyMs, windowEndMs) : personalOnlyMs;
+    }
+  }
+  const remainingSeconds = Math.max(0, Math.floor((personalDeadlineMs - nowMs) / 1e3));
+  const isExpired = nowMs > personalDeadlineMs;
+  const isBeyondGrace = nowMs > personalDeadlineMs + EXAM_SUBMIT_GRACE_MS2;
+  return {
+    durationMinutes: validDurationMin,
+    totalDurationMs,
+    personalDeadlineMs,
+    remainingSeconds,
+    isExpired,
+    isBeyondGrace
+  };
+}
+function validateAndNormalizeExamConfig(params) {
+  const examTitle = typeof params.title === "string" ? params.title.trim() : "";
+  if (!examTitle) {
+    return { errorStatus: 400, error: "Exam title is required and cannot be empty." };
+  }
+  const classId = typeof params.classId === "string" ? params.classId.trim() : "";
+  if (!classId) {
+    return { errorStatus: 400, error: "classId is required and cannot be empty." };
+  }
+  const cls = classes.find((c) => c.id === classId && !c.archived);
+  if (!cls) {
+    return { errorStatus: 400, error: `Invalid or nonexistent class "${classId}".` };
+  }
+  const subjectId = typeof params.subjectId === "string" ? params.subjectId.trim() : "";
+  if (!subjectId) {
+    return { errorStatus: 400, error: "subjectId is required and cannot be empty." };
+  }
+  const subj = subjects.find((s) => s.id === subjectId);
+  if (!subj) {
+    return { errorStatus: 400, error: `Invalid or nonexistent subject "${subjectId}".` };
+  }
+  const classSubjMappings = (classSubjects || []).filter((cs) => cs.classId === classId);
+  if (classSubjMappings.length > 0 && !classSubjMappings.some((cs) => cs.subjectId === subjectId)) {
+    return { errorStatus: 400, error: `Subject "${subjectId}" is not offered for class "${cls.name}".` };
+  }
+  if (params.user?.role === "teacher") {
+    if (!canTeacherAccessClass(params.user, classId)) {
+      return { errorStatus: 403, error: "You are only authorized to manage exams for classes assigned to your faculty profile." };
+    }
+    if (!canTeacherAccessSubject(params.user, classId, subjectId)) {
+      return { errorStatus: 403, error: "You are not authorized to assign exams for subjects outside your faculty profile." };
+    }
+  }
+  const divisionId = params.divisionId !== void 0 && params.divisionId !== null && String(params.divisionId).trim() !== "" ? String(params.divisionId).trim() : "all";
+  const div = divisionId === "all" ? null : divisions.find((d) => d.id === divisionId && d.classId === classId && !d.archived);
+  if (divisionId !== "all" && !div) {
+    return { errorStatus: 400, error: `Invalid division "${divisionId}" for class "${cls.name}".` };
+  }
+  if (params.status !== void 0 && !["draft", "published", "completed", "cancelled"].includes(String(params.status))) {
+    return { errorStatus: 400, error: "Invalid exam status. Must be draft, published, completed, or cancelled." };
+  }
+  const rawDuration = params.durationMinutes !== void 0 ? params.durationMinutes : params.defaultDuration ?? 30;
+  if (rawDuration === null || rawDuration === "" || typeof rawDuration === "boolean" || !Number.isFinite(Number(rawDuration)) || Number(rawDuration) <= 0) {
+    return { errorStatus: 400, error: "durationMinutes must be a positive number greater than 0." };
+  }
+  const durationMinutes = Number(rawDuration);
+  const rawPassing = params.passingScore !== void 0 ? params.passingScore : 40;
+  if (rawPassing === null || rawPassing === "" || typeof rawPassing === "boolean" || !Number.isFinite(Number(rawPassing)) || Number(rawPassing) < 0 || Number(rawPassing) > 100) {
+    return { errorStatus: 400, error: "passingScore must be a number between 0 and 100." };
+  }
+  const passingScore = Number(rawPassing);
+  const startRaw = params.startTime !== void 0 ? params.startTime : (/* @__PURE__ */ new Date()).toISOString();
+  const endRaw = params.endTime !== void 0 ? params.endTime : new Date(Date.now() + Math.max(durationMinutes + 120, 120) * 60 * 1e3).toISOString();
+  const startDate = new Date(startRaw);
+  const endDate = new Date(endRaw);
+  if (!startRaw || isNaN(startDate.getTime()) || !endRaw || isNaN(endDate.getTime())) {
+    return { errorStatus: 400, error: "Invalid startTime or endTime date format." };
+  }
+  if (startDate.getTime() >= endDate.getTime()) {
+    return { errorStatus: 400, error: "startTime must be strictly earlier than endTime." };
+  }
+  return {
+    ok: true,
+    examTitle,
+    classId,
+    subjectId,
+    divisionId,
+    cls,
+    subj,
+    div,
+    durationMinutes,
+    passingScore,
+    startTime: startDate.toISOString(),
+    endTime: endDate.toISOString(),
+    status: params.status !== void 0 ? String(params.status) : "draft"
+  };
 }
 function canParentAccessStudent(user, student) {
-  if (!user || !student) return false;
-  if (user.role === "superadmin" || user.role === "teacher") return true;
+  if (!user || !student || student.role !== "student") return false;
+  if (user.role === "superadmin") return true;
+  if (user.role === "teacher") return canTeacherAccessClass(user, student.classId);
   if (user.role !== "parent") return false;
   return student.parentId === user.id || Array.isArray(user.childrenIds) && user.childrenIds.includes(student.id);
+}
+function getParentLinkedChildIds(parentUser) {
+  const ids = /* @__PURE__ */ new Set();
+  if (!parentUser || parentUser.role !== "parent") return ids;
+  users.forEach((u) => {
+    if (u.role === "student" && canParentAccessStudent(parentUser, u)) {
+      ids.add(u.id);
+    }
+  });
+  return ids;
+}
+function isNotificationVisibleToUser(user, n, linkedChildIds) {
+  if (!user || !n) return false;
+  const targetUid = typeof n.targetUserId === "string" ? n.targetUserId.trim() : "";
+  if (targetUid) {
+    if (n.targetRole === "parent") {
+      return user.role === "parent" && (targetUid === user.id || linkedChildIds.has(targetUid));
+    }
+    if (user.role === "parent" && n.targetRole === "student" && linkedChildIds.has(targetUid)) {
+      return true;
+    }
+    if (n.targetRole && n.targetRole !== "all" && n.targetRole !== user.role) {
+      return false;
+    }
+    return targetUid === user.id;
+  }
+  if (!n.targetRole || n.targetRole === "all") return true;
+  if (n.targetRole === user.role) return true;
+  if (user.role === "parent" && n.targetRole === "student") return true;
+  return false;
+}
+function isNotificationReadByUser(n, userId) {
+  if (n?.read === true) {
+    return true;
+  }
+  if (Array.isArray(n?.readBy)) {
+    return n.readBy.includes(userId);
+  }
+  return false;
+}
+function markNotificationReadForUser(n, userId) {
+  if (!Array.isArray(n.readBy)) {
+    n.readBy = [];
+  }
+  if (!n.readBy.includes(userId)) {
+    n.readBy.push(userId);
+  }
+}
+function createNotificationSafe(params) {
+  try {
+    if (!params.title || !params.message) return false;
+    if (!Array.isArray(appNotifications)) {
+      appNotifications = [];
+    }
+    if (params.eventKey) {
+      const exists = appNotifications.some(
+        (n) => n && n.eventKey === params.eventKey && n.targetRole === params.targetRole && (n.targetUserId || "") === (params.targetUserId || "")
+      );
+      if (exists) return false;
+    }
+    const newNotif = {
+      id: `notif-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      title: params.title,
+      message: params.message,
+      category: params.category || "exam",
+      targetRole: params.targetRole,
+      ...params.targetUserId ? { targetUserId: params.targetUserId } : {},
+      linkTab: params.linkTab || "exams",
+      ...params.linkId ? { linkId: params.linkId } : {},
+      metadata: params.metadata || {},
+      ...params.eventKey ? { eventKey: params.eventKey } : {},
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      read: false,
+      readBy: []
+    };
+    appNotifications.unshift(newNotif);
+    return true;
+  } catch (err) {
+    console.error("Notification creation error (non-fatal):", err);
+    return false;
+  }
+}
+function getEligibleStudentsForExam(exam) {
+  if (!exam) return [];
+  return (users || []).filter((u) => {
+    if (!u || u.role !== "student") return false;
+    const { matchesClass, matchesDiv } = doesExamMatchStudent(exam, u);
+    return matchesClass && matchesDiv;
+  });
+}
+function notifyExamLifecycleEvent(exam, eventType) {
+  if (!exam || !exam.id) return 0;
+  let created = 0;
+  const safeTitle = String(exam.title || "Examination").trim();
+  const scheduleSig = `${exam.startTime || ""}|${exam.endTime || ""}|${exam.durationMinutes || ""}`;
+  const startLabel = exam.startTime ? new Date(exam.startTime).toUTCString() : "scheduled window";
+  let title = "";
+  let message = "";
+  let keyPrefix = "";
+  if (eventType === "published") {
+    title = `New Exam Published: ${safeTitle}`;
+    message = `The examination "${safeTitle}" is now published (${startLabel}).`;
+    keyPrefix = `exam_published:${exam.id}`;
+  } else if (eventType === "schedule_changed") {
+    title = `Exam Schedule Updated: ${safeTitle}`;
+    message = `The schedule for "${safeTitle}" has been updated (${startLabel}).`;
+    keyPrefix = `exam_schedule:${exam.id}:${scheduleSig}`;
+  } else if (eventType === "cancelled") {
+    title = `Exam Cancelled: ${safeTitle}`;
+    message = `The examination "${safeTitle}" has been cancelled.`;
+    keyPrefix = `exam_cancelled:${exam.id}`;
+  } else if (eventType === "deleted") {
+    title = `Exam Removed: ${safeTitle}`;
+    message = `The examination "${safeTitle}" has been removed from the schedule.`;
+    keyPrefix = `exam_deleted:${exam.id}`;
+  } else if (eventType === "approaching") {
+    title = `Exam Approaching: ${safeTitle}`;
+    message = `Reminder: "${safeTitle}" is scheduled to open at ${startLabel}.`;
+    keyPrefix = `exam_approaching:${exam.id}`;
+  }
+  const eligibleStudents = getEligibleStudentsForExam(exam);
+  for (const stu of eligibleStudents) {
+    if (createNotificationSafe({
+      title,
+      message,
+      category: "exam",
+      targetRole: "student",
+      targetUserId: stu.id,
+      linkTab: "exams",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+      eventKey: `${keyPrefix}:${stu.id}`
+    })) {
+      created++;
+    }
+  }
+  if (exam.teacherId) {
+    const teacherUser = (users || []).find((u) => u.id === exam.teacherId && u.role === "teacher");
+    if (teacherUser && createNotificationSafe({
+      title,
+      message,
+      category: "exam",
+      targetRole: "teacher",
+      targetUserId: teacherUser.id,
+      linkTab: "exams",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+      eventKey: `${keyPrefix}:${teacherUser.id}`
+    })) {
+      created++;
+    }
+  }
+  const admins = (users || []).filter((u) => u && u.role === "superadmin");
+  for (const adm of admins) {
+    if (createNotificationSafe({
+      title,
+      message,
+      category: "exam",
+      targetRole: "superadmin",
+      targetUserId: adm.id,
+      linkTab: "exams",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+      eventKey: `${keyPrefix}:${adm.id}`
+    })) {
+      created++;
+    }
+  }
+  return created;
+}
+function notifyStudentExamEvent(exam, student, eventType, uniqueRef) {
+  if (!exam || !student) return 0;
+  let created = 0;
+  const safeTitle = String(exam.title || "Examination").trim();
+  const ref = uniqueRef || `${Date.now()}`;
+  if (eventType === "rescheduled") {
+    if (createNotificationSafe({
+      title: `Exam Rescheduled: ${safeTitle}`,
+      message: `Your attempt for "${safeTitle}" has been rescheduled. You may retake the examination within the active window.`,
+      category: "exam",
+      targetRole: "student",
+      targetUserId: student.id,
+      linkTab: "exams",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType },
+      eventKey: `exam_rescheduled:${exam.id}:${student.id}:${ref}`
+    })) {
+      created++;
+    }
+    if (exam.teacherId) {
+      if (createNotificationSafe({
+        title: `Exam Rescheduled: ${safeTitle}`,
+        message: `A student reschedule was completed for "${safeTitle}".`,
+        category: "exam",
+        targetRole: "teacher",
+        targetUserId: exam.teacherId,
+        linkTab: "submissions",
+        linkId: exam.id,
+        metadata: { examId: exam.id, eventType },
+        eventKey: `exam_rescheduled:${exam.id}:${student.id}:${ref}:${exam.teacherId}`
+      })) {
+        created++;
+      }
+    }
+  } else if (eventType === "submitted") {
+    if (createNotificationSafe({
+      title: `Exam Submitted: ${safeTitle}`,
+      message: `Your submission for "${safeTitle}" has been recorded successfully.`,
+      category: "exam",
+      targetRole: "student",
+      targetUserId: student.id,
+      linkTab: "exams",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType },
+      eventKey: `exam_submitted:${exam.id}:${student.id}:${ref}`
+    })) {
+      created++;
+    }
+    if (exam.teacherId) {
+      if (createNotificationSafe({
+        title: `New Submission: ${safeTitle}`,
+        message: `A student submission was received for "${safeTitle}".`,
+        category: "exam",
+        targetRole: "teacher",
+        targetUserId: exam.teacherId,
+        linkTab: "submissions",
+        linkId: exam.id,
+        metadata: { examId: exam.id, eventType },
+        eventKey: `exam_submitted:${exam.id}:${student.id}:${ref}:${exam.teacherId}`
+      })) {
+        created++;
+      }
+    }
+  } else if (eventType === "results_published") {
+    if (createNotificationSafe({
+      title: `Results Available: ${safeTitle}`,
+      message: `Results for "${safeTitle}" are now available to review.`,
+      category: "result",
+      targetRole: "student",
+      targetUserId: student.id,
+      linkTab: "results",
+      linkId: exam.id,
+      metadata: { examId: exam.id, eventType },
+      eventKey: `exam_results:${exam.id}:${student.id}:${ref}`
+    })) {
+      created++;
+    }
+  }
+  return created;
+}
+function emitApproachingExamNotifications() {
+  try {
+    const nowMs = Date.now();
+    const horizonMs = nowMs + 24 * 60 * 60 * 1e3;
+    let totalCreated = 0;
+    for (const exam of exams || []) {
+      if (!exam || exam.status !== "published" || !exam.startTime) continue;
+      const startMs = new Date(exam.startTime).getTime();
+      if (Number.isFinite(startMs) && startMs > nowMs && startMs <= horizonMs) {
+        totalCreated += notifyExamLifecycleEvent(exam, "approaching");
+      }
+    }
+    return totalCreated;
+  } catch (err) {
+    console.error("Approaching exam notification check error (non-fatal):", err);
+    return 0;
+  }
+}
+function isNoticeVisibleToUser(user, notice) {
+  if (!user || !notice) return false;
+  if (user.role === "superadmin") return true;
+  const rawAud = String(notice.targetAudience || "All").trim().toLowerCase();
+  if (!rawAud || rawAud === "all") return true;
+  if (user.role === "teacher") {
+    if (notice.authorId && notice.authorId === user.id) return true;
+    return rawAud.includes("faculty") || rawAud.includes("teacher") || rawAud.includes("staff");
+  }
+  if (user.role === "student") {
+    return rawAud.includes("student");
+  }
+  if (user.role === "parent") {
+    return rawAud.includes("parent");
+  }
+  return false;
 }
 function canStudentTakeExam(student, exam) {
   if (!student || student.role !== "student") {
@@ -3173,12 +9792,11 @@ function canStudentTakeExam(student, exam) {
   if (exam.endTime && now2 > new Date(exam.endTime)) {
     return { allowed: false, status: 403, error: "Exam time window has expired" };
   }
-  const matchesClass = !exam.classId || exam.classId === student.classId || exam.targetClassId === student.classId;
-  const matchesDiv = !exam.divisionId || exam.divisionId === "all" || exam.targetDivisionId === "all" || exam.divisionId === student.divisionId || exam.targetDivisionId === student.divisionId;
+  const { matchesClass, matchesDiv } = doesExamMatchStudent(exam, student);
   if (!matchesClass || !matchesDiv) {
     return { allowed: false, status: 403, error: "Exam is not assigned to your class and division" };
   }
-  const alreadySubmitted = submissions.some((s) => s.examId === exam.id && s.studentId === student.id && !s.rescheduled);
+  const alreadySubmitted = submissions.some((s) => s.examId === exam.id && s.studentId === student.id && !s.rescheduled && !s.deleted);
   if (alreadySubmitted) {
     return { allowed: false, status: 403, error: "You have already submitted this exam" };
   }
@@ -3222,26 +9840,49 @@ function checkUserPassword(u, plainPassword) {
     }
   }
   if (u.password && (u.password === plainPassword || u.password === trimmed)) {
-    u.password = bcrypt.hashSync(trimmed, 10);
-    delete u.rawPassword;
-    saveStateToDisk();
-    return true;
-  }
-  const expectedSeed = SEED_PASSWORDS[u.username] || u.email && SEED_PASSWORDS[u.email] || getRoleDefaultPassword(u.role);
-  if (!u.password && trimmed === expectedSeed) {
-    u.password = bcrypt.hashSync(trimmed, 10);
+    u.password = bcrypt.hashSync(trimmed, 12);
     delete u.rawPassword;
     saveStateToDisk();
     return true;
   }
   return false;
 }
-var handleLogin = (req, res) => {
-  const { username, email, identifier, password } = req.body || {};
+var handleLoginCore = async (req, res, forcedRole) => {
+  const { username, email, identifier, password, expectedRole } = req.body || {};
+  let effectiveRole;
+  if (forcedRole) {
+    if (expectedRole !== void 0) {
+      if (typeof expectedRole !== "string" || !ALLOWED_PORTAL_ROLES.includes(expectedRole)) {
+        return res.status(400).json({ error: "Invalid expectedRole specified." });
+      }
+      if (expectedRole !== forcedRole) {
+        return res.status(400).json({ error: `This endpoint only accepts "${forcedRole}" portal logins.` });
+      }
+    }
+    effectiveRole = forcedRole;
+  } else {
+    if (typeof expectedRole !== "string" || !ALLOWED_PORTAL_ROLES.includes(expectedRole)) {
+      return res.status(400).json({ error: "A valid expectedRole (student, parent, teacher, superadmin) is required." });
+    }
+    effectiveRole = expectedRole;
+  }
   let lookup = (username || email || identifier || "").trim().toLowerCase();
   const clientIp = req.ip || req.socket.remoteAddress || "127.0.0.1";
-  const rateLimitKey = `${lookup}:${clientIp}`;
+  if (lookup === "student" || lookup === "rohan" || lookup === "aarav") lookup = "student.demo";
+  else if (lookup === "teacher" || lookup === "sharma") lookup = "teacher.demo";
+  else if (lookup === "admin" || lookup === "principal" || lookup === "director") lookup = "admin";
+  else if (lookup === "parent") lookup = "parent.demo";
+  const normalizedPhone = normalizePhone(lookup);
+  const canonicalRateLookup = normalizedPhone ? `phone:${normalizedPhone}` : lookup;
+  const rateLimitKey = `${effectiveRole}:${canonicalRateLookup}:${clientIp}`;
   if (isLoginRateLimited(rateLimitKey)) {
+    opsMetrics.recordSecurityEvent("rate_limit_429");
+    opsLogger.security({
+      event: "LOGIN_RATE_LIMITED",
+      requestId: req.requestId || null,
+      portal: effectiveRole,
+      status: 429
+    });
     return res.status(429).json({ error: "Too many failed login attempts. Please try again after 15 minutes." });
   }
   const genericError = "Invalid institutional credentials";
@@ -3256,100 +9897,174 @@ var handleLogin = (req, res) => {
       return res.status(400).json({ error: "Invalid email format. Please provide a valid email address (e.g. user@domain.tld)" });
     }
   }
-  if (lookup === "student" || lookup === "rohan") lookup = "student.demo";
-  else if (lookup === "teacher" || lookup === "sharma") lookup = "teacher.demo";
-  else if (lookup === "admin" || lookup === "principal" || lookup === "director") lookup = "admin";
-  else if (lookup === "parent") lookup = "parent.demo";
-  else if (lookup === "aarav") lookup = "student.demo";
+  if (isPostgresMode()) {
+    try {
+      const { userAuth } = runtimeStorage.getRepositories();
+      const creds = await userAuth.findAuthCredentialsByIdentifier(lookup, effectiveRole);
+      const canonicalUserRateKey2 = creds ? `${effectiveRole}:uid:${creds.id}:${clientIp}` : null;
+      if (canonicalUserRateKey2 && isLoginRateLimited(canonicalUserRateKey2)) {
+        opsMetrics.recordSecurityEvent("rate_limit_429");
+        opsLogger.security({
+          event: "LOGIN_RATE_LIMITED",
+          requestId: req.requestId || null,
+          portal: effectiveRole,
+          status: 429
+        });
+        return res.status(429).json({ error: "Too many failed login attempts. Please try again after 15 minutes." });
+      }
+      const passwordOk = creds ? bcrypt.compareSync(password, creds.passwordHash) : false;
+      if (!creds || !passwordOk) {
+        recordFailedLoginAttempt(rateLimitKey);
+        if (canonicalUserRateKey2) recordFailedLoginAttempt(canonicalUserRateKey2);
+        opsMetrics.recordSecurityEvent("auth_401");
+        opsLogger.security({
+          event: "LOGIN_FAILED",
+          requestId: req.requestId || null,
+          portal: effectiveRole,
+          userId: creds?.id || null,
+          status: 401
+        });
+        await userAuth.recordLoginAudit({
+          id: `log-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          userId: creds?.id ?? null,
+          userName: creds?.username ?? lookup,
+          role: creds ? creds.role : "unauthenticated",
+          identifier: lookup,
+          ipAddress: clientIp,
+          userAgent: String(req.headers["user-agent"] || "Browser Client"),
+          status: "Failed",
+          failureReason: `Invalid credentials for "${effectiveRole}" portal`
+        });
+        return res.status(401).json({ error: genericError });
+      }
+      clearLoginRateLimit(rateLimitKey);
+      if (canonicalUserRateKey2) clearLoginRateLimit(canonicalUserRateKey2);
+      const pgUser = await userAuth.findById(creds.id);
+      if (!pgUser) return res.status(401).json({ error: genericError });
+      const hydrated = await hydratePgUserForAuth(pgUser);
+      await userAuth.recordLoginAudit({
+        id: `log-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        userId: hydrated.id,
+        userName: hydrated.name,
+        role: hydrated.role,
+        identifier: hydrated.username || hydrated.email || hydrated.id,
+        ipAddress: clientIp,
+        userAgent: String(req.headers["user-agent"] || "Browser Client"),
+        status: "Success"
+      });
+      const token2 = jwt.sign({ sub: hydrated.id, role: hydrated.role }, JWT_SECRET, { expiresIn: "8h" });
+      return res.json({
+        success: true,
+        token: token2,
+        user: hydrated,
+        customClaims: {
+          role: hydrated.role,
+          school: "Nexus Ranaji English School",
+          classId: hydrated.classId || null,
+          divisionId: hydrated.divisionId || null
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const cleanDigits = lookup.replace(/\D/g, "");
   const cleanAlphanum = lookup.replace(/[^a-z0-9]/g, "");
-  const candidateUsers = users.filter((u) => {
+  const portalUsers = users.filter((u) => u.role === effectiveRole);
+  const candidateUsers = portalUsers.filter((u) => {
     if (u.username) {
       const uLower = u.username.toLowerCase();
       if (uLower === lookup) return true;
-      if (uLower === `student.${lookup}` || uLower === `teacher.${lookup}` || uLower === `parent.${lookup}`) return true;
-      if (uLower.replace(/^(student|teacher|parent|admin)\./, "") === lookup) return true;
-      if (uLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum && cleanAlphanum.length >= 3) return true;
+      if (uLower === `${effectiveRole}.${lookup}`) return true;
+      if (uLower.replace(new RegExp(`^${effectiveRole}\\.`), "") === lookup) return true;
     }
     if (u.email && u.email.toLowerCase() === lookup) return true;
     if (u.rollNo) {
       const rLower = u.rollNo.toLowerCase();
       if (rLower === lookup) return true;
-      if (cleanDigits.length >= 2 && rLower.replace(/\D/g, "") === cleanDigits) return true;
-      if (rLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum) return true;
+      if (cleanDigits.length >= 1 && rLower.replace(/\D/g, "") === cleanDigits && !normalizedPhone) return true;
+      if (rLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum && cleanAlphanum.length > 0) return true;
     }
     if (u.employeeId) {
       const eLower = u.employeeId.toLowerCase();
       if (eLower === lookup) return true;
-      if (eLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum) return true;
+      if (eLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum && cleanAlphanum.length > 0) return true;
     }
     if (u.id && u.id.toLowerCase() === lookup) return true;
-    if (cleanDigits.length >= 7 && u.phone && u.phone.replace(/\D/g, "").includes(cleanDigits)) return true;
+    if (normalizedPhone && normalizePhone(u.phone) === normalizedPhone) return true;
     if (u.name && u.name.toLowerCase() === lookup) return true;
-    if (u.name && lookup.length >= 4 && u.name.toLowerCase().includes(lookup)) return true;
     return false;
   });
-  const user = candidateUsers.find((c) => checkUserPassword(c, password)) || candidateUsers[0];
-  if (!user) {
-    recordFailedLoginAttempt(rateLimitKey);
-    loginAudits.unshift({
-      id: `log-${Date.now()}`,
-      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      userName: lookup,
-      role: "unauthenticated",
-      identifier: lookup,
-      ipAddress: clientIp,
-      userAgent: req.headers["user-agent"] || "Browser Client",
-      status: "Failed",
-      failureReason: "Invalid credentials"
+  const canonicalUserRateKey = candidateUsers.length === 1 ? `${effectiveRole}:uid:${candidateUsers[0].id}:${clientIp}` : null;
+  if (canonicalUserRateKey && isLoginRateLimited(canonicalUserRateKey)) {
+    opsMetrics.recordSecurityEvent("rate_limit_429");
+    opsLogger.security({
+      event: "LOGIN_RATE_LIMITED",
+      requestId: req.requestId || null,
+      portal: effectiveRole,
+      status: 429
     });
-    return res.status(401).json({ error: genericError });
+    return res.status(429).json({ error: "Too many failed login attempts. Please try again after 15 minutes." });
   }
-  const match = checkUserPassword(user, password);
-  if (!match) {
+  const matchedUser = candidateUsers.find((c) => checkUserPassword(c, password));
+  if (!matchedUser) {
     recordFailedLoginAttempt(rateLimitKey);
+    if (canonicalUserRateKey) {
+      recordFailedLoginAttempt(canonicalUserRateKey);
+    }
+    opsMetrics.recordSecurityEvent("auth_401");
+    opsLogger.security({
+      event: "LOGIN_FAILED",
+      requestId: req.requestId || null,
+      portal: effectiveRole,
+      userId: candidateUsers.length === 1 ? candidateUsers[0].id : null,
+      status: 401
+    });
     loginAudits.unshift({
       id: `log-${Date.now()}`,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-      userId: user.id,
-      userName: user.name,
-      role: user.role,
+      userId: candidateUsers.length === 1 ? candidateUsers[0].id : void 0,
+      userName: candidateUsers.length === 1 ? candidateUsers[0].name : lookup,
+      role: candidateUsers.length === 1 ? candidateUsers[0].role : "unauthenticated",
       identifier: lookup,
       ipAddress: clientIp,
       userAgent: req.headers["user-agent"] || "Browser Client",
       status: "Failed",
-      failureReason: "Invalid credentials"
+      failureReason: `Invalid credentials for "${effectiveRole}" portal`
     });
     return res.status(401).json({ error: genericError });
   }
   clearLoginRateLimit(rateLimitKey);
+  if (canonicalUserRateKey) {
+    clearLoginRateLimit(canonicalUserRateKey);
+  }
   loginAudits.unshift({
     id: `log-${Date.now()}`,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    userId: user.id,
-    userName: user.name,
-    role: user.role,
-    identifier: user.username || user.rollNo || user.employeeId || user.email,
+    userId: matchedUser.id,
+    userName: matchedUser.name,
+    role: matchedUser.role,
+    identifier: matchedUser.username || matchedUser.rollNo || matchedUser.employeeId || matchedUser.email,
     ipAddress: clientIp,
     userAgent: req.headers["user-agent"] || "Browser Client",
     status: "Success"
   });
-  const token = jwt.sign({ sub: user.id }, JWT_SECRET, { expiresIn: "8h" });
+  const token = jwt.sign({ sub: matchedUser.id, role: matchedUser.role }, JWT_SECRET, { expiresIn: "8h" });
   return res.json({
     success: true,
     token,
-    user: publicUser(user),
+    user: publicUser(matchedUser),
     customClaims: {
-      role: user.role,
+      role: matchedUser.role,
       school: "Nexus Ranaji English School",
-      classId: user.classId || null,
-      divisionId: user.divisionId || null
+      classId: matchedUser.classId || null,
+      divisionId: matchedUser.divisionId || null
     }
   });
 };
-app.post("/api/auth/login", handleLogin);
-app.post("/api/auth/student/login", handleLogin);
-app.post("/api/auth/faculty/login", handleLogin);
+app.post("/api/auth/login", (req, res) => handleLoginCore(req, res));
+app.post("/api/auth/student/login", (req, res) => handleLoginCore(req, res, "student"));
+app.post("/api/auth/faculty/login", (req, res) => handleLoginCore(req, res, "teacher"));
 app.get("/api/auth/me", requireAuth, (req, res) => {
   return res.json({ user: publicUser(req.user) });
 });
@@ -3358,7 +10073,7 @@ app.get(["/api/auth/public-users", "/api/users/public"], (req, res) => {
     users: []
   });
 });
-app.post("/api/auth/change-password", requireAuth, (req, res) => {
+app.post("/api/auth/change-password", requireAuth, async (req, res) => {
   const { currentPassword, oldPassword, newPassword } = req.body || {};
   const effectiveCurrent = (currentPassword || oldPassword || "").trim();
   if (!newPassword || typeof newPassword !== "string" || newPassword.length < 8) {
@@ -3367,33 +10082,66 @@ app.post("/api/auth/change-password", requireAuth, (req, res) => {
   if (req.user.username && newPassword.toLowerCase() === req.user.username.toLowerCase()) {
     return res.status(400).json({ error: "New password cannot be equal to your username." });
   }
-  if (req.user.password) {
-    if (!effectiveCurrent || !checkUserPassword(req.user, effectiveCurrent)) {
-      return res.status(401).json({ error: "Current password is incorrect." });
+  if (isPostgresMode()) {
+    try {
+      const { userAuth } = runtimeStorage.getRepositories();
+      const creds = await userAuth.findAuthCredentialsByIdentifier(req.user.username, req.user.role);
+      if (!creds || !effectiveCurrent || !bcrypt.compareSync(effectiveCurrent, creds.passwordHash)) {
+        return res.status(401).json({ error: "Current password is incorrect." });
+      }
+      const newHash2 = bcrypt.hashSync(newPassword, 12);
+      await userAuth.updatePasswordHash(req.user.id, newHash2, false);
+      const updated = await userAuth.findById(req.user.id);
+      return res.json({ success: true, message: "Password updated successfully.", user: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
     }
+  }
+  if (!effectiveCurrent || !checkUserPassword(req.user, effectiveCurrent)) {
+    return res.status(401).json({ error: "Current password is incorrect." });
   }
   const newHash = bcrypt.hashSync(newPassword, 12);
   const now2 = (/* @__PURE__ */ new Date()).toISOString();
   req.user.password = newHash;
-  req.user.rawPassword = newPassword;
+  delete req.user.rawPassword;
   req.user.mustChangePassword = false;
   req.user.passwordChangedAt = now2;
   const targetIdx = users.findIndex((u) => u.id === req.user.id);
   if (targetIdx !== -1) {
     users[targetIdx].password = newHash;
-    users[targetIdx].rawPassword = newPassword;
+    delete users[targetIdx].rawPassword;
     users[targetIdx].mustChangePassword = false;
     users[targetIdx].passwordChangedAt = now2;
   }
   saveStateToDisk();
   return res.json({ success: true, message: "Password updated successfully.", user: publicUser(req.user) });
 });
-app.get("/api/auth/users", requireAuth, requireRole("superadmin"), (req, res) => {
+app.get("/api/auth/users", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const result = await runtimeStorage.getRepositories().userAuth.listUsers({}, { page: 1, limit: 5e3 });
+      const hydrated = await Promise.all(result.items.map((u) => hydratePgUserForAuth(u)));
+      const { items: items2, pagination: pagination2 } = paginateArray(hydrated, req, 2e3, 5e3);
+      return res.json({ users: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const sanitizedUsers = users.map((u) => publicUser(u));
   const { items, pagination } = paginateArray(sanitizedUsers, req, 2e3, 5e3);
   return res.json({ users: items, pagination, total: pagination.total });
 });
-app.get("/api/admin/credentials", requireAuth, requireRole("superadmin"), (req, res) => {
+app.get("/api/admin/credentials", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const result = await runtimeStorage.getRepositories().userAuth.listUsers({}, { page: 1, limit: 5e3 });
+      const hydrated = await Promise.all(result.items.map((u) => hydratePgUserForAuth(u)));
+      const { items: items2, pagination: pagination2 } = paginateArray(hydrated, req, 2e3, 5e3);
+      return res.json({ users: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const sanitizedUsers = users.map((u) => publicUser(u));
   const { items, pagination } = paginateArray(sanitizedUsers, req, 2e3, 5e3);
   return res.json({ users: items, pagination, total: pagination.total });
@@ -3412,7 +10160,27 @@ var getNormalizedDeletions = () => deletedCredentialAudits.map((d) => ({
   deletedByAdminName: d.deletedByAdminName || d.deletedBy || "System Administrator",
   reason: d.reason || "Institutional compliance purge"
 }));
-app.get(["/api/admin/audits", "/api/admin/audit"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.get(["/api/admin/audits", "/api/admin/audit"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const actor = { id: req.user.id, role: req.user.role };
+      const auditsRepo = runtimeStorage.getRepositories().audits;
+      const [loginsRes, cheatingRes, deletionsRes] = await Promise.all([
+        auditsRepo.listLoginAudits({}, { page: 1, limit: 200 }, actor),
+        auditsRepo.listCheatingAudits({ includeSuperseded: true }, { page: 1, limit: 200 }, actor),
+        auditsRepo.listDeletedCredentialAudits({}, { page: 1, limit: 200 }, actor)
+      ]);
+      const combined2 = [
+        ...loginsRes.items.map((l) => ({ ...l, timestamp: l.occurredAt, auditType: "login" })),
+        ...cheatingRes.items.map((c) => ({ ...c, timestamp: c.occurredAt || c.timestamp, auditType: "cheating" })),
+        ...deletionsRes.items.map((d) => ({ ...d, timestamp: d.deletedAt, auditType: "deletion" }))
+      ].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      const { items: items2, pagination: pagination2 } = paginateArray(combined2, req);
+      return res.json({ audits: items2, items: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const combined = [
     ...getNormalizedLogins().map((l) => ({ ...l, auditType: "login" })),
     ...cheatingAudits.map((c) => ({ ...c, auditType: "cheating" })),
@@ -3421,15 +10189,81 @@ app.get(["/api/admin/audits", "/api/admin/audit"], requireAuth, requireRole("sup
   const { items, pagination } = paginateArray(combined, req);
   res.json({ audits: items, items, pagination, total: pagination.total });
 });
-app.get(["/api/admin/audits/logins", "/api/admin/audit/logins"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.get(["/api/admin/audits/logins", "/api/admin/audit/logins"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+      const resPg = await runtimeStorage.getRepositories().audits.listLoginAudits(
+        {},
+        { page, limit },
+        { id: req.user.id, role: req.user.role }
+      );
+      const normalizedLogins = resPg.items.map((l) => ({
+        ...l,
+        timestamp: l.timestamp || l.occurredAt,
+        status: String(l.status || "success").toLowerCase(),
+        email: l.email || l.identifier || null,
+        userName: l.userName || l.name || "Institutional User"
+      }));
+      return res.json({
+        logins: normalizedLogins,
+        audits: normalizedLogins,
+        pagination: { page: resPg.page, limit: resPg.limit, total: resPg.total, totalPages: resPg.totalPages },
+        total: resPg.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { items, pagination } = paginateArray(getNormalizedLogins(), req);
   res.json({ logins: items, audits: items, pagination, total: pagination.total });
 });
-app.get(["/api/admin/audits/cheating", "/api/admin/audit/cheating"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.get(["/api/admin/audits/cheating", "/api/admin/audit/cheating"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+      const resPg = await runtimeStorage.getRepositories().audits.listCheatingAudits(
+        { includeSuperseded: true },
+        { page, limit },
+        { id: req.user.id, role: req.user.role }
+      );
+      return res.json({
+        cheatingAudits: resPg.items,
+        audits: resPg.items,
+        cheatingEvents: resPg.items,
+        pagination: { page: resPg.page, limit: resPg.limit, total: resPg.total, totalPages: resPg.totalPages },
+        total: resPg.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { items, pagination } = paginateArray(cheatingAudits, req);
   res.json({ cheatingAudits: items, audits: items, cheatingEvents: items, pagination, total: pagination.total });
 });
-app.get(["/api/admin/audits/deleted-credentials", "/api/admin/audit/deletions"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.get(["/api/admin/audits/deleted-credentials", "/api/admin/audit/deletions"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+      const resPg = await runtimeStorage.getRepositories().audits.listDeletedCredentialAudits(
+        {},
+        { page, limit },
+        { id: req.user.id, role: req.user.role }
+      );
+      return res.json({
+        deletedAudits: resPg.items,
+        audits: resPg.items,
+        deletions: resPg.items,
+        pagination: { page: resPg.page, limit: resPg.limit, total: resPg.total, totalPages: resPg.totalPages },
+        total: resPg.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { items, pagination } = paginateArray(getNormalizedDeletions(), req);
   res.json({ deletedAudits: items, audits: items, deletions: items, pagination, total: pagination.total });
 });
@@ -3439,7 +10273,162 @@ app.get("/api/admin/audits/key-health", requireAuth, requireRole("superadmin"), 
     healthLogs: geminiPool.getKeyHealthLogs()
   });
 });
-app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credentials"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credentials"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const {
+        name: name2,
+        phone: phone2,
+        email: email2,
+        role: role2,
+        username: username2,
+        password: password2,
+        classId: classId2,
+        divisionId: divisionId2,
+        rollNo: rollNo2,
+        parentId: parentId2,
+        parentName: parentName2,
+        parentPhone: parentPhone2,
+        employeeId: employeeId2,
+        assignedSubjects: assignedSubjects2
+      } = req.body;
+      if (!name2 || !role2) {
+        return res.status(400).json({ error: "Full Name and Role are required." });
+      }
+      const validRoles2 = ["superadmin", "teacher", "student", "parent"];
+      if (!validRoles2.includes(role2)) {
+        return res.status(400).json({ error: "Invalid user role specified" });
+      }
+      const finalPhone2 = (phone2 || "").trim();
+      const explicitUsername2 = (username2 || "").trim();
+      const repos = runtimeStorage.getRepositories();
+      if (explicitUsername2) {
+        const existingByUsername = await repos.userAuth.findByIdentifier(explicitUsername2);
+        if (existingByUsername && existingByUsername.username.toLowerCase() === explicitUsername2.toLowerCase()) {
+          return res.status(409).json({ error: `Username "${explicitUsername2}" is already taken.` });
+        }
+      }
+      if (password2 !== void 0 && password2 !== null && String(password2).trim().length > 0 && String(password2).trim().length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters long." });
+      }
+      if (role2 === "student" && (!classId2 || !divisionId2 || !rollNo2)) {
+        return res.status(400).json({ error: "Class, Division, and Roll Number are compulsory for students." });
+      }
+      const finalEmail2 = (email2 || "").trim();
+      if (finalEmail2) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(finalEmail2)) {
+          return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+        }
+        const existingByEmail = await repos.userAuth.findByIdentifier(finalEmail2);
+        if (existingByEmail && existingByEmail.email?.toLowerCase() === finalEmail2.toLowerCase()) {
+          return res.status(409).json({ error: `A user with email ${finalEmail2} already exists` });
+        }
+      }
+      const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const hasCustomPassword2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
+      const rawPassword2 = hasCustomPassword2 ? String(password2).trim() : generateSecureTemporaryPassword();
+      const hashedPassword2 = bcrypt.hashSync(rawPassword2, 12);
+      const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
+      const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const txResult = await runtimeStorage.withTransaction(async (tx) => {
+        let linkedParent2 = null;
+        let createdParent2 = null;
+        let parentTempPassword2;
+        if (role2 === "student") {
+          const rawParentId = typeof parentId2 === "string" ? parentId2.trim() : "";
+          const pName = (req.body.parentName || parentName2 || "").trim();
+          const pPhoneRaw = (req.body.parentPhone || parentPhone2 || "").trim();
+          if (rawParentId) {
+            const targetParent = await repos.userAuth.findById(rawParentId, tx);
+            if (!targetParent) {
+              throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: "Selected parent account was not found." });
+            }
+            if (targetParent.role !== "parent") {
+              throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Selected user ID is not a parent account." });
+            }
+            linkedParent2 = targetParent;
+          } else if (pName || pPhoneRaw) {
+            if (!pName || !pPhoneRaw) {
+              throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Both Parent Name and Parent Mobile Number are required when auto-creating a parent account." });
+            }
+            const pNorm = normalizePhone(pPhoneRaw);
+            if (!pNorm) {
+              throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Invalid parent mobile number." });
+            }
+            const existingParent = await repos.userAuth.findByIdentifier(pNorm, tx);
+            if (existingParent && existingParent.role === "parent") {
+              linkedParent2 = existingParent;
+            } else {
+              parentTempPassword2 = generateSecureTemporaryPassword();
+              const parentUsername = `par.${pName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+              createdParent2 = await repos.userAuth.createUser(
+                {
+                  id: `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+                  name: pName,
+                  username: parentUsername,
+                  phone: pNorm,
+                  role: "parent",
+                  passwordHash: bcrypt.hashSync(parentTempPassword2, 12),
+                  mustChangePassword: true,
+                  bonusPoints: 0,
+                  createdAt: nowIso
+                },
+                tx
+              );
+            }
+          }
+        }
+        const createdUser = await repos.userAuth.createUser(
+          {
+            id: newId2,
+            name: name2.trim(),
+            username: cleanUsername2,
+            email: finalEmail2 || void 0,
+            phone: finalPhone2 || void 0,
+            role: role2,
+            passwordHash: hashedPassword2,
+            mustChangePassword: !hasCustomPassword2,
+            rollNo: role2 === "student" ? String(rollNo2).trim() : void 0,
+            employeeId: finalEmployeeId2,
+            classId: role2 === "student" ? classId2 : void 0,
+            divisionId: role2 === "student" ? divisionId2 : void 0,
+            bonusPoints: role2 === "student" ? 100 : 0,
+            createdAt: nowIso
+          },
+          tx
+        );
+        const effectiveParentId = createdParent2?.id || linkedParent2?.id;
+        if (role2 === "student" && effectiveParentId) {
+          await repos.userAuth.linkParentChild(effectiveParentId, newId2, tx);
+        }
+        if (role2 === "teacher" && Array.isArray(assignedSubjects2) && assignedSubjects2.length > 0) {
+          await repos.userAuth.replaceTeacherAssignments(
+            newId2,
+            assignedSubjects2.map((a) => ({
+              teacherId: newId2,
+              classId: a.classId,
+              divisionId: a.divisionId || "all",
+              subjectId: a.subjectId
+            })),
+            tx
+          );
+        }
+        return { createdUser, createdParent: createdParent2, linkedParent: linkedParent2, parentTempPassword: parentTempPassword2 };
+      });
+      const hydrated = await hydratePgUserForAuth(txResult.createdUser);
+      return res.status(201).json({
+        message: "User credential generated successfully",
+        user: hydrated,
+        temporaryPassword: rawPassword2,
+        username: cleanUsername2,
+        ...txResult.createdParent ? { parent: await hydratePgUserForAuth(txResult.createdParent), parentTemporaryPassword: txResult.parentTempPassword } : txResult.linkedParent ? { parent: await hydratePgUserForAuth(txResult.linkedParent) } : {}
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const {
     name,
     phone,
@@ -3451,6 +10440,8 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
     divisionId,
     rollNo,
     parentId,
+    parentName,
+    parentPhone,
     employeeId,
     assignedSubjects
   } = req.body;
@@ -3462,44 +10453,93 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
     return res.status(400).json({ error: "Invalid user role specified" });
   }
   const finalPhone = (phone || "").trim();
-  let cleanUsername = (username || "").trim();
-  if (!cleanUsername) {
-    const cleanName = name.toLowerCase().replace(/[^a-z0-9]/g, "");
-    const base = `${role.slice(0, 3)}_${cleanName.slice(0, 8)}`;
-    cleanUsername = `${base}_${Math.floor(100 + Math.random() * 900)}`;
-    let attempts = 0;
-    while (users.some((x) => x.username && x.username.toLowerCase() === cleanUsername.toLowerCase()) && attempts < 15) {
-      cleanUsername = `${base}_${Math.floor(100 + Math.random() * 900)}`;
-      attempts++;
-    }
-    if (attempts >= 15) {
-      cleanUsername = `${base}_${Date.now().toString(36).slice(-5)}`;
-    }
+  const explicitUsername = (username || "").trim();
+  if (explicitUsername && isUsernameTaken(explicitUsername)) {
+    return res.status(409).json({ error: `Username "${explicitUsername}" is already taken.` });
   }
+  const cleanUsername = explicitUsername || generateUniqueUsername(role.slice(0, 3), name);
   if (password !== void 0 && password !== null && String(password).trim().length > 0 && String(password).trim().length < 8) {
     return res.status(400).json({ error: "Password must be at least 8 characters long." });
   }
-  const rawPassword = (password || "").trim() || generateSecureTemporaryPassword();
-  const hashedPassword = bcrypt.hashSync(rawPassword, 10);
+  const hasCustomPassword = Boolean(password && typeof password === "string" && password.trim().length > 0);
+  const rawPassword = hasCustomPassword ? String(password).trim() : generateSecureTemporaryPassword();
+  const hashedPassword = bcrypt.hashSync(rawPassword, 12);
   if (role === "student") {
     if (!classId || !divisionId || !rollNo) {
       return res.status(400).json({ error: "Class, Division, and Roll Number are compulsory for students." });
     }
   }
-  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${Math.floor(100 + Math.random() * 900)}` : void 0;
-  let finalEmail = (email || "").trim();
+  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
+  const finalEmail = (email || "").trim();
   if (finalEmail) {
-    const existing = users.find((u) => u.email && u.email.toLowerCase() === finalEmail.toLowerCase());
-    if (existing) {
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(finalEmail)) {
+      return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+    }
+    if (isEmailTaken(finalEmail)) {
       return res.status(409).json({ error: `A user with email ${finalEmail} already exists` });
     }
   }
-  const existingUsername = users.find((u) => u.username && u.username.toLowerCase() === cleanUsername.toLowerCase());
-  if (existingUsername) {
-    return res.status(409).json({ error: `Username "${cleanUsername}" is already taken.` });
+  let resolvedParentId;
+  let linkedParent = null;
+  let createdParent = null;
+  let parentTempPassword;
+  if (role === "student") {
+    const rawParentId = typeof parentId === "string" ? parentId.trim() : "";
+    const pName = (req.body.parentName || parentName || "").trim();
+    const pPhoneRaw = (req.body.parentPhone || parentPhone || "").trim();
+    if (rawParentId) {
+      const targetParent = users.find((u) => u.id === rawParentId);
+      if (!targetParent) {
+        return res.status(404).json({ error: "Selected parent account was not found." });
+      }
+      if (targetParent.role !== "parent") {
+        return res.status(400).json({ error: "Selected user ID is not a parent account." });
+      }
+      resolvedParentId = targetParent.id;
+      linkedParent = targetParent;
+    } else if (pName || pPhoneRaw) {
+      if (!pName || !pPhoneRaw) {
+        return res.status(400).json({
+          error: "Both Parent Name and Parent Mobile Number are required to link or create a parent."
+        });
+      }
+      const phoneLookup = findParentByExactPhone(pPhoneRaw);
+      if (!phoneLookup.normalizedPhone) {
+        return res.status(400).json({
+          error: "Invalid parent mobile number. Please provide a valid 10-digit mobile number."
+        });
+      }
+      if (phoneLookup.ambiguous) {
+        return res.status(409).json({
+          error: "Multiple parent accounts match this mobile number. Please select the exact parent account."
+        });
+      }
+      if (phoneLookup.parent) {
+        resolvedParentId = phoneLookup.parent.id;
+        linkedParent = phoneLookup.parent;
+      } else {
+        const parentUsername = generateUniqueUsername("parent", pName);
+        parentTempPassword = generateSecureTemporaryPassword();
+        const parentHashed = bcrypt.hashSync(parentTempPassword, 12);
+        const parentNewId = generateUniqueUserId("parent");
+        createdParent = {
+          id: parentNewId,
+          name: pName,
+          role: "parent",
+          phone: pPhoneRaw,
+          username: parentUsername,
+          password: parentHashed,
+          mustChangePassword: true,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          childrenIds: []
+        };
+        resolvedParentId = parentNewId;
+      }
+    }
   }
   const prefix = role === "superadmin" ? "admin" : role === "teacher" ? "teach" : role === "student" ? "stud" : "parent";
-  const newId = `usr-${prefix}-${Date.now().toString().slice(-5)}`;
+  const newId = generateUniqueUserId(prefix, createdParent ? [createdParent] : []);
   const newUser = {
     id: newId,
     name: name.trim(),
@@ -3508,8 +10548,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
     phone: finalPhone || void 0,
     username: cleanUsername,
     password: hashedPassword,
-    rawPassword,
-    mustChangePassword: false,
+    mustChangePassword: !hasCustomPassword,
     createdAt: (/* @__PURE__ */ new Date()).toISOString(),
     bonusPoints: role === "student" ? 100 : void 0
   };
@@ -3519,12 +10558,14 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
     newUser.classId = classId;
     newUser.divisionId = divisionId;
     newUser.rollNo = rollNo.trim();
-    newUser.parentId = parentId || void 0;
-    if (parentId) {
-      const p = users.find((u) => u.id === parentId);
-      if (p) {
-        p.childrenIds = p.childrenIds || [];
-        if (!p.childrenIds.includes(newId)) p.childrenIds.push(newId);
+    newUser.parentId = resolvedParentId;
+    if (createdParent) {
+      createdParent.childrenIds = [newId];
+      users.push(createdParent);
+    } else if (linkedParent) {
+      linkedParent.childrenIds = linkedParent.childrenIds || [];
+      if (!linkedParent.childrenIds.includes(newId)) {
+        linkedParent.childrenIds.push(newId);
       }
     }
   } else if (role === "teacher") {
@@ -3537,17 +10578,129 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
   saveStateToDisk();
   return res.status(201).json({
     message: "User credential generated successfully",
-    user: {
-      ...publicUser(newUser),
-      password: rawPassword,
-      rawPassword
-    },
+    user: publicUser(newUser),
     temporaryPassword: rawPassword,
-    rawPassword,
-    username: cleanUsername
+    username: cleanUsername,
+    ...createdParent ? {
+      parent: publicUser(createdParent),
+      parentTemporaryPassword: parentTempPassword
+    } : linkedParent ? {
+      parent: publicUser(linkedParent)
+    } : {}
   });
 });
-app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), (req, res) => {
+app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const rawUsers2 = req.body.users || req.body.credentials;
+      if (!Array.isArray(rawUsers2) || rawUsers2.length === 0) {
+        return res.status(400).json({ error: "Users or credentials array is required and must not be empty" });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const [pgClasses, pgDivisions] = await Promise.all([
+        repos.academicStructure.listClasses(false),
+        repos.academicStructure.listDivisions(void 0, false)
+      ]);
+      const resolvePgClassId = (rawClassId, rawClassName) => {
+        if (rawClassId) {
+          const byId = pgClasses.find((c) => c.id === rawClassId);
+          if (byId) return byId.id;
+        }
+        if (rawClassName) {
+          const n = String(rawClassName).toLowerCase().trim();
+          const found = pgClasses.find((c) => c.name.toLowerCase() === n || c.id === n || c.name.toLowerCase().includes(n));
+          if (found) return found.id;
+        }
+        return null;
+      };
+      const resolvePgDivId = (rawDivId, rawDivName, cId) => {
+        if (rawDivId) {
+          const byId = pgDivisions.find((d) => d.id === rawDivId);
+          if (byId) return byId.id;
+        }
+        if (rawDivName) {
+          const n = String(rawDivName).toLowerCase().trim();
+          const candidates = cId ? pgDivisions.filter((d) => d.classId === cId) : pgDivisions;
+          const found = candidates.find((d) => d.name.toLowerCase() === n || d.id === n || d.name.toLowerCase().includes(n));
+          if (found) return found.id;
+        }
+        return null;
+      };
+      const createdList2 = [];
+      const skippedDuplicates2 = [];
+      for (const u of rawUsers2) {
+        const role = (u.role || "student").toLowerCase();
+        const validRoles = ["superadmin", "teacher", "student", "parent"];
+        const cleanName = (u.name || "").trim();
+        if (!cleanName) {
+          skippedDuplicates2.push({ name: u.name || "(empty)", username: u.username || "", reason: "Full Name is required" });
+          continue;
+        }
+        if (!validRoles.includes(role)) {
+          skippedDuplicates2.push({ name: cleanName, username: u.username || "", reason: `Invalid role: ${role}` });
+          continue;
+        }
+        const classId = role === "student" ? resolvePgClassId(u.classId, u.className || u.class) : null;
+        const divisionId = role === "student" ? resolvePgDivId(u.divisionId, u.divisionName || u.division, classId) : null;
+        const rollNo = (u.rollNo || "").toString().trim();
+        if (role === "student" && (!classId || !rollNo)) {
+          skippedDuplicates2.push({ name: cleanName, username: u.username || "", reason: "Students require a valid class and rollNo" });
+          continue;
+        }
+        const employeeId = role === "superadmin" || role === "teacher" ? (u.employeeId || "").toString().trim() : void 0;
+        if ((role === "superadmin" || role === "teacher") && !employeeId) {
+          skippedDuplicates2.push({ name: cleanName, username: u.username || "", reason: "Staff require an employeeId" });
+          continue;
+        }
+        const cleanEmail = (u.email || "").trim();
+        if (cleanEmail) {
+          const dupEmail = await repos.userAuth.findByIdentifier(cleanEmail);
+          if (dupEmail && dupEmail.email?.toLowerCase() === cleanEmail.toLowerCase()) {
+            skippedDuplicates2.push({ name: cleanName, username: u.username || "", reason: "Duplicate email" });
+            continue;
+          }
+        }
+        const preferredU = (u.username || "").trim();
+        const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+        const dupUser = await repos.userAuth.findByIdentifier(cleanUsername);
+        if (dupUser && dupUser.username.toLowerCase() === cleanUsername.toLowerCase()) {
+          skippedDuplicates2.push({ name: cleanName, username: cleanUsername, reason: "Duplicate username" });
+          continue;
+        }
+        const hasCustomPass = Boolean(u.password && typeof u.password === "string" && u.password.trim().length >= 8);
+        const rawPass = hasCustomPass ? String(u.password).trim() : generateSecureTemporaryPassword();
+        const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+        const created = await repos.userAuth.createUser({
+          id: newId,
+          name: cleanName,
+          email: cleanEmail || void 0,
+          role,
+          phone: (u.phone || u["Phone Number"] || "").trim() || void 0,
+          username: cleanUsername,
+          passwordHash: bcrypt.hashSync(rawPass, 12),
+          mustChangePassword: !hasCustomPass,
+          rollNo: role === "student" ? rollNo : void 0,
+          employeeId,
+          classId: role === "student" ? classId || void 0 : void 0,
+          divisionId: role === "student" ? divisionId || void 0 : void 0,
+          bonusPoints: role === "student" ? 100 : 0,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+        createdList2.push({ user: await hydratePgUserForAuth(created), temporaryPassword: rawPass });
+      }
+      return res.status(201).json({
+        message: `Processed bulk credentials: ${createdList2.length} created, ${skippedDuplicates2.length} skipped`,
+        importedCount: createdList2.length,
+        users: createdList2.map((entry) => ({
+          ...entry.user,
+          temporaryPassword: entry.temporaryPassword
+        })),
+        skippedDuplicates: skippedDuplicates2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const rawUsers = req.body.users || req.body.credentials;
   if (!Array.isArray(rawUsers) || rawUsers.length === 0) {
     return res.status(400).json({ error: "Users or credentials array is required and must not be empty" });
@@ -3587,24 +10740,18 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
     }
     return null;
   };
-  const generateUniqueUsername = (role, cleanName, preferred) => {
-    let base = (preferred || "").trim();
-    if (!base) {
-      base = `${role}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}`;
-    }
-    let candidate = base;
-    let attempts = 0;
-    while (users.some((x) => x.username && x.username.toLowerCase() === candidate.toLowerCase()) || createdList.some((x) => x.username && x.username.toLowerCase() === candidate.toLowerCase())) {
-      attempts++;
-      candidate = `${base}${Math.floor(100 + Math.random() * 900)}`;
-      if (attempts > 20) {
-        candidate = `${base}_${Date.now().toString(36).slice(-4)}`;
-        break;
+  const resolveUniqueBulkUsername = (role, cleanName, preferred) => {
+    const batchUsers = createdList.map((e) => e.user);
+    const trimmedPreferred = (preferred || "").trim();
+    if (trimmedPreferred) {
+      if (!isUsernameTaken(trimmedPreferred, void 0, batchUsers)) {
+        return trimmedPreferred;
       }
+      return generateUniqueUsername(role, trimmedPreferred, batchUsers);
     }
-    return candidate;
+    return generateUniqueUsername(role, cleanName, batchUsers);
   };
-  rawUsers.forEach((u, idx) => {
+  rawUsers.forEach((u) => {
     const role = (u.role || "student").toLowerCase();
     const validRoles = ["superadmin", "teacher", "student", "parent"];
     const cleanName = (u.name || "").trim();
@@ -3616,11 +10763,32 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
       skippedDuplicates.push({ name: cleanName, username: u.username || "", reason: `Invalid role: ${role}` });
       return;
     }
-    const cleanUsername = generateUniqueUsername(role, cleanName, u.username);
+    const batchUsers = createdList.map((e) => e.user);
+    const explicitUsername = (u.username || "").trim();
+    if (explicitUsername && isUsernameTaken(explicitUsername, void 0, batchUsers)) {
+      skippedDuplicates.push({ name: cleanName, username: explicitUsername, reason: `Username "${explicitUsername}" already exists` });
+      return;
+    }
+    const cleanEmail = (u.email || "").trim();
+    if (cleanEmail && isEmailTaken(cleanEmail, void 0, batchUsers)) {
+      skippedDuplicates.push({ name: cleanName, username: explicitUsername || "", reason: `Email "${cleanEmail}" already exists` });
+      return;
+    }
+    const rawCustomPassword = u.password !== void 0 && u.password !== null ? String(u.password).trim() : "";
+    if (rawCustomPassword.length > 0 && rawCustomPassword.length < 8) {
+      skippedDuplicates.push({
+        name: cleanName,
+        username: explicitUsername || "",
+        reason: "Custom password must be at least 8 characters long"
+      });
+      return;
+    }
+    const cleanUsername = resolveUniqueBulkUsername(role, cleanName, u.username);
     let classId = null;
     let divisionId = null;
     let rollNo;
     let employeeId;
+    let validatedParent = null;
     if (role === "student") {
       classId = resolveClassId(u.classId, u.className || u["Class Name"]);
       divisionId = resolveDivisionId(u.divisionId, u.divisionName || u["Division Name"], classId);
@@ -3637,24 +10805,44 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
         skippedDuplicates.push({ name: cleanName, username: cleanUsername, reason: "Roll Number is compulsory for students" });
         return;
       }
+      const suppliedParentId = u.parentId !== void 0 && u.parentId !== null ? String(u.parentId).trim() : "";
+      if (suppliedParentId) {
+        validatedParent = users.find((existing) => existing.id === suppliedParentId);
+        if (!validatedParent) {
+          skippedDuplicates.push({
+            name: cleanName,
+            username: cleanUsername,
+            reason: `Selected parent account "${suppliedParentId}" was not found`
+          });
+          return;
+        }
+        if (validatedParent.role !== "parent") {
+          skippedDuplicates.push({
+            name: cleanName,
+            username: cleanUsername,
+            reason: `Referenced user "${suppliedParentId}" is not a parent account`
+          });
+          return;
+        }
+      }
     }
     if (role === "teacher" || role === "superadmin") {
-      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${Math.floor(100 + Math.random() * 900)}`;
+      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}`;
     }
     const prefix = role === "superadmin" ? "admin" : role === "teacher" ? "teach" : role === "student" ? "stud" : "parent";
-    const newId = `usr-${prefix}-${Date.now().toString().slice(-6)}${idx}`;
-    const rawPass = u.password && typeof u.password === "string" && u.password.trim().length >= 6 ? u.password.trim() : generateSecureTemporaryPassword();
+    const newId = generateUniqueUserId(prefix, batchUsers);
+    const hasCustomPass = rawCustomPassword.length >= 8;
+    const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
     const defaultPassword = bcrypt.hashSync(rawPass, 12);
     const newUser = {
       id: newId,
       name: cleanName,
-      email: (u.email || "").trim() || void 0,
+      email: cleanEmail || void 0,
       role,
       phone: (u.phone || u["Phone Number"] || "").trim() || void 0,
       username: cleanUsername,
       password: defaultPassword,
-      rawPassword: rawPass,
-      mustChangePassword: false,
+      mustChangePassword: !hasCustomPass,
       createdAt: (/* @__PURE__ */ new Date()).toISOString(),
       bonusPoints: role === "student" ? 100 : void 0
     };
@@ -3665,26 +10853,97 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
       newUser.classId = classId;
       newUser.divisionId = divisionId;
       newUser.rollNo = rollNo;
-      if (u.parentId) newUser.parentId = u.parentId;
+      if (validatedParent) {
+        newUser.parentId = validatedParent.id;
+        validatedParent.childrenIds = Array.isArray(validatedParent.childrenIds) ? validatedParent.childrenIds : [];
+        if (!validatedParent.childrenIds.includes(newId)) {
+          validatedParent.childrenIds.push(newId);
+        }
+      }
     } else if (role === "parent") {
       newUser.childrenIds = Array.isArray(u.childrenIds) ? u.childrenIds : [];
     }
     users.push(newUser);
-    createdList.push(newUser);
+    createdList.push({ user: newUser, temporaryPassword: rawPass });
   });
   saveStateToDisk();
   res.status(201).json({
     message: `Processed bulk credentials: ${createdList.length} created, ${skippedDuplicates.length} skipped`,
     importedCount: createdList.length,
-    users: createdList.map((u) => ({
-      ...publicUser(u),
-      password: u.rawPassword,
-      rawPassword: u.rawPassword
+    users: createdList.map((entry) => ({
+      ...publicUser(entry.user),
+      temporaryPassword: entry.temporaryPassword
     })),
     skippedDuplicates
   });
 });
-app.put(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.put(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const current2 = await repos.userAuth.findById(id2);
+      if (!current2) {
+        return res.status(404).json({ error: "User credential not found" });
+      }
+      const { name: name2, phone: phone2, email: email2, password: password2, rollNo: rollNo2, employeeId: employeeId2, classId: classId2, divisionId: divisionId2, assignedSubjects: assignedSubjects2, parentId: parentId2, childrenIds: childrenIds2 } = req.body;
+      if (password2 !== void 0 && password2 !== null && String(password2).trim().length > 0) {
+        return res.status(400).json({ error: "Password cannot be modified via profile edit. Use the explicit password reset action." });
+      }
+      if (email2 !== void 0) {
+        const trimmedEmail = String(email2).trim();
+        if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+          return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+        }
+      }
+      const updated = await runtimeStorage.withTransaction(async (tx) => {
+        const u = await repos.userAuth.updateUser(
+          id2,
+          {
+            ...name2 !== void 0 ? { name: String(name2).trim() } : {},
+            ...phone2 !== void 0 ? { phone: String(phone2).trim() || void 0 } : {},
+            ...email2 !== void 0 ? { email: String(email2).trim() || void 0 } : {},
+            ...rollNo2 !== void 0 ? { rollNo: String(rollNo2).trim() || void 0 } : {},
+            ...employeeId2 !== void 0 ? { employeeId: String(employeeId2).trim() || void 0 } : {},
+            ...classId2 !== void 0 ? { classId: classId2 || void 0 } : {},
+            ...divisionId2 !== void 0 ? { divisionId: divisionId2 || void 0 } : {}
+          },
+          tx
+        );
+        if (current2.role === "teacher" && Array.isArray(assignedSubjects2)) {
+          await repos.userAuth.replaceTeacherAssignments(
+            id2,
+            assignedSubjects2.map((a) => ({
+              teacherId: id2,
+              classId: a.classId,
+              divisionId: a.divisionId || "all",
+              subjectId: a.subjectId
+            })),
+            tx
+          );
+        }
+        if (current2.role === "parent" && Array.isArray(childrenIds2)) {
+          await repos.userAuth.replaceParentChildren(id2, childrenIds2, tx);
+        }
+        if (current2.role === "student" && parentId2 !== void 0) {
+          const prevParents = await repos.userAuth.getLinkedParentIds(id2, tx);
+          for (const pp of prevParents) {
+            if (pp !== parentId2) await repos.userAuth.unlinkParentChild(pp, id2, tx);
+          }
+          if (parentId2 && String(parentId2).trim()) {
+            await repos.userAuth.linkParentChild(String(parentId2).trim(), id2, tx);
+          }
+        }
+        return u;
+      });
+      return res.json({
+        message: "User credential updated successfully",
+        user: updated ? await hydratePgUserForAuth(updated) : null
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const index = users.findIndex((u) => u.id === id);
   if (index === -1) {
@@ -3707,6 +10966,49 @@ app.put(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requ
     childrenIds,
     bonusPoints
   } = req.body;
+  if (password !== void 0 && password !== null && String(password).trim().length > 0) {
+    return res.status(400).json({
+      error: "Password cannot be modified via profile edit. Use the explicit password reset action."
+    });
+  }
+  if (role !== void 0) {
+    if (typeof role !== "string" || !ALLOWED_PORTAL_ROLES.includes(role)) {
+      return res.status(400).json({ error: "Invalid user role specified." });
+    }
+    if (current.role === "superadmin" && role !== "superadmin" && users.filter((u) => u.role === "superadmin").length <= 1) {
+      return res.status(400).json({ error: "Cannot change the role of the only remaining superadmin account" });
+    }
+  }
+  if (username !== void 0) {
+    const trimmedUsername = String(username).trim();
+    if (!trimmedUsername) {
+      return res.status(400).json({ error: "Username cannot be empty." });
+    }
+    if (isUsernameTaken(trimmedUsername, id)) {
+      return res.status(409).json({ error: `Username "${trimmedUsername}" is already taken.` });
+    }
+  }
+  if (email !== void 0) {
+    const trimmedEmail = String(email).trim();
+    if (trimmedEmail) {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(trimmedEmail)) {
+        return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+      }
+      if (isEmailTaken(trimmedEmail, id)) {
+        return res.status(409).json({ error: `Email "${trimmedEmail}" is already assigned to another account.` });
+      }
+    }
+  }
+  if (parentId !== void 0 && parentId !== null && String(parentId).trim().length > 0) {
+    const targetParent = users.find((u) => u.id === String(parentId).trim());
+    if (!targetParent) {
+      return res.status(404).json({ error: "Selected parent account was not found." });
+    }
+    if (targetParent.role !== "parent") {
+      return res.status(400).json({ error: "Selected user ID is not a parent account." });
+    }
+  }
   const updatedUser = {
     ...current,
     ...name !== void 0 && { name: name.trim() },
@@ -3719,16 +11021,11 @@ app.put(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requ
     ...classId !== void 0 && { classId },
     ...divisionId !== void 0 && { divisionId },
     ...assignedSubjects !== void 0 && { assignedSubjects },
-    ...parentId !== void 0 && { parentId },
+    ...parentId !== void 0 && { parentId: parentId ? String(parentId).trim() : void 0 },
     ...childrenIds !== void 0 && { childrenIds },
     ...bonusPoints !== void 0 && { bonusPoints: Number(bonusPoints) }
   };
-  if (password && typeof password === "string" && password.trim().length > 0) {
-    const cleanPwd = password.trim();
-    updatedUser.password = bcrypt.hashSync(cleanPwd, 12);
-    updatedUser.rawPassword = cleanPwd;
-    updatedUser.mustChangePassword = false;
-  }
+  delete updatedUser.rawPassword;
   delete updatedUser.avatarUrl;
   if (updatedUser.role === "student" && parentId !== void 0) {
     if (current.parentId && current.parentId !== parentId) {
@@ -3749,17 +11046,99 @@ app.put(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requ
   }
   users[index] = updatedUser;
   saveStateToDisk();
-  const activePassword = updatedUser.rawPassword || password && password.trim() || current.rawPassword || SEED_PASSWORDS[updatedUser.username] || getRoleDefaultPassword(updatedUser.role);
   return res.json({
     message: "User credential updated successfully",
-    user: {
-      ...publicUser(updatedUser),
-      password: activePassword,
-      rawPassword: activePassword
-    }
+    user: publicUser(updatedUser)
   });
 });
-app.delete(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requireRole("superadmin"), (req, res) => {
+app.post(["/api/admin/credentials/:id/reset-password", "/api/auth/users/:id/reset-password"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const target2 = await repos.userAuth.findById(id2);
+      if (!target2) {
+        return res.status(404).json({ error: "User credential not found" });
+      }
+      const { newPassword: newPassword2 } = req.body || {};
+      let clearPwd2;
+      if (newPassword2 !== void 0 && newPassword2 !== null && String(newPassword2).trim().length > 0) {
+        clearPwd2 = String(newPassword2).trim();
+        if (clearPwd2.length < 8) {
+          return res.status(400).json({ error: "New password must be at least 8 characters long." });
+        }
+      } else {
+        clearPwd2 = generateSecureTemporaryPassword();
+      }
+      await repos.userAuth.updatePasswordHash(id2, bcrypt.hashSync(clearPwd2, 12), true);
+      const updated = await repos.userAuth.findById(id2);
+      return res.json({
+        message: "User password reset successfully",
+        user: updated ? await hydratePgUserForAuth(updated) : null,
+        temporaryPassword: clearPwd2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { id } = req.params;
+  const index = users.findIndex((u) => u.id === id);
+  if (index === -1) {
+    return res.status(404).json({ error: "User credential not found" });
+  }
+  const { newPassword } = req.body || {};
+  let clearPwd;
+  if (newPassword !== void 0 && newPassword !== null && String(newPassword).trim().length > 0) {
+    clearPwd = String(newPassword).trim();
+    if (clearPwd.length < 8) {
+      return res.status(400).json({ error: "New password must be at least 8 characters long." });
+    }
+  } else {
+    clearPwd = generateSecureTemporaryPassword();
+  }
+  const target = users[index];
+  target.password = bcrypt.hashSync(clearPwd, 12);
+  delete target.rawPassword;
+  target.mustChangePassword = true;
+  target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
+  saveStateToDisk();
+  return res.json({
+    message: "User password reset successfully",
+    user: publicUser(target),
+    temporaryPassword: clearPwd
+  });
+});
+app.delete(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      if (id2 === req.user.id) {
+        return res.status(400).json({ error: "Cannot delete your own administrative account" });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const target = await repos.userAuth.findById(id2);
+      if (!target) {
+        return res.status(404).json({ error: "User not found" });
+      }
+      if (target.role === "superadmin") {
+        const admins = await repos.userAuth.listUsers({ role: "superadmin" }, { page: 1, limit: 10 });
+        if (admins.total <= 1) {
+          return res.status(400).json({ error: "Cannot delete the only remaining superadmin account" });
+        }
+      }
+      await repos.userAuth.deleteUser(id2, {
+        id: `del-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        deletedUserName: target.name,
+        role: target.role,
+        identifier: target.rollNo || target.employeeId || target.phone || target.username || target.email || target.id,
+        deletedBy: `${req.user.name} (${req.user.role})`,
+        reason: req.body?.reason || "Super Admin management action"
+      });
+      return res.json({ message: "User credential permanently deleted from the institution", deletedUserId: id2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const index = users.findIndex((u) => u.id === id);
   if (index === -1) {
@@ -3800,7 +11179,31 @@ app.delete(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, r
   users.splice(index, 1);
   return res.json({ message: "User credential permanently deleted from the institution", deletedUserId: id });
 });
-var handleGetClasses = (req, res) => {
+var handleGetClasses = async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const ac = runtimeStorage.getRepositories().academicStructure;
+      const [pgClasses, pgDivisions, pgSubjects, pgYears] = await Promise.all([
+        ac.listClasses(true),
+        ac.listDivisions(void 0, true),
+        ac.listSubjects(),
+        ac.listAcademicYears()
+      ]);
+      const csLists = await Promise.all(pgClasses.map((c) => ac.listClassSubjects(c.id)));
+      const pgClassSubjects = pgClasses.flatMap(
+        (c, idx) => csLists[idx].map((subjectId) => ({ classId: c.id, subjectId }))
+      );
+      return res.json({
+        classes: pgClasses,
+        divisions: pgDivisions,
+        subjects: pgSubjects,
+        classSubjects: pgClassSubjects,
+        academicYears: pgYears
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   res.json({ classes, divisions, subjects, classSubjects, academicYears });
 };
 app.get("/api/teacher/classes", handleGetClasses);
@@ -3809,7 +11212,7 @@ app.get("/api/classes", handleGetClasses);
 app.get("/api/classes/", handleGetClasses);
 app.get("/api/admin/classes", handleGetClasses);
 app.get("/api/admin/classes/", handleGetClasses);
-app.post("/api/admin/classes", requireAuth, requireRole("superadmin"), (req, res) => {
+app.post("/api/admin/classes", requireAuth, requireRole("superadmin"), async (req, res) => {
   const { name, level } = req.body;
   if (!name || typeof name !== "string" || !name.trim()) {
     return res.status(400).json({ error: "Class name is required" });
@@ -3818,6 +11221,19 @@ app.post("/api/admin/classes", requireAuth, requireRole("superadmin"), (req, res
   const parsedLevel = Number(level);
   if (isNaN(parsedLevel) || parsedLevel < 1 || parsedLevel > 12) {
     return res.status(400).json({ error: "Valid standard/grade level between 1 and 12 is required" });
+  }
+  if (isPostgresMode()) {
+    try {
+      const created = await runtimeStorage.getRepositories().academicStructure.createClass({
+        id: `cls-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        name: trimmedName,
+        level: parsedLevel,
+        archived: false
+      });
+      return res.status(201).json({ message: `Class "${trimmedName}" created successfully!`, class: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
   }
   const duplicate = classes.find(
     (c) => !c.archived && c.name.toLowerCase() === trimmedName.toLowerCase()
@@ -3834,7 +11250,31 @@ app.post("/api/admin/classes", requireAuth, requireRole("superadmin"), (req, res
   classes.push(newClass);
   res.status(201).json({ message: `Class "${trimmedName}" created successfully!`, class: newClass });
 });
-app.put("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), (req, res) => {
+app.put("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { name: name2, level: level2, archived: archived2 } = req.body;
+      const patch = {};
+      if (name2 !== void 0) {
+        const trimmed = String(name2).trim();
+        if (!trimmed) return res.status(400).json({ error: "Class name cannot be empty" });
+        patch.name = trimmed;
+      }
+      if (level2 !== void 0) {
+        const parsedLevel = Number(level2);
+        if (!isNaN(parsedLevel) && parsedLevel >= 1 && parsedLevel <= 12) {
+          patch.level = parsedLevel;
+        }
+      }
+      if (archived2 !== void 0) patch.archived = Boolean(archived2);
+      const updated = await runtimeStorage.getRepositories().academicStructure.updateClass(id2, patch);
+      if (!updated) return res.status(404).json({ error: "Class not found" });
+      return res.json({ message: "Class updated successfully", class: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { name, level, archived } = req.body;
   const c = classes.find((item) => item.id === id);
@@ -3857,7 +11297,40 @@ app.put("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), (req, 
   if (archived !== void 0) c.archived = Boolean(archived);
   res.json({ message: "Class updated successfully", class: c });
 });
-app.delete("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), (req, res) => {
+app.delete("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const targetClass2 = await repos.academicStructure.getClassById(id2);
+      if (!targetClass2) return res.status(404).json({ error: "Class not found" });
+      const [studentsRes, examsRes, subsRes, divsRes] = await Promise.all([
+        repos.userAuth.listUsers({ role: "student", classId: id2 }, { page: 1, limit: 1 }),
+        repos.exams.listExams({ classId: id2 }, { page: 1, limit: 1 }),
+        repos.attemptsAndSubmissions.listSubmissions({ classId: id2 }, { page: 1, limit: 1 }),
+        repos.academicStructure.listDivisions(id2, true)
+      ]);
+      const hasHistoricalData2 = studentsRes.total > 0 || examsRes.total > 0 || subsRes.total > 0 || divsRes.length > 0;
+      if (hasHistoricalData2) {
+        const archivedClass = await repos.academicStructure.updateClass(id2, { archived: true });
+        return res.json({
+          message: `Class "${targetClass2.name}" safely archived. Historical academic records remain preserved.`,
+          archived: true,
+          class: archivedClass,
+          dependencies: {
+            students: studentsRes.total,
+            exams: examsRes.total,
+            submissions: subsRes.total,
+            divisions: divsRes.length
+          }
+        });
+      }
+      await repos.academicStructure.deleteClass(id2);
+      return res.json({ message: `Class "${targetClass2.name}" removed completely.`, deletedId: id2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const classIndex = classes.findIndex((c) => c.id === id);
   if (classIndex === -1) return res.status(404).json({ error: "Class not found" });
@@ -3884,13 +11357,27 @@ app.delete("/api/admin/classes/:id", requireAuth, requireRole("superadmin"), (re
   classes.splice(classIndex, 1);
   res.json({ message: `Class "${targetClass.name}" removed completely.`, deletedId: id });
 });
-app.post("/api/admin/divisions", requireAuth, requireRole("superadmin"), (req, res) => {
+app.post("/api/admin/divisions", requireAuth, requireRole("superadmin"), async (req, res) => {
   const { classId, name, roomNumber } = req.body;
   if (!classId || typeof classId !== "string" || !classId.trim()) {
     return res.status(400).json({ error: "Target Class is required" });
   }
   if (!name || typeof name !== "string" || !name.trim()) {
     return res.status(400).json({ error: "Division name is required" });
+  }
+  if (isPostgresMode()) {
+    try {
+      const created = await runtimeStorage.getRepositories().academicStructure.createDivision({
+        id: `div-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        classId: classId.trim(),
+        name: name.trim(),
+        roomNumber: (roomNumber || "").trim() || null,
+        archived: false
+      });
+      return res.status(201).json({ message: `Division "${created.name}" added successfully!`, division: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
   }
   const targetClass = classes.find((c) => c.id === classId.trim() && !c.archived);
   if (!targetClass) {
@@ -3913,7 +11400,26 @@ app.post("/api/admin/divisions", requireAuth, requireRole("superadmin"), (req, r
   divisions.push(newDiv);
   res.status(201).json({ message: `Division "${trimmedName}" added to ${targetClass.name} successfully!`, division: newDiv });
 });
-app.put("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), (req, res) => {
+app.put("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { name: name2, roomNumber: roomNumber2, archived: archived2 } = req.body;
+      const patch = {};
+      if (name2 !== void 0) {
+        const trimmed = String(name2).trim();
+        if (!trimmed) return res.status(400).json({ error: "Division name cannot be empty" });
+        patch.name = trimmed;
+      }
+      if (roomNumber2 !== void 0) patch.roomNumber = String(roomNumber2).trim();
+      if (archived2 !== void 0) patch.archived = Boolean(archived2);
+      const updated = await runtimeStorage.getRepositories().academicStructure.updateDivision(id2, patch);
+      if (!updated) return res.status(404).json({ error: "Division not found" });
+      return res.json({ message: "Division updated successfully", division: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { name, roomNumber, archived } = req.body;
   const div = divisions.find((d) => d.id === id);
@@ -3931,7 +11437,32 @@ app.put("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), (req
   if (archived !== void 0) div.archived = Boolean(archived);
   res.json({ message: "Division updated successfully", division: div });
 });
-app.delete("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), (req, res) => {
+app.delete("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const targetDiv2 = await repos.academicStructure.getDivisionById(id2);
+      if (!targetDiv2) return res.status(404).json({ error: "Division not found" });
+      const [studentsRes, subsRes] = await Promise.all([
+        repos.userAuth.listUsers({ role: "student", divisionId: id2 }, { page: 1, limit: 1 }),
+        repos.attemptsAndSubmissions.listSubmissions({}, { page: 1, limit: 1e3 })
+      ]);
+      const depSubs = subsRes.items.filter((s) => s.divisionId === id2);
+      if (studentsRes.total > 0 || depSubs.length > 0) {
+        const archivedDiv = await repos.academicStructure.updateDivision(id2, { archived: true });
+        return res.json({
+          message: `Division "${targetDiv2.name}" safely archived. Historical records are preserved.`,
+          archived: true,
+          division: archivedDiv
+        });
+      }
+      await repos.academicStructure.deleteDivision(id2);
+      return res.json({ message: `Division "${targetDiv2.name}" removed completely.`, deletedId: id2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const divIndex = divisions.findIndex((d) => d.id === id);
   if (divIndex === -1) return res.status(404).json({ error: "Division not found" });
@@ -3950,7 +11481,7 @@ app.delete("/api/admin/divisions/:id", requireAuth, requireRole("superadmin"), (
   divisions.splice(divIndex, 1);
   res.json({ message: `Division "${targetDiv.name}" removed completely.`, deletedId: id });
 });
-app.post("/api/admin/subjects", requireAuth, requireRole("superadmin"), (req, res) => {
+app.post("/api/admin/subjects", requireAuth, requireRole("superadmin"), async (req, res) => {
   const { name, code, icon } = req.body;
   if (!name || typeof name !== "string" || !name.trim()) {
     return res.status(400).json({ error: "Subject name is required" });
@@ -3960,6 +11491,19 @@ app.post("/api/admin/subjects", requireAuth, requireRole("superadmin"), (req, re
   }
   const trimmedName = name.trim();
   const trimmedCode = code.trim().toUpperCase();
+  if (isPostgresMode()) {
+    try {
+      const created = await runtimeStorage.getRepositories().academicStructure.createSubject({
+        id: `sub-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        name: trimmedName,
+        code: trimmedCode,
+        icon: icon && typeof icon === "string" ? icon.trim() : "BookOpen"
+      });
+      return res.status(201).json({ message: `Subject "${trimmedName}" (${trimmedCode}) created successfully!`, subject: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const existingCode = subjects.find((s) => s.code.toUpperCase() === trimmedCode);
   if (existingCode) {
     return res.status(409).json({ error: `Subject code "${trimmedCode}" is already assigned to "${existingCode.name}".` });
@@ -3977,7 +11521,28 @@ app.post("/api/admin/subjects", requireAuth, requireRole("superadmin"), (req, re
   subjects.push(newSub);
   res.status(201).json({ message: `Subject "${trimmedName}" (${trimmedCode}) created successfully!`, subject: newSub });
 });
-app.delete("/api/admin/subjects/:id", requireAuth, requireRole("superadmin"), (req, res) => {
+app.delete("/api/admin/subjects/:id", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const targetSub2 = await repos.academicStructure.getSubjectById(id2);
+      if (!targetSub2) return res.status(404).json({ error: "Subject not found" });
+      const [examsRes, qbRes] = await Promise.all([
+        repos.exams.listExams({ subjectId: id2 }, { page: 1, limit: 1 }),
+        repos.questionBank.listQuestions({ subjectId: id2 }, { page: 1, limit: 1 })
+      ]);
+      if (examsRes.total > 0 || qbRes.total > 0) {
+        return res.status(400).json({
+          error: `Cannot delete Subject "${targetSub2.name}": It has active dependencies (${examsRes.total} exams, ${qbRes.total} questions).`
+        });
+      }
+      await repos.academicStructure.deleteSubject(id2);
+      return res.json({ message: `Subject "${targetSub2.name}" removed successfully.`, deletedId: id2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const subIndex = subjects.findIndex((s) => s.id === id);
   if (subIndex === -1) return res.status(404).json({ error: "Subject not found" });
@@ -3994,7 +11559,60 @@ app.delete("/api/admin/subjects/:id", requireAuth, requireRole("superadmin"), (r
   classSubjects = classSubjects.filter((cs) => cs.subjectId !== id);
   res.json({ message: `Subject "${targetSub.name}" removed successfully.`, deletedId: id });
 });
-app.post("/api/admin/teachers/assign", requireAuth, requireRole("superadmin"), (req, res) => {
+app.post("/api/admin/teachers/assign", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { teacherId: teacherId2, assignments: assignments2 } = req.body;
+      if (!teacherId2) return res.status(400).json({ error: "Teacher ID is required" });
+      const repos = runtimeStorage.getRepositories();
+      const teacher2 = await repos.userAuth.findById(teacherId2);
+      if (!teacher2 || teacher2.role !== "teacher") {
+        return res.status(404).json({ error: "Teacher not found or is not a faculty member" });
+      }
+      if (!Array.isArray(assignments2)) {
+        return res.status(400).json({ error: "Assignments must be provided as an array" });
+      }
+      const [pgClasses, pgDivisions, pgSubjects] = await Promise.all([
+        repos.academicStructure.listClasses(false),
+        repos.academicStructure.listDivisions(void 0, false),
+        repos.academicStructure.listSubjects()
+      ]);
+      const validatedAssignments2 = [];
+      const seenKeys2 = /* @__PURE__ */ new Set();
+      for (const item of assignments2) {
+        if (!item.classId || !item.divisionId || !item.subjectId) {
+          return res.status(400).json({ error: "Each assignment requires a valid class, division, and subject" });
+        }
+        const c = pgClasses.find((cls) => cls.id === item.classId && !cls.archived);
+        if (!c) return res.status(400).json({ error: `Invalid class specified in assignment (ID: ${item.classId})` });
+        if (item.divisionId !== "all") {
+          const d = pgDivisions.find((div) => div.id === item.divisionId && div.classId === item.classId && !div.archived);
+          if (!d) return res.status(400).json({ error: `Division does not exist or does not belong to ${c.name}` });
+        }
+        const s = pgSubjects.find((subj) => subj.id === item.subjectId);
+        if (!s) return res.status(400).json({ error: `Invalid subject specified in assignment (ID: ${item.subjectId})` });
+        const key = `${item.classId}|${item.divisionId}|${item.subjectId}`;
+        if (!seenKeys2.has(key)) {
+          seenKeys2.add(key);
+          validatedAssignments2.push({
+            teacherId: teacherId2,
+            classId: item.classId,
+            divisionId: item.divisionId,
+            subjectId: item.subjectId
+          });
+        }
+      }
+      await repos.userAuth.replaceTeacherAssignments(teacherId2, validatedAssignments2);
+      const hydrated = await hydratePgUserForAuth(teacher2);
+      return res.json({
+        message: `Teacher assignments updated for ${teacher2.name} (${validatedAssignments2.length} active allocation(s)).`,
+        teacher: hydrated,
+        assignmentsCount: validatedAssignments2.length
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { teacherId, assignments } = req.body;
   if (!teacherId) return res.status(400).json({ error: "Teacher ID is required" });
   const teacher = users.find((u) => u.id === teacherId && u.role === "teacher");
@@ -4037,16 +11655,49 @@ app.post("/api/admin/teachers/assign", requireAuth, requireRole("superadmin"), (
     assignmentsCount: validatedAssignments.length
   });
 });
-app.get("/api/admin/stats", requireAuth, requireRole("superadmin"), (req, res) => {
+app.get("/api/admin/stats", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const [studentsRes, teachersRes, parentsRes, pgClasses, examsRes, subsRes] = await Promise.all([
+        repos.userAuth.listUsers({ role: "student" }, { page: 1, limit: 1 }),
+        repos.userAuth.listUsers({ role: "teacher" }, { page: 1, limit: 1 }),
+        repos.userAuth.listUsers({ role: "parent" }, { page: 1, limit: 1 }),
+        repos.academicStructure.listClasses(true),
+        repos.exams.listExams({}, { page: 1, limit: 1e3 }),
+        repos.attemptsAndSubmissions.listSubmissions({}, { page: 1, limit: 5e3 })
+      ]);
+      const now2 = /* @__PURE__ */ new Date();
+      const activeExams2 = examsRes.items.filter((e) => e.status === "published" && new Date(e.endTime) > now2).length;
+      const activeSubs2 = subsRes.items.filter((s) => !s.rescheduled && !s.deleted);
+      const totalSubmissions2 = activeSubs2.length;
+      const avgPassRate2 = totalSubmissions2 > 0 ? Math.round(activeSubs2.filter((s) => s.passed).length / totalSubmissions2 * 100) : 100;
+      const flaggedCheatersCount2 = activeSubs2.filter((s) => s.cheatingFlagged).length;
+      return res.json({
+        totalStudents: studentsRes.total,
+        totalTeachers: teachersRes.total,
+        totalParents: parentsRes.total,
+        totalClasses: pgClasses.length,
+        totalExams: examsRes.total,
+        activeExams: activeExams2,
+        totalSubmissions: totalSubmissions2,
+        avgPassRate: avgPassRate2,
+        flaggedCheatersCount: flaggedCheatersCount2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const totalStudents = users.filter((u) => u.role === "student").length;
   const totalTeachers = users.filter((u) => u.role === "teacher").length;
   const totalParents = users.filter((u) => u.role === "parent").length;
   const totalClasses = classes.length;
   const totalExams = exams.length;
   const activeExams = exams.filter((e) => e.status === "published" && new Date(e.endTime) > /* @__PURE__ */ new Date()).length;
-  const totalSubmissions = submissions.length;
-  const avgPassRate = totalSubmissions > 0 ? Math.round(submissions.filter((s) => s.passed).length / totalSubmissions * 100) : 100;
-  const flaggedCheatersCount = submissions.filter((s) => s.cheatingFlagged).length;
+  const activeSubs = getActiveSubmissions();
+  const totalSubmissions = activeSubs.length;
+  const avgPassRate = totalSubmissions > 0 ? Math.round(activeSubs.filter((s) => s.passed).length / totalSubmissions * 100) : 100;
+  const flaggedCheatersCount = activeSubs.filter((s) => s.cheatingFlagged).length;
   res.json({
     totalStudents,
     totalTeachers,
@@ -4059,7 +11710,24 @@ app.get("/api/admin/stats", requireAuth, requireRole("superadmin"), (req, res) =
     flaggedCheatersCount
   });
 });
-app.get("/api/teacher/exams", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.get("/api/teacher/exams", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const filters = {};
+      if (req.user.role === "teacher") filters.teacherId = req.user.id;
+      const page = Number(req.query.page || 1) || 1;
+      const limit = Number(req.query.limit || 50) || 50;
+      const result = await runtimeStorage.getRepositories().exams.listExams(filters, { page, limit });
+      const hydratedExams = await hydratePgExams(result.items);
+      return res.json({
+        exams: hydratedExams,
+        pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages },
+        total: result.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   let list = exams;
   if (req.user.role === "teacher") {
     list = exams.filter((e) => e.teacherId === req.user.id);
@@ -4067,7 +11735,7 @@ app.get("/api/teacher/exams", requireAuth, requireRole("teacher", "superadmin"),
   const { items, pagination } = paginateArray(list, req);
   res.json({ exams: items, pagination, total: pagination.total });
 });
-app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const {
     title,
     description,
@@ -4083,50 +11751,170 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
     passingScore,
     questions
   } = req.body;
-  const classId = (rawClassId || targetClassId || (classes.length > 0 ? classes[0].id : "cls-10")).toString().trim();
-  const subjectId = (req.body.subjectId || (subjects.length > 0 ? subjects[0].id : "sub-phy")).toString().trim();
-  const examTitle = (title || "AI Generated Assessment").toString().trim();
-  const divisionId = rawDivId || targetDivisionId || "all";
-  if (!examTitle || !subjectId || !classId) {
-    return res.status(400).json({ error: "Missing required exam details (title, subjectId, and classId are required)" });
+  if (questions !== void 0 && !Array.isArray(questions)) {
+    return res.status(400).json({ error: "questions must be an array." });
   }
-  if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, classId)) {
-    return res.status(403).json({ error: "You are only authorized to create exams for classes assigned to your faculty profile." });
+  const resolvedClassId = rawClassId !== void 0 ? rawClassId : targetClassId;
+  const resolvedDivisionId = rawDivId !== void 0 ? rawDivId : targetDivisionId;
+  if (isPostgresMode()) {
+    try {
+      const examId = `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const startIso = startTime || (/* @__PURE__ */ new Date()).toISOString();
+      const dur = Number(durationMinutes ?? 30);
+      const endIso = endTime || new Date(Date.now() + Math.max((Number.isFinite(dur) ? dur : 30) + 120, 120) * 60 * 1e3).toISOString();
+      const rawDiv = resolvedDivisionId !== void 0 && resolvedDivisionId !== null ? String(resolvedDivisionId).trim() : "all";
+      const isAll = !rawDiv || rawDiv.toLowerCase() === "all";
+      const qList = Array.isArray(questions) ? questions.map((q, idx) => ({
+        ...q,
+        id: q.id || `eq-${Date.now()}-${idx}`,
+        examId,
+        position: q.position !== void 0 ? q.position : idx
+      })) : [];
+      const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
+      const created = await runtimeStorage.getRepositories().exams.createExamWithQuestions(
+        {
+          id: examId,
+          title,
+          description: description || "",
+          subjectId: rawSubjectId,
+          classId: resolvedClassId,
+          divisionId: isAll ? null : rawDiv,
+          isAllDivisions: isAll,
+          teacherId: req.user.id,
+          status: status || "draft",
+          startTime: startIso,
+          endTime: endIso,
+          durationMinutes: dur,
+          passingScore: passingScore !== void 0 ? Number(passingScore) : 40,
+          totalMarks: 0,
+          questions: qList,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        actor
+      );
+      return res.status(201).json({ message: "Exam created successfully", exam: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
   }
-  const subj = subjects.find((s) => s.id === subjectId);
-  const cls = classes.find((c) => c.id === classId);
-  const div = divisions.find((d) => d.id === divisionId);
-  const questionList = questions || [];
-  const totalMarks = questionList.reduce((sum, q) => sum + (Number(q.points || q.marks) || 10), 0);
+  const validated = validateAndNormalizeExamConfig({
+    title,
+    classId: resolvedClassId,
+    divisionId: resolvedDivisionId,
+    subjectId: rawSubjectId,
+    startTime,
+    endTime,
+    durationMinutes,
+    passingScore,
+    status,
+    user: req.user,
+    defaultDuration: 30
+  });
+  if (!("ok" in validated)) {
+    return res.status(validated.errorStatus).json({ error: validated.error });
+  }
+  const normalizedQ = normalizeAndValidateExamQuestionsList(questions || [], 10);
+  if (!("ok" in normalizedQ && normalizedQ.ok)) {
+    return res.status(400).json({ error: normalizedQ.error });
+  }
+  const questionList = normalizedQ.questions;
+  const totalMarks = computeQuestionsTotalMarks(questionList, 10);
   const newExam = {
-    id: `exam-${Date.now()}`,
-    title: examTitle,
+    id: `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    title: validated.examTitle,
     description: description || "",
-    subjectId,
-    subjectName: subj?.name || "General Subject",
-    classId,
-    targetClassId: classId,
-    className: cls?.name || "Standard 10",
-    divisionId,
-    targetDivisionId: divisionId,
-    divisionName: div?.name || (divisionId === "all" ? "All Divisions" : "Division A"),
+    subjectId: validated.subjectId,
+    subjectName: validated.subj.name || "General Subject",
+    classId: validated.classId,
+    targetClassId: validated.classId,
+    className: validated.cls.name || "Standard 10",
+    divisionId: validated.divisionId,
+    targetDivisionId: validated.divisionId,
+    divisionName: validated.div?.name || (validated.divisionId === "all" ? "All Divisions" : "Division A"),
     teacherId: req.user.id,
     teacherName: req.user.name,
-    status: status || "draft",
-    startTime: startTime || (/* @__PURE__ */ new Date()).toISOString(),
-    endTime: endTime || new Date(Date.now() + 2 * 60 * 60 * 1e3).toISOString(),
-    durationMinutes: Number(durationMinutes) || 30,
-    passingScore: Number(passingScore) || 40,
-    totalMarks: totalMarks || 10,
+    status: validated.status,
+    startTime: validated.startTime,
+    endTime: validated.endTime,
+    durationMinutes: validated.durationMinutes,
+    passingScore: validated.passingScore,
+    totalMarks,
     questionCount: questionList.length,
     questions: questionList,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   exams.unshift(newExam);
+  if (newExam.status === "published") {
+    notifyExamLifecycleEvent(newExam, "published");
+  }
   saveStateToDisk();
   res.status(201).json({ message: "Exam created successfully", exam: newExam });
 });
-app.put("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.put("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const current2 = await repos.exams.findById(id2);
+      if (!current2) return res.status(404).json({ error: "Exam not found" });
+      if (req.user.role === "teacher" && current2.teacherId !== req.user.id) {
+        return res.status(403).json({ error: "You can only modify exams authored by you." });
+      }
+      if (req.body.id !== void 0 && req.body.id !== current2.id || req.user.role === "teacher" && req.body.teacherId !== void 0 && req.body.teacherId !== current2.teacherId) {
+        return res.status(403).json({ error: "Exam identifier and authorship fields cannot be reassigned." });
+      }
+      if (req.body.questions !== void 0 && !Array.isArray(req.body.questions)) {
+        return res.status(400).json({ error: "questions must be an array." });
+      }
+      const nextClassId2 = req.body.classId !== void 0 ? req.body.classId : req.body.targetClassId !== void 0 ? req.body.targetClassId : current2.classId;
+      const nextDivId = req.body.divisionId !== void 0 ? req.body.divisionId : req.body.targetDivisionId !== void 0 ? req.body.targetDivisionId : current2.isAllDivisions ? "all" : current2.divisionId || "all";
+      const nextSubjectId2 = req.body.subjectId !== void 0 ? req.body.subjectId : current2.subjectId;
+      const nextTitle2 = req.body.title !== void 0 ? String(req.body.title).trim() : current2.title;
+      const nextStatus2 = req.body.status !== void 0 ? req.body.status : current2.status;
+      const nextStart2 = req.body.startTime !== void 0 ? req.body.startTime : current2.startTime;
+      const nextEnd2 = req.body.endTime !== void 0 ? req.body.endTime : current2.endTime;
+      const nextDuration2 = Number(req.body.durationMinutes !== void 0 ? req.body.durationMinutes : current2.durationMinutes) || 30;
+      const nextPassing2 = Number(req.body.passingScore !== void 0 ? req.body.passingScore : current2.passingScore);
+      if (!nextTitle2) return res.status(400).json({ error: "Exam title is required." });
+      if (new Date(nextEnd2) <= new Date(nextStart2)) {
+        return res.status(400).json({ error: "End time must be after start time." });
+      }
+      if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, nextClassId2)) {
+        return res.status(403).json({ error: "You are not authorized to assign exams to this class." });
+      }
+      const normalizedQ2 = Array.isArray(req.body.questions) ? normalizeAndValidateExamQuestionsList(req.body.questions, 10) : { ok: true, questions: current2.questions };
+      if (!("ok" in normalizedQ2 && normalizedQ2.ok)) {
+        return res.status(400).json({ error: normalizedQ2.error });
+      }
+      const totalMarks2 = computeQuestionsTotalMarks(normalizedQ2.questions, 10);
+      const updated = await repos.exams.updateExamWithQuestions(
+        id2,
+        {
+          ...current2,
+          title: nextTitle2,
+          description: req.body.description !== void 0 ? String(req.body.description) : current2.description,
+          classId: nextClassId2,
+          divisionId: nextDivId === "all" ? null : nextDivId,
+          isAllDivisions: nextDivId === "all",
+          subjectId: nextSubjectId2,
+          status: nextStatus2,
+          startTime: new Date(nextStart2).toISOString(),
+          endTime: new Date(nextEnd2).toISOString(),
+          durationMinutes: nextDuration2,
+          passingScore: Number.isFinite(nextPassing2) ? nextPassing2 : 40,
+          totalMarks: totalMarks2,
+          questions: normalizedQ2.questions
+        },
+        Array.isArray(req.body.questions),
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      return res.json({ message: "Exam updated successfully", exam: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const index = exams.findIndex((e) => e.id === id);
   if (index === -1) return res.status(404).json({ error: "Exam not found" });
@@ -4134,26 +11922,128 @@ app.put("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "superadmi
   if (req.user.role === "teacher" && current.teacherId !== req.user.id) {
     return res.status(403).json({ error: "You can only modify exams authored by you." });
   }
-  const updatedQuestions = req.body.questions || current.questions;
-  const totalMarks = updatedQuestions.reduce((sum, q) => sum + (Number(q.points) || 10), 0);
+  if (req.body.id !== void 0 && req.body.id !== current.id || req.user.role === "teacher" && req.body.teacherId !== void 0 && req.body.teacherId !== current.teacherId) {
+    return res.status(403).json({ error: "Exam identifier and authorship fields cannot be reassigned." });
+  }
+  if (req.body.questions !== void 0 && !Array.isArray(req.body.questions)) {
+    return res.status(400).json({ error: "questions must be an array." });
+  }
+  const nextClassId = req.body.classId !== void 0 ? req.body.classId : req.body.targetClassId !== void 0 ? req.body.targetClassId : current.classId || current.targetClassId;
+  const nextDivisionId = req.body.divisionId !== void 0 ? req.body.divisionId : req.body.targetDivisionId !== void 0 ? req.body.targetDivisionId : current.divisionId || current.targetDivisionId || "all";
+  const nextSubjectId = req.body.subjectId !== void 0 ? req.body.subjectId : current.subjectId;
+  const nextTitle = req.body.title !== void 0 ? req.body.title : current.title;
+  const nextStatus = req.body.status !== void 0 ? req.body.status : current.status;
+  const nextStart = req.body.startTime !== void 0 ? req.body.startTime : current.startTime;
+  const nextEnd = req.body.endTime !== void 0 ? req.body.endTime : current.endTime;
+  const nextDuration = req.body.durationMinutes !== void 0 ? req.body.durationMinutes : current.durationMinutes;
+  const nextPassing = req.body.passingScore !== void 0 ? req.body.passingScore : current.passingScore;
+  const validated = validateAndNormalizeExamConfig({
+    title: nextTitle,
+    classId: nextClassId,
+    divisionId: nextDivisionId,
+    subjectId: nextSubjectId,
+    startTime: nextStart,
+    endTime: nextEnd,
+    durationMinutes: nextDuration,
+    passingScore: nextPassing,
+    status: nextStatus,
+    user: req.user,
+    defaultDuration: 30
+  });
+  if (!("ok" in validated)) {
+    return res.status(validated.errorStatus).json({ error: validated.error });
+  }
+  const normalizedQ = Array.isArray(req.body.questions) ? normalizeAndValidateExamQuestionsList(req.body.questions, 10) : { ok: true, questions: Array.isArray(current.questions) ? current.questions.map((q) => ({ ...q, points: getQuestionPoints(q, 10), marks: getQuestionPoints(q, 10) })) : [] };
+  if (!("ok" in normalizedQ && normalizedQ.ok)) {
+    return res.status(400).json({ error: normalizedQ.error });
+  }
+  const updatedQuestions = normalizedQ.questions;
+  const totalMarks = computeQuestionsTotalMarks(updatedQuestions, 10);
   const updatedExam = {
     ...current,
-    ...req.body,
+    title: validated.examTitle,
+    ...req.body.description !== void 0 && { description: String(req.body.description) },
+    subjectId: validated.subjectId,
+    subjectName: validated.subj.name || current.subjectName,
+    classId: validated.classId,
+    targetClassId: validated.classId,
+    className: validated.cls.name || current.className,
+    divisionId: validated.divisionId,
+    targetDivisionId: validated.divisionId,
+    divisionName: validated.div?.name || (validated.divisionId === "all" ? "All Divisions" : current.divisionName),
+    status: validated.status,
+    startTime: validated.startTime,
+    endTime: validated.endTime,
+    durationMinutes: validated.durationMinutes,
+    passingScore: validated.passingScore,
     questions: updatedQuestions,
     questionCount: updatedQuestions.length,
-    totalMarks
+    totalMarks,
+    // Protected fields are immutable
+    id: current.id,
+    teacherId: current.teacherId,
+    teacherName: current.teacherName,
+    createdAt: current.createdAt
   };
   exams[index] = updatedExam;
+  const wasPublished = current.status === "published";
+  const isNowPublished = updatedExam.status === "published";
+  const scheduleChanged = current.startTime !== updatedExam.startTime || current.endTime !== updatedExam.endTime || Number(current.durationMinutes) !== Number(updatedExam.durationMinutes);
+  if (updatedExam.status === "cancelled" && current.status !== "cancelled") {
+    notifyExamLifecycleEvent(updatedExam, "cancelled");
+  } else if (!wasPublished && isNowPublished) {
+    notifyExamLifecycleEvent(updatedExam, "published");
+  } else if (isNowPublished && scheduleChanged) {
+    notifyExamLifecycleEvent(updatedExam, "schedule_changed");
+  }
   saveStateToDisk();
   res.json({ message: "Exam updated successfully", exam: updatedExam });
 });
-app.delete("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const { id } = req.params;
+  if (isPostgresMode()) {
+    try {
+      const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
+      const deleted = await runtimeStorage.getRepositories().exams.deleteExam(id, void 0, actor);
+      if (!deleted) return res.status(404).json({ error: "Exam not found" });
+      return res.json({ message: "Exam, active attempts/submissions, and linked storage assets cleaned up" });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const exam = exams.find((e) => e.id === id);
   if (!exam) return res.status(404).json({ error: "Exam not found" });
-  if (req.user.role === "teacher" && exam.teacherId !== req.user.id) {
-    return res.status(403).json({ error: "You can only delete exams authored by you." });
+  const examClassId = exam.classId || exam.targetClassId || "";
+  if (req.user.role === "teacher") {
+    if (exam.teacherId !== req.user.id || !canTeacherAccessClass(req.user, examClassId)) {
+      return res.status(403).json({ error: "You can only delete exams authored by you within your assigned classes." });
+    }
   }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const relatedSubmissions = submissions.filter((s) => s.examId === id);
+  relatedSubmissions.forEach((subm) => {
+    reverseSubmissionBonusPointsOnce(subm);
+    if (!subm.deletedAuditRecorded) {
+      subm.deletedAuditRecorded = true;
+      submissionAudits.unshift({
+        ...subm,
+        deleted: true,
+        deletedAt: nowIso,
+        deletedBy: req.user.id,
+        archivedReason: "exam_deleted",
+        bonusPointsReversed: true
+      });
+    }
+  });
+  submissions = submissions.filter((s) => s.examId !== id);
+  examAttempts = examAttempts.filter((a) => a.examId !== id);
+  cheatingAudits.forEach((c) => {
+    if (c && c.examId === id && !c.superseded) {
+      c.superseded = true;
+      c.examDeleted = true;
+      c.supersededAt = nowIso;
+    }
+  });
   if (exam.questions && Array.isArray(exam.questions)) {
     exam.questions.forEach((q) => {
       if (q.imageUrl) {
@@ -4161,25 +12051,72 @@ app.delete("/api/teacher/exams/:id", requireAuth, requireRole("teacher", "supera
       }
     });
   }
+  if (exam.status === "published") {
+    notifyExamLifecycleEvent(exam, "deleted");
+  }
   exams = exams.filter((e) => e.id !== id);
   saveStateToDisk();
-  res.json({ message: "Exam and linked storage assets permanently deleted" });
+  res.json({ message: "Exam, active attempts/submissions, and linked storage assets cleaned up" });
 });
-app.post("/api/teacher/exams/:id/publish", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/teacher/exams/:id/publish", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const { id } = req.params;
+  if (isPostgresMode()) {
+    try {
+      const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
+      const updated = await runtimeStorage.getRepositories().exams.updateExamStatus(id, "published", void 0, actor);
+      if (!updated) return res.status(404).json({ error: "Exam not found" });
+      return res.json({ message: "Exam published to students", exam: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const exam = exams.find((e) => e.id === id);
   if (!exam) return res.status(404).json({ error: "Exam not found" });
   if (req.user.role === "teacher" && exam.teacherId !== req.user.id) {
     return res.status(403).json({ error: "You can only publish exams authored by you." });
   }
+  const wasAlreadyPublished = exam.status === "published";
   exam.status = "published";
+  if (!wasAlreadyPublished) {
+    notifyExamLifecycleEvent(exam, "published");
+  }
   saveStateToDisk();
   res.json({ message: "Exam published to students", exam });
 });
-app.get("/api/teacher/question-bank", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
-  const { classId, chapterName, subjectId } = req.query;
+app.get("/api/teacher/question-bank", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  const { classId, chapterName, subjectId, type } = req.query;
+  if (isPostgresMode()) {
+    try {
+      if (classId && req.user.role === "teacher" && !canTeacherAccessClass(req.user, String(classId))) {
+        return res.status(403).json({ error: "You are not authorized to access questions for this class." });
+      }
+      const result = await runtimeStorage.getRepositories().questionBank.listQuestions(
+        {
+          classId: classId ? String(classId) : void 0,
+          chapterName: chapterName ? String(chapterName) : void 0,
+          subjectId: subjectId ? String(subjectId) : void 0,
+          teacherId: req.user.role === "teacher" ? req.user.id : void 0,
+          type: type ? String(type) : void 0
+        },
+        { page: Number(req.query.page || 1) || 1, limit: Number(req.query.limit || 50) || 50 }
+      );
+      return res.json({
+        questions: result.items,
+        pagination: { page: result.page, limit: result.limit, total: result.total, totalPages: result.totalPages },
+        total: result.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   let list = questionBank;
+  if (req.user.role === "teacher") {
+    list = list.filter((q) => canTeacherAccessClass(req.user, q.classId) && (!q.teacherId || q.teacherId === req.user.id));
+  }
   if (classId) {
+    if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, String(classId))) {
+      return res.status(403).json({ error: "You are not authorized to access questions for this class." });
+    }
     list = list.filter((q) => q.classId === classId);
   }
   if (chapterName) {
@@ -4191,49 +12128,355 @@ app.get("/api/teacher/question-bank", requireAuth, requireRole("teacher", "super
   const { items, pagination } = paginateArray(list, req);
   res.json({ questions: items, pagination, total: pagination.total });
 });
-app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
-  const { text, type, options, correctAnswer, explanation, points, imageUrl, subjectId, classId, chapterName } = req.body;
-  if (!text || !options || correctAnswer === void 0) {
-    return res.status(400).json({ error: "Question text, options, and correct answer configuration are required" });
+app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  const { text, type, options, correctAnswer, explanation, points, marks, tolerance, imageUrl, subjectId, classId, chapterName } = req.body;
+  const targetClassId = (classId || "cls-10").toString().trim();
+  const teacherDefaultSubject = req.user.role === "teacher" && Array.isArray(req.user.assignedSubjects) ? req.user.assignedSubjects.find((as) => as.classId === targetClassId)?.subjectId : void 0;
+  const targetSubjectId = (subjectId || teacherDefaultSubject || "sub-phy").toString().trim();
+  if (isPostgresMode()) {
+    try {
+      const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
+      const created = await runtimeStorage.getRepositories().questionBank.createQuestion(
+        {
+          id: `qb-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+          text,
+          type,
+          options,
+          correctAnswer,
+          explanation,
+          points: points !== void 0 ? points : marks,
+          tolerance,
+          imageUrl,
+          subjectId: targetSubjectId,
+          classId: targetClassId,
+          chapterName: typeof chapterName === "string" && chapterName.trim() ? chapterName.trim() : "General Chapter",
+          difficulty: "medium",
+          teacherId: req.user.id,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        actor
+      );
+      return res.status(201).json({ message: "Question saved to centralized bank", question: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const cls = classes.find((c) => c.id === targetClassId && !c.archived);
+  if (!cls) {
+    return res.status(400).json({ error: `Invalid or nonexistent class "${targetClassId}".` });
+  }
+  const subj = subjects.find((s) => s.id === targetSubjectId);
+  if (!subj) {
+    return res.status(400).json({ error: `Invalid or nonexistent subject "${targetSubjectId}".` });
+  }
+  const classSubjMappings = (classSubjects || []).filter((cs) => cs.classId === targetClassId);
+  if (classSubjMappings.length > 0 && !classSubjMappings.some((cs) => cs.subjectId === targetSubjectId)) {
+    return res.status(400).json({ error: `Subject "${targetSubjectId}" is not offered for class "${cls.name}".` });
+  }
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, targetClassId)) {
+      return res.status(403).json({ error: "You are only authorized to create questions for classes assigned to your faculty profile." });
+    }
+    if (!canTeacherAccessSubject(req.user, targetClassId, targetSubjectId)) {
+      return res.status(403).json({ error: "You are not authorized to create questions for subjects outside your faculty profile." });
+    }
+  }
+  const normalizedRes = validateAndNormalizeQuestionInput(
+    { text, type, options, correctAnswer, explanation, points, marks, tolerance, imageUrl },
+    { defaultPoints: 10 }
+  );
+  if ("error" in normalizedRes) {
+    return res.status(400).json({ error: normalizedRes.error });
   }
   const newQ = {
-    id: `qb-${Date.now()}`,
-    text,
-    type: type || "single",
-    options,
-    correctAnswer,
-    explanation: explanation || "",
-    points: Number(points) || 10,
-    imageUrl: imageUrl || "",
-    subjectId: subjectId || "sub-phy",
-    classId: classId || "cls-10",
-    chapterName: chapterName || "General Chapter",
-    inQuestionBank: true
+    ...normalizedRes.question,
+    id: `qb-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+    subjectId: targetSubjectId,
+    classId: targetClassId,
+    chapterName: typeof chapterName === "string" && chapterName.trim() ? chapterName.trim() : "General Chapter",
+    teacherId: req.user.id,
+    inQuestionBank: true,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
   };
   questionBank.unshift(newQ);
   saveStateToDisk();
   res.status(201).json({ message: "Question saved to centralized bank", question: newQ });
 });
-app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.put("/api/teacher/question-bank/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const current2 = await repos.questionBank.findById(id2);
+      if (!current2) {
+        return res.status(404).json({ error: "Question not found in repository" });
+      }
+      if (req.body.id !== void 0 && req.body.id !== current2.id || req.body.teacherId !== void 0 && req.body.teacherId !== current2.teacherId) {
+        return res.status(403).json({ error: "Question identifier and authorship fields cannot be reassigned." });
+      }
+      if (req.user.role === "teacher") {
+        if (!canTeacherAccessClass(req.user, current2.classId) || current2.teacherId && current2.teacherId !== req.user.id) {
+          return res.status(403).json({ error: "Unauthorized: you can only edit your own questions within your assigned classes." });
+        }
+      }
+      const nextClassId2 = req.body.classId !== void 0 ? String(req.body.classId).trim() : current2.classId;
+      const nextSubjectId2 = req.body.subjectId !== void 0 ? String(req.body.subjectId).trim() : current2.subjectId;
+      if (req.user.role === "teacher") {
+        if (!canTeacherAccessClass(req.user, nextClassId2) || !canTeacherAccessSubject(req.user, nextClassId2, nextSubjectId2)) {
+          return res.status(403).json({ error: "You are not authorized to assign questions to classes or subjects outside your faculty profile." });
+        }
+      }
+      const candidateInput2 = {
+        text: req.body.text !== void 0 ? req.body.text : current2.text,
+        type: req.body.type !== void 0 ? req.body.type : current2.type,
+        options: req.body.options !== void 0 ? req.body.options : current2.options,
+        correctAnswer: req.body.correctAnswer !== void 0 ? req.body.correctAnswer : current2.correctAnswer,
+        explanation: req.body.explanation !== void 0 ? req.body.explanation : current2.explanation,
+        points: req.body.points !== void 0 ? req.body.points : req.body.marks !== void 0 ? req.body.marks : current2.points,
+        marks: req.body.marks !== void 0 ? req.body.marks : current2.points,
+        tolerance: req.body.tolerance !== void 0 ? req.body.tolerance : current2.tolerance,
+        imageUrl: req.body.imageUrl !== void 0 ? req.body.imageUrl : current2.imageUrl
+      };
+      const normalizedRes2 = validateAndNormalizeQuestionInput(candidateInput2, { defaultPoints: 10 });
+      if ("error" in normalizedRes2) {
+        return res.status(400).json({ error: normalizedRes2.error });
+      }
+      const nextChapterName2 = req.body.chapterName !== void 0 ? typeof req.body.chapterName === "string" && req.body.chapterName.trim() ? req.body.chapterName.trim() : "General Chapter" : current2.chapterName;
+      const updated = await repos.questionBank.updateQuestion(
+        id2,
+        {
+          ...normalizedRes2.question,
+          classId: nextClassId2,
+          subjectId: nextSubjectId2,
+          chapterName: nextChapterName2
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      return res.json({ message: "Question updated in centralized repository", question: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { id } = req.params;
+  const idx = questionBank.findIndex((q) => q.id === id);
+  if (idx === -1) {
+    return res.status(404).json({ error: "Question not found in repository" });
+  }
+  const current = questionBank[idx];
+  if (req.body.id !== void 0 && req.body.id !== current.id || req.body.teacherId !== void 0 && req.body.teacherId !== current.teacherId) {
+    return res.status(403).json({ error: "Question identifier and authorship fields cannot be reassigned." });
+  }
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, current.classId) || current.teacherId && current.teacherId !== req.user.id) {
+      return res.status(403).json({ error: "Unauthorized: you can only edit your own questions within your assigned classes." });
+    }
+  }
+  const nextClassId = req.body.classId !== void 0 ? String(req.body.classId).trim() : String(current.classId || "").trim();
+  const nextSubjectId = req.body.subjectId !== void 0 ? String(req.body.subjectId).trim() : String(current.subjectId || "").trim();
+  const cls = classes.find((c) => c.id === nextClassId && !c.archived);
+  if (!cls) {
+    return res.status(400).json({ error: `Invalid or nonexistent class "${nextClassId}".` });
+  }
+  const subj = subjects.find((s) => s.id === nextSubjectId);
+  if (!subj) {
+    return res.status(400).json({ error: `Invalid or nonexistent subject "${nextSubjectId}".` });
+  }
+  const classSubjMappings = (classSubjects || []).filter((cs) => cs.classId === nextClassId);
+  if (classSubjMappings.length > 0 && !classSubjMappings.some((cs) => cs.subjectId === nextSubjectId)) {
+    return res.status(400).json({ error: `Subject "${nextSubjectId}" is not offered for class "${cls.name}".` });
+  }
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, nextClassId) || !canTeacherAccessSubject(req.user, nextClassId, nextSubjectId)) {
+      return res.status(403).json({ error: "You are not authorized to assign questions to classes or subjects outside your faculty profile." });
+    }
+  }
+  const candidateInput = {
+    text: req.body.text !== void 0 ? req.body.text : current.text,
+    type: req.body.type !== void 0 ? req.body.type : current.type,
+    options: req.body.options !== void 0 ? req.body.options : current.options,
+    correctAnswer: req.body.correctAnswer !== void 0 ? req.body.correctAnswer : current.correctAnswer,
+    explanation: req.body.explanation !== void 0 ? req.body.explanation : current.explanation,
+    points: req.body.points !== void 0 ? req.body.points : req.body.marks !== void 0 ? req.body.marks : current.points,
+    marks: req.body.marks !== void 0 ? req.body.marks : current.marks,
+    tolerance: req.body.tolerance !== void 0 ? req.body.tolerance : current.tolerance,
+    imageUrl: req.body.imageUrl !== void 0 ? req.body.imageUrl : current.imageUrl
+  };
+  const normalizedRes = validateAndNormalizeQuestionInput(candidateInput, { defaultPoints: 10 });
+  if ("error" in normalizedRes) {
+    return res.status(400).json({ error: normalizedRes.error });
+  }
+  const nextChapterName = req.body.chapterName !== void 0 ? typeof req.body.chapterName === "string" && req.body.chapterName.trim() ? req.body.chapterName.trim() : "General Chapter" : current.chapterName;
+  const updatedQuestion = {
+    ...current,
+    ...normalizedRes.question,
+    classId: nextClassId,
+    subjectId: nextSubjectId,
+    chapterName: nextChapterName,
+    id: current.id,
+    teacherId: current.teacherId,
+    inQuestionBank: true,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  questionBank[idx] = updatedQuestion;
+  saveStateToDisk();
+  res.json({ message: "Question updated in centralized repository", question: updatedQuestion });
+});
+app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { questions: questions2, autoScheduleExam: autoScheduleExam2, examDetails: examDetails2 } = req.body;
+      if (!Array.isArray(questions2) || questions2.length === 0) {
+        return res.status(400).json({ error: "Questions array is required and must not be empty" });
+      }
+      const teacher2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const pgClasses = await repos.academicStructure.listClasses(false);
+      const normalizedBulkQuestions2 = [];
+      for (let i = 0; i < questions2.length; i++) {
+        const q = questions2[i];
+        if (!q || typeof q !== "object") {
+          return res.status(400).json({ error: `Invalid question entry at index ${i}.` });
+        }
+        const qClassId = (q.classId || examDetails2?.classId || "").toString().trim() || "cls-10";
+        const qSubjectId = (q.subjectId || examDetails2?.subjectId || "").toString().trim();
+        const qCls = pgClasses.find((c) => c.id === qClassId && !c.archived);
+        if (!qCls) return res.status(400).json({ error: `Invalid classId "${qClassId}" at row ${i + 1}.` });
+        if (teacher2.role === "teacher") {
+          if (!canTeacherAccessClass(teacher2, qClassId)) {
+            return res.status(403).json({ error: `You are not authorized to upload questions for class "${qClassId}" (row ${i + 1}).` });
+          }
+          if (qSubjectId && !canTeacherAccessSubject(teacher2, qClassId, qSubjectId)) {
+            return res.status(403).json({ error: `You are not authorized to upload questions for subject "${qSubjectId}" (row ${i + 1}).` });
+          }
+        }
+        const validatedQ = validateAndNormalizeQuestionInput(q, { defaultPoints: 1 });
+        if ("error" in validatedQ) {
+          return res.status(400).json({ error: `Row ${i + 1}: ${validatedQ.error}` });
+        }
+        normalizedBulkQuestions2.push({
+          ...validatedQ.question,
+          id: `qb-${Date.now()}-${i}-${crypto2.randomBytes(3).toString("hex")}`,
+          subjectId: qSubjectId || "sub-phy",
+          classId: qClassId,
+          chapterName: q.chapterName || "Uploaded Chapter",
+          teacherId: teacher2.id,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+      const txResult = await runtimeStorage.withTransaction(async (tx) => {
+        const addedQuestions2 = await repos.questionBank.createQuestionsBulk(
+          normalizedBulkQuestions2,
+          tx,
+          { id: teacher2.id, role: teacher2.role }
+        );
+        let newExam = null;
+        if (autoScheduleExam2) {
+          if (!examDetails2 || typeof examDetails2 !== "object") {
+            throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "examDetails is required when autoScheduleExam is enabled." });
+          }
+          const divId = examDetails2.divisionId && examDetails2.divisionId !== "all" ? String(examDetails2.divisionId) : null;
+          const totalMarks = computeQuestionsTotalMarks(addedQuestions2, 1);
+          newExam = await repos.exams.createExamWithQuestions(
+            {
+              id: `exm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+              title: String(examDetails2.title || "Bulk Imported Exam").trim(),
+              description: String(examDetails2.description || ""),
+              subjectId: String(examDetails2.subjectId || addedQuestions2[0].subjectId),
+              classId: String(examDetails2.classId || addedQuestions2[0].classId),
+              divisionId: divId,
+              isAllDivisions: !divId,
+              teacherId: teacher2.id,
+              status: examDetails2.publishNow === false ? "draft" : "published",
+              startTime: new Date(examDetails2.startTime || Date.now()).toISOString(),
+              endTime: new Date(examDetails2.endTime || Date.now() + 60 * 6e4).toISOString(),
+              durationMinutes: Number(examDetails2.durationMinutes) || 45,
+              passingScore: Number(examDetails2.passingScore) || 40,
+              totalMarks,
+              questions: addedQuestions2.map((q, idx) => ({ ...q, position: idx })),
+              createdAt: (/* @__PURE__ */ new Date()).toISOString()
+            },
+            tx,
+            { id: teacher2.id, role: teacher2.role }
+          );
+        }
+        return { addedQuestions: addedQuestions2, newExam };
+      });
+      return res.status(201).json({
+        message: txResult.newExam ? `Uploaded ${txResult.addedQuestions.length} questions and scheduled exam "${txResult.newExam.title}"` : `Successfully added ${txResult.addedQuestions.length} questions to repository`,
+        addedCount: txResult.addedQuestions.length,
+        questions: txResult.addedQuestions,
+        exam: txResult.newExam
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { questions, autoScheduleExam, examDetails } = req.body;
   if (!Array.isArray(questions) || questions.length === 0) {
     return res.status(400).json({ error: "Questions array is required and must not be empty" });
   }
   const teacher = req.user;
+  let validatedExamConfig = null;
+  if (autoScheduleExam) {
+    if (!examDetails || typeof examDetails !== "object") {
+      return res.status(400).json({ error: "examDetails is required when autoScheduleExam is enabled." });
+    }
+    validatedExamConfig = validateAndNormalizeExamConfig({
+      title: examDetails.title,
+      classId: examDetails.classId,
+      divisionId: examDetails.divisionId,
+      subjectId: examDetails.subjectId,
+      startTime: examDetails.startTime,
+      endTime: examDetails.endTime,
+      durationMinutes: examDetails.durationMinutes,
+      passingScore: examDetails.passingScore,
+      status: examDetails.publishNow === false ? "draft" : "published",
+      user: teacher,
+      defaultDuration: 45
+    });
+    if (!("ok" in validatedExamConfig)) {
+      return res.status(validatedExamConfig.errorStatus).json({ error: validatedExamConfig.error });
+    }
+  }
+  const normalizedBulkQuestions = [];
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    if (!q || typeof q !== "object") {
+      return res.status(400).json({ error: `Invalid question entry at index ${i}.` });
+    }
+    const qClassId = (q.classId || examDetails?.classId || "").toString().trim() || "cls-10";
+    const qSubjectId = (q.subjectId || examDetails?.subjectId || "").toString().trim();
+    const qCls = classes.find((c) => c.id === qClassId && !c.archived);
+    if (!qCls) {
+      return res.status(400).json({ error: `Invalid classId "${qClassId}" at row ${i + 1}.` });
+    }
+    if (teacher.role === "teacher") {
+      if (!canTeacherAccessClass(teacher, qClassId)) {
+        return res.status(403).json({ error: `You are not authorized to upload questions for class "${qClassId}" (row ${i + 1}).` });
+      }
+      if (qSubjectId && !canTeacherAccessSubject(teacher, qClassId, qSubjectId)) {
+        return res.status(403).json({ error: `You are not authorized to upload questions for subject "${qSubjectId}" (row ${i + 1}).` });
+      }
+    }
+    const validatedQ = validateAndNormalizeQuestionInput(q, { defaultPoints: 1 });
+    if ("error" in validatedQ) {
+      return res.status(400).json({ error: `Row ${i + 1}: ${validatedQ.error}` });
+    }
+    normalizedBulkQuestions.push({
+      ...validatedQ.question,
+      subjectId: qSubjectId || "sub-phy",
+      classId: qClassId,
+      chapterName: q.chapterName || "Uploaded Chapter"
+    });
+  }
   const addedQuestions = [];
-  questions.forEach((q, idx) => {
+  normalizedBulkQuestions.forEach((normQ, idx) => {
     const newQ = {
-      id: q.id || `qb-${Date.now()}-${idx}`,
-      text: q.text || q.title || "",
-      type: q.type || "single",
-      options: Array.isArray(q.options) ? q.options : [],
-      correctAnswer: q.correctAnswer,
-      explanation: q.explanation || "",
-      points: Number(q.points) || 1,
-      imageUrl: q.imageUrl || "",
-      subjectId: q.subjectId || examDetails?.subjectId || "sub-phy",
-      classId: q.classId || examDetails?.classId || "cls-10",
-      chapterName: q.chapterName || "Uploaded Chapter",
+      ...normQ,
+      id: `qb-${Date.now()}-${idx}-${crypto2.randomBytes(3).toString("hex")}`,
+      teacherId: teacher.id,
       inQuestionBank: true,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
@@ -4241,40 +12484,36 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
     addedQuestions.push(newQ);
   });
   let createdExam = null;
-  if (autoScheduleExam && examDetails) {
-    const subj = subjects.find((s) => s.id === examDetails.subjectId) || subjects[0];
-    const cls = classes.find((c) => c.id === examDetails.classId) || classes[0];
-    const div = divisions.find((d) => d.id === examDetails.divisionId);
-    const totalMarks = addedQuestions.reduce((acc, q) => acc + (Number(q.points) || 1), 0);
-    const now2 = /* @__PURE__ */ new Date();
-    const duration = Number(examDetails.durationMinutes) || 45;
-    const startTime = examDetails.startTime ? new Date(examDetails.startTime).toISOString() : now2.toISOString();
-    const endTime = examDetails.endTime ? new Date(examDetails.endTime).toISOString() : new Date(now2.getTime() + (duration + 120) * 6e4).toISOString();
+  if (autoScheduleExam && validatedExamConfig && "ok" in validatedExamConfig) {
+    const totalMarks = computeQuestionsTotalMarks(addedQuestions, 1);
     createdExam = {
-      id: `exam-${Date.now()}`,
-      title: examDetails.title || `Scheduled Examination (${subj?.name || "Subject"})`,
+      id: `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+      title: validatedExamConfig.examTitle,
       description: examDetails.description || "Examination generated from uploaded curriculum question sheet.",
-      subjectId: subj?.id || "sub-phy",
-      subjectName: subj?.name || "General Science",
-      classId: cls?.id || "cls-10",
-      targetClassId: cls?.id || "cls-10",
-      className: cls?.name || "Standard 10",
-      divisionId: div?.id || "all",
-      targetDivisionId: div?.id || "all",
-      divisionName: div?.name || "All Divisions",
+      subjectId: validatedExamConfig.subjectId,
+      subjectName: validatedExamConfig.subj.name || "General Science",
+      classId: validatedExamConfig.classId,
+      targetClassId: validatedExamConfig.classId,
+      className: validatedExamConfig.cls.name || "Standard 10",
+      divisionId: validatedExamConfig.divisionId,
+      targetDivisionId: validatedExamConfig.divisionId,
+      divisionName: validatedExamConfig.div?.name || (validatedExamConfig.divisionId === "all" ? "All Divisions" : "Division A"),
       teacherId: teacher.id,
       teacherName: teacher.name,
-      status: examDetails.publishNow === false ? "draft" : "published",
-      startTime,
-      endTime,
-      durationMinutes: duration,
-      passingScore: Number(examDetails.passingScore) || 40,
+      status: validatedExamConfig.status,
+      startTime: validatedExamConfig.startTime,
+      endTime: validatedExamConfig.endTime,
+      durationMinutes: validatedExamConfig.durationMinutes,
+      passingScore: validatedExamConfig.passingScore,
       totalMarks,
       questionCount: addedQuestions.length,
       questions: addedQuestions,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
     };
     exams.unshift(createdExam);
+    if (createdExam.status === "published") {
+      notifyExamLifecycleEvent(createdExam, "published");
+    }
   }
   saveStateToDisk();
   res.status(201).json({
@@ -4283,64 +12522,577 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
     exam: createdExam
   });
 });
-app.delete("/api/teacher/question-bank/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/teacher/question-bank/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const { id } = req.params;
+  if (isPostgresMode()) {
+    try {
+      const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
+      const deleted = await runtimeStorage.getRepositories().questionBank.deleteQuestion(id, void 0, actor);
+      if (!deleted) return res.status(404).json({ error: "Question not found in repository" });
+      return res.json({ message: "Question and linked diagram file deleted successfully", deletedId: id });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const question = questionBank.find((q) => q.id === id);
   if (!question) return res.status(404).json({ error: "Question not found in repository" });
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, question.classId) || question.teacherId && question.teacherId !== req.user.id) {
+      return res.status(403).json({ error: "Unauthorized: you can only delete your own questions within your assigned classes." });
+    }
+  }
   if (question.imageUrl) {
     deleteStorageFileIfLocal(question.imageUrl);
   }
   questionBank = questionBank.filter((q) => q.id !== id);
+  saveStateToDisk();
   res.json({ message: "Question and linked diagram file deleted successfully", deletedId: id });
 });
-app.get("/api/teacher/submissions", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.get("/api/teacher/submissions", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const examId2 = typeof req.query.examId === "string" ? req.query.examId : void 0;
+      const result = await repos.attemptsAndSubmissions.listSubmissions(
+        { examId: examId2 },
+        { page: 1, limit: 1e3 }
+      );
+      let list2 = result.items;
+      if (req.user.role === "teacher") {
+        const allTeacherExams = await repos.exams.listExams({}, { page: 1, limit: 1e3 });
+        const examMap = new Map(allTeacherExams.items.map((e) => [e.id, e]));
+        list2 = list2.filter((s) => {
+          const linkedExam = examMap.get(s.examId);
+          const classAllowed = canTeacherAccessClass(req.user, s.classId);
+          if (linkedExam && linkedExam.teacherId && linkedExam.teacherId !== req.user.id) {
+            return false;
+          }
+          return classAllowed;
+        });
+      }
+      const hydratedList = await hydratePgSubmissions(list2);
+      const { items: items2, pagination: pagination2 } = paginateArray(hydratedList, req);
+      return res.json({ submissions: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { examId } = req.query;
-  let list = submissions;
+  let list = getActiveSubmissions();
   if (examId) {
-    list = submissions.filter((s) => s.examId === examId);
+    list = list.filter((s) => s.examId === examId);
   }
   if (req.user.role === "teacher") {
-    const assignedClassIds = getTeacherAssignedClassIds(req.user);
-    list = list.filter((s) => assignedClassIds.has(s.classId) || exams.some((e) => e.id === s.examId && e.teacherId === req.user.id));
+    list = list.filter((s) => {
+      const linkedExam = exams.find((e) => e.id === s.examId);
+      const classAllowed = canTeacherAccessClass(req.user, s.classId);
+      if (linkedExam && linkedExam.teacherId && linkedExam.teacherId !== req.user.id) {
+        return false;
+      }
+      return classAllowed;
+    });
   }
   const { items, pagination } = paginateArray(list, req);
   res.json({ submissions: items, pagination, total: pagination.total });
 });
-app.delete("/api/teacher/submissions/:submissionId", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/teacher/submissions/:submissionId", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { submissionId: submissionId2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const targetSubm2 = await repos.attemptsAndSubmissions.findSubmissionById(
+        submissionId2,
+        false,
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      if (!targetSubm2 || targetSubm2.deleted) {
+        return res.status(404).json({ error: "Submission record not found" });
+      }
+      const linkedExam2 = targetSubm2.examId ? await repos.exams.findById(targetSubm2.examId) : null;
+      if (req.user.role === "teacher") {
+        if (!canTeacherAccessClass(req.user, targetSubm2.classId) || linkedExam2 && linkedExam2.teacherId && linkedExam2.teacherId !== req.user.id) {
+          return res.status(403).json({ error: "Unauthorized: you cannot delete submissions outside your assigned classes or exams." });
+        }
+      }
+      const removed2 = await repos.attemptsAndSubmissions.deleteSubmissionAndArchive(submissionId2, req.user.id);
+      return res.json({ message: "Submission record removed from active roster and archived for audit", submission: removed2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { submissionId } = req.params;
-  const index = submissions.findIndex((s) => s.id === submissionId);
+  const index = submissions.findIndex((s) => s.id === submissionId && !s.deleted);
   if (index === -1) {
     return res.status(404).json({ error: "Submission record not found" });
   }
-  const removed = submissions.splice(index, 1)[0];
-  res.json({ message: "Submission record permanently purged", submission: removed });
-});
-app.post("/api/teacher/reschedule", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
-  const { submissionId, studentId, examId } = req.body;
-  const index = submissions.findIndex(
-    (s) => s.id === submissionId || s.studentId === studentId && s.examId === examId
-  );
-  if (index === -1) {
-    submissions = submissions.filter((s) => !(s.studentId === studentId && s.examId === examId));
-    return res.json({ message: "Exam successfully rescheduled! Student can now retake the test." });
+  const targetSubm = submissions[index];
+  const linkedExam = targetSubm.examId ? exams.find((e) => e.id === targetSubm.examId) : null;
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, targetSubm.classId) || linkedExam && linkedExam.teacherId && linkedExam.teacherId !== req.user.id) {
+      return res.status(403).json({ error: "Unauthorized: you cannot delete submissions outside your assigned classes or exams." });
+    }
   }
-  submissions.splice(index, 1);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const removed = submissions.splice(index, 1)[0];
+  reverseSubmissionBonusPointsOnce(removed);
+  if (!removed.deletedAuditRecorded) {
+    removed.deletedAuditRecorded = true;
+    submissionAudits.unshift({
+      ...removed,
+      deleted: true,
+      deletedAt: nowIso,
+      deletedBy: req.user.id,
+      archivedReason: "submission_deleted",
+      bonusPointsReversed: true
+    });
+  }
+  const hasOtherActive = submissions.some(
+    (s) => s.examId === removed.examId && s.studentId === removed.studentId && !s.rescheduled && !s.deleted
+  );
+  if (!hasOtherActive) {
+    examAttempts = examAttempts.filter(
+      (a) => !(a.examId === removed.examId && a.studentId === removed.studentId)
+    );
+    cheatingAudits.forEach((c) => {
+      if (c && c.studentId === removed.studentId && c.examId === removed.examId && !c.superseded) {
+        c.superseded = true;
+        c.supersededAt = nowIso;
+        c.supersededReason = "submission_deleted";
+      }
+    });
+  }
+  saveStateToDisk();
+  res.json({ message: "Submission record removed from active roster and archived for audit", submission: removed });
+});
+app.patch("/api/teacher/submissions/:submissionId/evaluate", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const { submissionId: submissionId2 } = req.params;
+      const targetSubm2 = await repos.attemptsAndSubmissions.findSubmissionById(
+        submissionId2,
+        false,
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      if (!targetSubm2 || targetSubm2.rescheduled || targetSubm2.deleted) {
+        return res.status(404).json({ error: "Active submission record not found" });
+      }
+      const linkedExam2 = targetSubm2.examId ? await repos.exams.findById(targetSubm2.examId) : null;
+      if (!linkedExam2) {
+        return res.status(404).json({ error: "Linked exam not found for this submission" });
+      }
+      if (req.user.role === "teacher") {
+        if (!canTeacherAccessClass(req.user, targetSubm2.classId) || linkedExam2.teacherId && linkedExam2.teacherId !== req.user.id) {
+          return res.status(403).json({ error: "Unauthorized: you cannot evaluate submissions outside your assigned classes or exams." });
+        }
+      }
+      const { questionGrades: questionGrades2, feedback: feedback2 } = req.body;
+      if (!questionGrades2 || typeof questionGrades2 !== "object" || Array.isArray(questionGrades2)) {
+        return res.status(400).json({ error: "questionGrades object is required." });
+      }
+      const questions2 = Array.isArray(linkedExam2.questions) ? linkedExam2.questions : [];
+      const subjectiveQuestions2 = questions2.filter((q) => normalizeQuestionType(q.type, "single") === "subjective");
+      if (subjectiveQuestions2.length === 0) {
+        return res.status(400).json({ error: "This examination has no subjective questions requiring manual evaluation." });
+      }
+      const nextManualGrades2 = { ...targetSubm2.manualGrades || {} };
+      for (const [qId, rawScore] of Object.entries(questionGrades2)) {
+        const qObj = subjectiveQuestions2.find((q) => q.id === qId);
+        if (!qObj) {
+          return res.status(400).json({ error: `Question "${qId}" is not a subjective question in this exam.` });
+        }
+        const maxPts = getQuestionPoints(qObj, 1);
+        if (rawScore === null || rawScore === void 0 || rawScore === "" || typeof rawScore === "boolean" || !Number.isFinite(Number(rawScore))) {
+          return res.status(400).json({ error: `Invalid mark value for question "${qId}".` });
+        }
+        const numScore = Number(rawScore);
+        if (numScore < 0 || numScore > maxPts) {
+          return res.status(400).json({
+            error: `Awarded marks (${numScore}) for question "${qId}" must be between 0 and ${maxPts}.`
+          });
+        }
+        nextManualGrades2[qId] = Math.round(numScore * 100) / 100;
+      }
+      const missingSubjective2 = subjectiveQuestions2.filter(
+        (q) => typeof nextManualGrades2[q.id] !== "number" || !Number.isFinite(nextManualGrades2[q.id])
+      );
+      let totalScore2 = 0;
+      let totalMarks2 = 0;
+      const questionEvaluations2 = {};
+      questions2.forEach((q) => {
+        const ans = targetSubm2.answers ? targetSubm2.answers[q.id] : void 0;
+        const isSubj = normalizeQuestionType(q.type, "single") === "subjective";
+        const evalRes = gradeQuestionResponse(q, ans, isSubj ? nextManualGrades2[q.id] : void 0);
+        totalMarks2 += evalRes.maxPoints;
+        totalScore2 += evalRes.awardedPoints;
+        questionEvaluations2[q.id] = {
+          canonicalType: evalRes.canonicalType,
+          maxPoints: evalRes.maxPoints,
+          awardedPoints: evalRes.awardedPoints,
+          isCorrect: evalRes.isCorrect,
+          pendingManual: evalRes.pendingManual
+        };
+      });
+      const clampedScore2 = totalMarks2 > 0 ? Math.max(0, Math.min(totalMarks2, Math.round(totalScore2 * 100) / 100)) : 0;
+      const percentage2 = totalMarks2 > 0 && Number.isFinite(clampedScore2) ? Math.max(0, Math.min(100, Math.round(clampedScore2 / totalMarks2 * 100))) : 0;
+      const rawPass2 = linkedExam2.passingScore !== void 0 && linkedExam2.passingScore !== null ? Number(linkedExam2.passingScore) : 40;
+      const effectivePass2 = Number.isFinite(rawPass2) ? rawPass2 : 40;
+      const allGraded2 = missingSubjective2.length === 0;
+      const passed2 = allGraded2 ? percentage2 >= effectivePass2 : null;
+      const nextBonus2 = allGraded2 ? percentage2 : 0;
+      const nextFeedback = feedback2 && typeof feedback2 === "object" && !Array.isArray(feedback2) ? { ...targetSubm2.feedback || {}, ...feedback2 } : targetSubm2.feedback;
+      const updated = await repos.attemptsAndSubmissions.updateSubmissionEvaluation(
+        submissionId2,
+        {
+          manualGrades: nextManualGrades2,
+          feedback: nextFeedback,
+          questionEvaluations: questionEvaluations2,
+          score: clampedScore2,
+          totalMarks: totalMarks2,
+          percentage: percentage2,
+          passed: passed2,
+          evaluationStatus: allGraded2 ? "evaluated" : "pending_manual",
+          status: allGraded2 ? "evaluated" : "pending_evaluation",
+          bonusPointsAwarded: nextBonus2,
+          evaluatedBy: req.user.id,
+          evaluatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      const [hydratedUpdated] = updated ? await hydratePgSubmissions([updated]) : [null];
+      return res.json({
+        message: allGraded2 ? "Manual evaluation saved and final result finalized." : "Partial manual evaluation saved.",
+        submission: hydratedUpdated
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { submissionId } = req.params;
+  const targetSubm = submissions.find((s) => s.id === submissionId && !s.rescheduled && !s.deleted);
+  if (!targetSubm) {
+    return res.status(404).json({ error: "Active submission record not found" });
+  }
+  const linkedExam = targetSubm.examId ? exams.find((e) => e.id === targetSubm.examId) : null;
+  if (!linkedExam) {
+    return res.status(404).json({ error: "Linked exam not found for this submission" });
+  }
+  if (req.user.role === "teacher") {
+    if (!canTeacherAccessClass(req.user, targetSubm.classId) || linkedExam.teacherId && linkedExam.teacherId !== req.user.id) {
+      return res.status(403).json({ error: "Unauthorized: you cannot evaluate submissions outside your assigned classes or exams." });
+    }
+  }
+  const { questionGrades, feedback } = req.body;
+  if (!questionGrades || typeof questionGrades !== "object" || Array.isArray(questionGrades)) {
+    return res.status(400).json({ error: "questionGrades object is required." });
+  }
+  const questions = Array.isArray(linkedExam.questions) ? linkedExam.questions : [];
+  const subjectiveQuestions = questions.filter((q) => normalizeQuestionType(q.type, "single") === "subjective");
+  if (subjectiveQuestions.length === 0) {
+    return res.status(400).json({ error: "This examination has no subjective questions requiring manual evaluation." });
+  }
+  const nextManualGrades = { ...targetSubm.manualGrades || {} };
+  for (const [qId, rawScore] of Object.entries(questionGrades)) {
+    const qObj = subjectiveQuestions.find((q) => q.id === qId);
+    if (!qObj) {
+      return res.status(400).json({ error: `Question "${qId}" is not a subjective question in this exam.` });
+    }
+    const maxPts = getQuestionPoints(qObj, 1);
+    if (rawScore === null || rawScore === void 0 || rawScore === "" || typeof rawScore === "boolean" || !Number.isFinite(Number(rawScore))) {
+      return res.status(400).json({ error: `Invalid mark value for question "${qId}".` });
+    }
+    const numScore = Number(rawScore);
+    if (numScore < 0 || numScore > maxPts) {
+      return res.status(400).json({
+        error: `Awarded marks (${numScore}) for question "${qId}" must be between 0 and ${maxPts}.`
+      });
+    }
+    nextManualGrades[qId] = Math.round(numScore * 100) / 100;
+  }
+  const missingSubjective = subjectiveQuestions.filter(
+    (q) => typeof nextManualGrades[q.id] !== "number" || !Number.isFinite(nextManualGrades[q.id])
+  );
+  let totalScore = 0;
+  let totalMarks = 0;
+  const questionEvaluations = {};
+  questions.forEach((q) => {
+    const ans = targetSubm.answers ? targetSubm.answers[q.id] : void 0;
+    const isSubj = normalizeQuestionType(q.type, "single") === "subjective";
+    const evalRes = gradeQuestionResponse(q, ans, isSubj ? nextManualGrades[q.id] : void 0);
+    totalMarks += evalRes.maxPoints;
+    totalScore += evalRes.awardedPoints;
+    questionEvaluations[q.id] = {
+      canonicalType: evalRes.canonicalType,
+      maxPoints: evalRes.maxPoints,
+      awardedPoints: evalRes.awardedPoints,
+      isCorrect: evalRes.isCorrect,
+      pendingManual: evalRes.pendingManual
+    };
+  });
+  const clampedScore = totalMarks > 0 ? Math.max(0, Math.min(totalMarks, Math.round(totalScore * 100) / 100)) : 0;
+  const percentage = totalMarks > 0 && Number.isFinite(clampedScore) ? Math.max(0, Math.min(100, Math.round(clampedScore / totalMarks * 100))) : 0;
+  const rawPass = linkedExam.passingScore !== void 0 && linkedExam.passingScore !== null ? Number(linkedExam.passingScore) : 40;
+  const effectivePass = Number.isFinite(rawPass) ? rawPass : 40;
+  const allGraded = missingSubjective.length === 0;
+  const passed = allGraded ? percentage >= effectivePass : null;
+  const prevBonus = Math.max(0, Number(targetSubm.bonusPointsAwarded) || 0);
+  const nextBonus = allGraded ? percentage : 0;
+  const targetStudent = users.find((u) => u.id === targetSubm.studentId && u.role === "student");
+  if (targetStudent && prevBonus !== nextBonus) {
+    targetStudent.bonusPoints = Math.max(0, (Number(targetStudent.bonusPoints) || 0) - prevBonus + nextBonus);
+  }
+  targetSubm.manualGrades = nextManualGrades;
+  if (feedback && typeof feedback === "object" && !Array.isArray(feedback)) {
+    targetSubm.feedback = { ...targetSubm.feedback || {}, ...feedback };
+  }
+  targetSubm.questionEvaluations = questionEvaluations;
+  targetSubm.score = clampedScore;
+  targetSubm.totalMarks = totalMarks;
+  targetSubm.percentage = percentage;
+  targetSubm.passed = passed;
+  targetSubm.evaluationStatus = allGraded ? "evaluated" : "pending_manual";
+  targetSubm.status = allGraded ? "evaluated" : "pending_evaluation";
+  targetSubm.bonusPointsAwarded = nextBonus;
+  targetSubm.evaluatedBy = req.user.id;
+  targetSubm.evaluatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (allGraded && targetStudent) {
+    notifyStudentExamEvent(linkedExam, targetStudent, "results_published", targetSubm.id);
+  }
+  saveStateToDisk();
+  res.json({
+    message: allGraded ? "Manual evaluation saved and final result finalized." : "Partial manual evaluation saved.",
+    submission: targetSubm
+  });
+});
+app.post("/api/teacher/reschedule", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { submissionId: submissionId2, studentId: studentId2, examId: examId2 } = req.body;
+      if (!submissionId2 && !(studentId2 && examId2)) {
+        return res.status(400).json({ error: "submissionId or (studentId and examId) are required." });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const targetSubm2 = submissionId2 ? await repos.attemptsAndSubmissions.findSubmissionById(submissionId2) : await repos.attemptsAndSubmissions.findActiveSubmission(examId2, studentId2);
+      if (submissionId2 && !targetSubm2) {
+        return res.status(404).json({ error: "Submission record not found for reschedule." });
+      }
+      const effectiveExamId2 = targetSubm2?.examId || examId2;
+      const effectiveStudentId2 = targetSubm2?.studentId || studentId2;
+      const linkedExam2 = effectiveExamId2 ? await repos.exams.findById(effectiveExamId2) : null;
+      const targetStudent2 = effectiveStudentId2 ? await repos.userAuth.findById(effectiveStudentId2) : null;
+      if (!targetSubm2 && (!linkedExam2 || !targetStudent2)) {
+        return res.status(404).json({ error: "Exam or student target not found for reschedule." });
+      }
+      if (req.user.role === "teacher") {
+        const targetClassId = targetSubm2?.classId || linkedExam2?.classId || targetStudent2?.classId || "";
+        if (!canTeacherAccessClass(req.user, targetClassId)) {
+          return res.status(403).json({ error: "Unauthorized: you cannot reschedule exams outside your assigned classes." });
+        }
+        if (linkedExam2 && linkedExam2.teacherId && linkedExam2.teacherId !== req.user.id) {
+          return res.status(403).json({ error: "Unauthorized: you can only reschedule examinations authored by you." });
+        }
+      }
+      if (targetSubm2 && !targetSubm2.rescheduled) {
+        await runtimeStorage.withTransaction(async (tx) => {
+          await repos.attemptsAndSubmissions.markSubmissionRescheduled(targetSubm2.id, req.user.id, tx);
+          await tx.query(
+            `UPDATE cheating_audits SET superseded = TRUE WHERE student_id = $1 AND exam_id = $2 AND superseded = FALSE`,
+            [targetSubm2.studentId, targetSubm2.examId]
+          );
+        });
+      }
+      if (linkedExam2 && targetStudent2) {
+        await repos.notifications.createIfNotExists({
+          id: `notif-resch-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          title: `Exam Rescheduled: ${linkedExam2.title}`,
+          message: `Your attempt for "${linkedExam2.title}" has been reset by faculty. You may retake the exam.`,
+          category: "exam_rescheduled",
+          targetRole: "student",
+          targetUserId: targetStudent2.id,
+          linkTab: "exams",
+          linkId: linkedExam2.id,
+          metadata: { examId: linkedExam2.id, studentId: targetStudent2.id },
+          eventKey: `rescheduled:${linkedExam2.id}:${targetStudent2.id}:${Date.now()}`,
+          legacyReadAll: false,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        });
+      }
+      return res.json({ message: "Exam successfully rescheduled! Student can now retake the test." });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { submissionId, studentId, examId } = req.body;
+  if (!submissionId && !(studentId && examId)) {
+    return res.status(400).json({ error: "submissionId or (studentId and examId) are required." });
+  }
+  const targetSubm = submissionId ? submissions.find((s) => s.id === submissionId && !s.deleted) : submissions.find((s) => s.examId === examId && s.studentId === studentId && !s.rescheduled && !s.deleted);
+  if (submissionId && !targetSubm) {
+    return res.status(404).json({ error: "Submission record not found for reschedule." });
+  }
+  const effectiveExamId = targetSubm?.examId || examId;
+  const effectiveStudentId = targetSubm?.studentId || studentId;
+  const linkedExam = effectiveExamId ? exams.find((e) => e.id === effectiveExamId) : null;
+  const targetStudent = effectiveStudentId ? users.find((u) => u.id === effectiveStudentId && u.role === "student") : null;
+  if (!targetSubm && (!linkedExam || !targetStudent)) {
+    return res.status(404).json({ error: "Exam or student target not found for reschedule." });
+  }
+  if (req.user.role === "teacher") {
+    const targetClassId = targetSubm?.classId || linkedExam?.classId || linkedExam?.targetClassId || targetStudent?.classId || "";
+    if (!canTeacherAccessClass(req.user, targetClassId)) {
+      return res.status(403).json({ error: "Unauthorized: you cannot reschedule exams outside your assigned classes." });
+    }
+    if (linkedExam && linkedExam.teacherId && linkedExam.teacherId !== req.user.id) {
+      return res.status(403).json({ error: "Unauthorized: you can only reschedule examinations authored by you." });
+    }
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const matchingSubs = submissions.filter(
+    (s) => !s.deleted && (targetSubm && s.id === targetSubm.id || effectiveExamId && effectiveStudentId && s.examId === effectiveExamId && s.studentId === effectiveStudentId && !s.rescheduled)
+  );
+  matchingSubs.forEach((subm) => {
+    reverseSubmissionBonusPointsOnce(subm, targetStudent);
+    subm.rescheduled = true;
+    subm.rescheduledAt = subm.rescheduledAt || nowIso;
+    subm.rescheduledBy = subm.rescheduledBy || req.user.id;
+    if (!subm.rescheduleAuditRecorded) {
+      subm.rescheduleAuditRecorded = true;
+      submissionAudits.unshift({
+        ...subm,
+        archivedReason: "rescheduled",
+        archivedAt: nowIso,
+        archivedBy: req.user.id
+      });
+    }
+  });
+  if (effectiveExamId && effectiveStudentId) {
+    examAttempts = examAttempts.filter(
+      (a) => !(a.examId === effectiveExamId && a.studentId === effectiveStudentId)
+    );
+    cheatingAudits.forEach((c) => {
+      if (c && c.studentId === effectiveStudentId && c.examId === effectiveExamId && !c.superseded) {
+        c.superseded = true;
+        c.supersededAt = nowIso;
+        c.supersededReason = "rescheduled";
+      }
+    });
+  }
+  if (linkedExam && targetStudent) {
+    notifyStudentExamEvent(linkedExam, targetStudent, "rescheduled", nowIso);
+  }
+  saveStateToDisk();
   res.json({ message: "Exam successfully rescheduled! Student can now retake the test." });
 });
-app.get("/api/teacher/academic-rules", requireAuth, (req, res) => {
+app.get("/api/teacher/academic-rules", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const cfg = await runtimeStorage.getRepositories().academicStructure.getAcademicConfig();
+      const effective = cfg && Object.keys(cfg).length > 0 ? cfg : academicConfig;
+      return res.json({ config: effective });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   res.json({ config: academicConfig });
 });
-app.put("/api/teacher/academic-rules", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.put("/api/teacher/academic-rules", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const ac = runtimeStorage.getRepositories().academicStructure;
+      const existing = await ac.getAcademicConfig();
+      const base = existing && Object.keys(existing).length > 0 ? existing : structuredClone(academicConfig);
+      const { testBadges: testBadges2, overallBadges: overallBadges2, standingTiers: standingTiers2 } = req.body;
+      const next = {
+        ...base,
+        ...testBadges2 ? { testBadges: testBadges2 } : {},
+        ...overallBadges2 ? { overallBadges: overallBadges2 } : {},
+        ...standingTiers2 ? { standingTiers: standingTiers2 } : {}
+      };
+      await ac.updateAcademicConfig(next);
+      return res.json({ message: "Academic threshold and standing criteria updated", config: next });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { testBadges, overallBadges, standingTiers } = req.body;
   if (testBadges) academicConfig.testBadges = testBadges;
   if (overallBadges) academicConfig.overallBadges = overallBadges;
   if (standingTiers) academicConfig.standingTiers = standingTiers;
+  saveStateToDisk();
   res.json({ message: "Academic threshold and standing criteria updated", config: academicConfig });
 });
-app.get("/api/teacher/student-standings", requireAuth, (req, res) => {
-  const students = users.filter((u) => u.role === "student");
+app.get("/api/teacher/student-standings", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const [studentsRes, subsRes, pgClasses, pgDivisions, pgCfg] = await Promise.all([
+        repos.userAuth.listUsers({ role: "student" }, { page: 1, limit: 5e3 }),
+        repos.attemptsAndSubmissions.listSubmissions({}, { page: 1, limit: 5e3 }),
+        repos.academicStructure.listClasses(true),
+        repos.academicStructure.listDivisions(void 0, true),
+        repos.academicStructure.getAcademicConfig()
+      ]);
+      const cfg = pgCfg && Object.keys(pgCfg).length > 0 ? pgCfg : academicConfig;
+      const standingTiers = Array.isArray(cfg.standingTiers) ? cfg.standingTiers : academicConfig.standingTiers;
+      const testBadges = Array.isArray(cfg.testBadges) ? cfg.testBadges : academicConfig.testBadges;
+      const overallBadges = Array.isArray(cfg.overallBadges) ? cfg.overallBadges : academicConfig.overallBadges;
+      const students2 = studentsRes.items.filter((u) => req.user.role !== "teacher" || canTeacherAccessClass(req.user, u.classId));
+      const activeSubs2 = subsRes.items.filter((s) => !s.rescheduled && !s.deleted);
+      const leaderboard2 = students2.map((stud) => {
+        const studSubmissions = activeSubs2.filter((s) => s.studentId === stud.id);
+        const totalExams = studSubmissions.length;
+        const avgScore = totalExams > 0 ? Math.round(studSubmissions.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams) : stud.bonusPoints ? Math.min(100, Math.round(stud.bonusPoints / 3)) : 0;
+        const cls = pgClasses.find((c) => c.id === stud.classId);
+        const div = pgDivisions.find((d) => d.id === stud.divisionId);
+        let assignedTier = standingTiers[standingTiers.length - 1];
+        for (const tier of standingTiers) {
+          if (avgScore >= tier.minAveragePercentage) {
+            assignedTier = tier;
+            break;
+          }
+        }
+        const earnedTestBadges = [];
+        studSubmissions.forEach((subm) => {
+          testBadges.forEach((rule) => {
+            if (subm.percentage >= rule.minPercentage) {
+              earnedTestBadges.push({ ruleId: rule.id, name: rule.name, percentage: subm.percentage, iconName: rule.iconName });
+            }
+          });
+        });
+        const earnedOverallBadges = overallBadges.filter(
+          (rule) => rule.criteriaType === "bonusPoints" && (stud.bonusPoints || 0) >= rule.thresholdValue || rule.criteriaType === "averageScore" && avgScore >= rule.thresholdValue
+        );
+        return {
+          ...stud,
+          className: cls?.name || "Standard 10",
+          divisionName: div?.name || "Division A",
+          totalExams,
+          averagePercentage: avgScore,
+          academicStanding: assignedTier,
+          earnedTestBadges,
+          earnedOverallBadges
+        };
+      });
+      leaderboard2.sort((a, b) => b.averagePercentage - a.averagePercentage || (b.bonusPoints || 0) - (a.bonusPoints || 0));
+      const { items, pagination } = paginateArray(leaderboard2, req);
+      return res.json({ leaderboard: items, standings: items, pagination, total: pagination.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const students = users.filter((u) => {
+    if (u.role !== "student") return false;
+    if (req.user.role === "teacher") {
+      return canTeacherAccessClass(req.user, u.classId);
+    }
+    return true;
+  });
+  const activeSubs = getActiveSubmissions();
   const leaderboard = students.map((stud) => {
-    const studSubmissions = submissions.filter((s) => s.studentId === stud.id);
+    const studSubmissions = activeSubs.filter((s) => s.studentId === stud.id);
     const totalExams = studSubmissions.length;
     const avgScore = totalExams > 0 ? Math.round(studSubmissions.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams) : stud.bonusPoints ? Math.min(100, Math.round(stud.bonusPoints / 3)) : 0;
     const cls = classes.find((c) => c.id === stud.classId);
@@ -4387,8 +13139,7 @@ app.get("/api/teacher/student-standings", requireAuth, (req, res) => {
       averagePercentage: avgScore,
       academicStanding: assignedTier,
       earnedTestBadges,
-      earnedOverallBadges,
-      parentId: stud.parentId
+      earnedOverallBadges
     };
   });
   leaderboard.sort((a, b) => b.averagePercentage - a.averagePercentage || b.bonusPoints - a.bonusPoints);
@@ -4414,9 +13165,73 @@ app.get("/api/teacher/student-standings", requireAuth, (req, res) => {
     }
   });
 });
-app.get("/api/materials", requireAuth, (req, res) => {
+app.get("/api/materials", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { classId: classId2, divisionId: divisionId2 } = req.query;
+      const caller2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      if (caller2.role === "student") {
+        if (classId2 && String(classId2) !== caller2.classId) {
+          return res.status(403).json({ error: "Access denied: you can only view study materials for your enrolled class." });
+        }
+        if (divisionId2 && String(divisionId2) !== "all" && String(divisionId2) !== caller2.divisionId) {
+          return res.status(403).json({ error: "Access denied: you can only view study materials for your enrolled division." });
+        }
+      } else if (caller2.role === "teacher") {
+        if (classId2 && !canTeacherAccessClass(caller2, String(classId2))) {
+          return res.status(403).json({ error: "Access denied: you are not assigned to this class." });
+        }
+      }
+      const linkedChildIds = caller2.role === "parent" ? await repos.userAuth.getLinkedChildIds(caller2.id) : [];
+      const list2 = await repos.communications.listStudyMaterials(
+        {
+          classId: classId2 ? String(classId2) : void 0,
+          divisionId: divisionId2 ? String(divisionId2) : void 0
+        },
+        void 0,
+        {
+          id: caller2.id,
+          role: caller2.role,
+          linkedChildIds
+        }
+      );
+      const hydratedMaterials = await hydratePgMaterials(list2);
+      const { items: items2, pagination: pagination2 } = paginateArray(hydratedMaterials, req);
+      return res.json({ materials: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { classId, divisionId } = req.query;
+  const caller = req.user;
   let list = studyMaterials;
+  if (caller.role === "student") {
+    if (classId && String(classId) !== caller.classId) {
+      return res.status(403).json({ error: "Access denied: you can only view study materials for your enrolled class." });
+    }
+    if (divisionId && String(divisionId) !== "all" && String(divisionId) !== caller.divisionId) {
+      return res.status(403).json({ error: "Access denied: you can only view study materials for your enrolled division." });
+    }
+    list = list.filter(
+      (m) => m.classId === caller.classId && (!m.divisionId || m.divisionId === "all" || m.divisionId === caller.divisionId)
+    );
+  } else if (caller.role === "parent") {
+    const childStudents = users.filter((u) => u.role === "student" && canParentAccessStudent(caller, u));
+    if (classId && !childStudents.some((ch) => ch.classId === String(classId))) {
+      return res.status(403).json({ error: "Access denied: requested class does not match any of your linked children." });
+    }
+    list = list.filter(
+      (m) => childStudents.some(
+        (ch) => m.classId === ch.classId && (!m.divisionId || m.divisionId === "all" || m.divisionId === ch.divisionId)
+      )
+    );
+  } else if (caller.role === "teacher") {
+    if (classId && !canTeacherAccessClass(caller, String(classId))) {
+      return res.status(403).json({ error: "Access denied: you are not assigned to this class." });
+    }
+    list = list.filter((m) => canTeacherAccessClass(caller, m.classId));
+  }
   if (classId) {
     list = list.filter((m) => m.classId === classId);
   }
@@ -4426,10 +13241,63 @@ app.get("/api/materials", requireAuth, (req, res) => {
   const { items, pagination } = paginateArray(list, req);
   res.json({ materials: items, pagination, total: pagination.total });
 });
-app.post("/api/teacher/materials", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/teacher/materials", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { title: title2, description: description2, subjectId: subjectId2, classId: classId2, divisionId: divisionId2, type: type2, url: url2, fileName: fileName2, fileSize: fileSize2 } = req.body;
+      if (!title2 || !subjectId2 || !classId2 || !divisionId2 || !url2) {
+        return res.status(400).json({ error: "Missing required study material fields" });
+      }
+      if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, String(classId2))) {
+        return res.status(403).json({ error: "You are only authorized to upload study materials for your assigned classes." });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const [allSubj, allCls, allDiv] = await Promise.all([
+        repos.academicStructure.listSubjects(),
+        repos.academicStructure.listClasses(),
+        repos.academicStructure.listDivisions()
+      ]);
+      const subj2 = allSubj.find((s) => s.id === subjectId2);
+      const cls2 = allCls.find((c) => c.id === classId2);
+      const div2 = allDiv.find((d) => d.id === divisionId2);
+      const newMat2 = await repos.communications.createStudyMaterial(
+        {
+          id: `mat-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          title: title2,
+          description: description2 || "",
+          subjectId: subjectId2,
+          classId: classId2,
+          divisionId: divisionId2,
+          teacherId: req.user.id,
+          type: type2 === "link" ? "link" : "file",
+          url: url2,
+          fileName: fileName2 || (type2 === "file" ? `${title2.replace(/\s+/g, "_")}.pdf` : void 0),
+          fileSize: fileSize2 || (type2 === "file" ? "2.1 MB" : void 0),
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      return res.status(201).json({
+        message: "Study material uploaded",
+        material: {
+          ...newMat2,
+          subjectName: subj2?.name || "Subject Material",
+          className: cls2?.name || "Standard 10",
+          divisionName: div2?.name || "Division A",
+          teacherName: req.user.name
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { title, description, subjectId, classId, divisionId, type, url, fileName, fileSize } = req.body;
   if (!title || !subjectId || !classId || !divisionId || !url) {
     return res.status(400).json({ error: "Missing required study material fields" });
+  }
+  if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, String(classId))) {
+    return res.status(403).json({ error: "You are only authorized to upload study materials for your assigned classes." });
   }
   const subj = subjects.find((s) => s.id === subjectId);
   const cls = classes.find((c) => c.id === classId);
@@ -4456,40 +13324,136 @@ app.post("/api/teacher/materials", requireAuth, requireRole("teacher", "superadm
   saveStateToDisk();
   res.status(201).json({ message: "Study material uploaded", material: newMat });
 });
-app.delete("/api/teacher/materials/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/teacher/materials/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const deleted = await runtimeStorage.getRepositories().communications.deleteStudyMaterial(
+        req.params.id,
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      if (!deleted) {
+        return res.status(404).json({ error: "Study material not found" });
+      }
+      return res.json({ message: "Material removed" });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const material = studyMaterials.find((m) => m.id === id);
   if (!material) {
     return res.status(404).json({ error: "Study material not found" });
   }
-  if (req.user.role === "teacher" && material.teacherId !== req.user.id) {
-    return res.status(403).json({ error: "Unauthorized: you can only delete your own study materials" });
+  if (req.user.role === "teacher" && (material.teacherId !== req.user.id || !canTeacherAccessClass(req.user, material.classId))) {
+    return res.status(403).json({ error: "Unauthorized: you can only delete your own study materials within assigned classes" });
   }
   studyMaterials = studyMaterials.filter((m) => m.id !== id);
   saveStateToDisk();
   res.json({ message: "Material removed" });
 });
-app.get("/api/student/exams", requireAuth, requireRole("student"), (req, res) => {
+app.get("/api/student/exams", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const student2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const [allExamsRes, studentSubsRes, studentAttemptsRes, allParentsRes] = await Promise.all([
+        repos.exams.listExams({ status: "published" }, { page: 1, limit: 1e3 }),
+        repos.attemptsAndSubmissions.listSubmissions({ studentId: student2.id }, { page: 1, limit: 1e3 }),
+        repos.attemptsAndSubmissions.listAttempts({ studentId: student2.id }, { page: 1, limit: 1e3 }),
+        repos.userAuth.listUsers({ role: "parent" }, { page: 1, limit: 1e3 })
+      ]);
+      const eligibleExams2 = allExamsRes.items.filter((e) => {
+        const { matchesClass, matchesDiv } = doesExamMatchStudent(e, student2);
+        return matchesClass && matchesDiv && e.status === "published";
+      });
+      const hydratedEligible = await hydratePgExams(eligibleExams2);
+      const studentSubmissions2 = studentSubsRes.items.filter((s) => !s.rescheduled && !s.deleted);
+      const enrichedExams2 = hydratedEligible.map((e) => {
+        const submission = studentSubmissions2.find((s) => s.examId === e.id);
+        const activeAttempt = studentAttemptsRes.items.find((a) => a.examId === e.id && !a.rescheduled);
+        const hasSubmitted = !!submission;
+        const isWindowClosed = /* @__PURE__ */ new Date() > new Date(e.endTime);
+        const isWindowOpen = /* @__PURE__ */ new Date() >= new Date(e.startTime) && !isWindowClosed;
+        const attemptTiming = activeAttempt ? getAttemptTiming(e, activeAttempt) : null;
+        const isAttemptExpired = Boolean(activeAttempt && (activeAttempt.status === "expired" || attemptTiming?.isExpired));
+        const isAttemptLocked = Boolean(hasSubmitted || isAttemptExpired || activeAttempt?.status === "completed");
+        return {
+          ...e,
+          questions: void 0,
+          hasSubmitted,
+          isAttemptLocked,
+          isAttemptExpired,
+          attemptStatus: activeAttempt?.status || (hasSubmitted ? "completed" : "not_started"),
+          submissionSummary: submission ? {
+            score: submission.score,
+            totalMarks: submission.totalMarks,
+            percentage: submission.percentage,
+            passed: submission.passed,
+            evaluationStatus: submission.evaluationStatus || "evaluated",
+            bonusPointsAwarded: submission.bonusPointsAwarded,
+            cheatingFlagged: submission.cheatingFlagged,
+            submittedAt: submission.submittedAt
+          } : null,
+          isWindowClosed,
+          isWindowOpen,
+          canReview: hasSubmitted && isWindowClosed
+        };
+      });
+      const linkedParentUser2 = allParentsRes.items.find((u) => u.id === student2.parentId);
+      const linkedParent2 = linkedParentUser2 ? {
+        id: linkedParentUser2.id,
+        name: linkedParentUser2.name,
+        email: linkedParentUser2.email,
+        phone: linkedParentUser2.phone || null,
+        relationship: "Primary Guardian",
+        username: linkedParentUser2.username
+      } : null;
+      const totalExams2 = studentSubmissions2.length;
+      const avgScore2 = totalExams2 > 0 ? Math.round(studentSubmissions2.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams2) : student2.bonusPoints ? Math.min(100, Math.round(student2.bonusPoints / 3)) : 85;
+      return res.json({
+        exams: enrichedExams2,
+        metrics: {
+          averageScore: avgScore2,
+          completedCount: totalExams2,
+          pendingCount: enrichedExams2.filter((e) => !e.hasSubmitted && !e.isWindowClosed).length,
+          bonusPoints: student2.bonusPoints || 0
+        },
+        linkedParent: linkedParent2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const student = req.user;
-  const eligibleExams = exams.filter(
-    (e) => (e.classId === student.classId || e.targetClassId === student.classId) && (e.divisionId === student.divisionId || e.targetDivisionId === student.divisionId || e.divisionId === "all" || e.targetDivisionId === "all" || !e.divisionId) && e.status === "published"
-  );
-  const studentSubmissions = submissions.filter((s) => s.studentId === student.id);
+  const eligibleExams = exams.filter((e) => {
+    const { matchesClass, matchesDiv } = doesExamMatchStudent(e, student);
+    return matchesClass && matchesDiv && e.status === "published";
+  });
+  const studentSubmissions = getActiveSubmissions().filter((s) => s.studentId === student.id);
   const enrichedExams = eligibleExams.map((e) => {
     const submission = studentSubmissions.find((s) => s.examId === e.id);
+    const activeAttempt = getActiveExamAttempt(e.id, student.id);
     const hasSubmitted = !!submission;
     const isWindowClosed = /* @__PURE__ */ new Date() > new Date(e.endTime);
     const isWindowOpen = /* @__PURE__ */ new Date() >= new Date(e.startTime) && !isWindowClosed;
+    const attemptTiming = activeAttempt ? getAttemptTiming(e, activeAttempt) : null;
+    const isAttemptExpired = Boolean(activeAttempt && (activeAttempt.status === "expired" || attemptTiming?.isExpired));
+    const isAttemptLocked = Boolean(hasSubmitted || isAttemptExpired || activeAttempt?.status === "completed");
     return {
       ...e,
       questions: void 0,
       // Do not expose questions in listing
       hasSubmitted,
+      isAttemptLocked,
+      isAttemptExpired,
+      attemptStatus: activeAttempt?.status || (hasSubmitted ? "completed" : "not_started"),
       submissionSummary: submission ? {
         score: submission.score,
         totalMarks: submission.totalMarks,
         percentage: submission.percentage,
         passed: submission.passed,
+        evaluationStatus: submission.evaluationStatus || "evaluated",
         bonusPointsAwarded: submission.bonusPointsAwarded,
         cheatingFlagged: submission.cheatingFlagged,
         submittedAt: submission.submittedAt
@@ -4563,12 +13527,76 @@ app.get("/api/student/exams", requireAuth, requireRole("student"), (req, res) =>
     }
   });
 });
-app.get("/api/student/profile", requireAuth, requireRole("student"), (req, res) => {
+app.get("/api/student/profile", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const student2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const [parentIds, subsRes, pgClasses, pgDivisions, pgCfg] = await Promise.all([
+        repos.userAuth.getLinkedParentIds(student2.id),
+        repos.attemptsAndSubmissions.listSubmissions({ studentId: student2.id }, { page: 1, limit: 1e3 }),
+        repos.academicStructure.listClasses(true),
+        repos.academicStructure.listDivisions(void 0, true),
+        repos.academicStructure.getAcademicConfig()
+      ]);
+      const linkedParentUser2 = parentIds.length > 0 ? await repos.userAuth.findById(parentIds[0]) : null;
+      const studentSubmissions2 = subsRes.items.filter((s) => !s.rescheduled && !s.deleted);
+      const totalExams2 = studentSubmissions2.length;
+      const avgScore2 = totalExams2 > 0 ? Math.round(studentSubmissions2.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams2) : student2.bonusPoints ? Math.min(100, Math.round(student2.bonusPoints / 3)) : 85;
+      const cfg = pgCfg && Object.keys(pgCfg).length > 0 ? pgCfg : academicConfig;
+      const standingTiers = Array.isArray(cfg.standingTiers) ? cfg.standingTiers : academicConfig.standingTiers;
+      const testBadges = Array.isArray(cfg.testBadges) ? cfg.testBadges : academicConfig.testBadges;
+      const overallBadges = Array.isArray(cfg.overallBadges) ? cfg.overallBadges : academicConfig.overallBadges;
+      let assignedTier2 = standingTiers[standingTiers.length - 1];
+      for (const tier of standingTiers) {
+        if (avgScore2 >= tier.minAveragePercentage) {
+          assignedTier2 = tier;
+          break;
+        }
+      }
+      const earnedTestBadges2 = [];
+      studentSubmissions2.forEach((subm) => {
+        testBadges.forEach((rule) => {
+          if (subm.percentage >= rule.minPercentage) {
+            earnedTestBadges2.push({ ruleId: rule.id, name: rule.name, percentage: subm.percentage, iconName: rule.iconName });
+          }
+        });
+      });
+      const earnedOverallBadges2 = overallBadges.filter(
+        (rule) => rule.criteriaType === "bonusPoints" && (student2.bonusPoints || 0) >= rule.thresholdValue || rule.criteriaType === "averageScore" && avgScore2 >= rule.thresholdValue
+      );
+      const studentClass2 = pgClasses.find((c) => c.id === student2.classId);
+      const studentDiv2 = pgDivisions.find((d) => d.id === student2.divisionId);
+      return res.json({
+        student: {
+          ...publicUser(student2),
+          className: studentClass2?.name || null,
+          divisionName: studentDiv2?.name || null,
+          averagePercentage: avgScore2,
+          academicStanding: assignedTier2
+        },
+        linkedParent: linkedParentUser2 ? {
+          id: linkedParentUser2.id,
+          name: linkedParentUser2.name,
+          email: linkedParentUser2.email,
+          phone: linkedParentUser2.phone || null,
+          relationship: "Primary Guardian",
+          username: linkedParentUser2.username
+        } : null,
+        academicStanding: assignedTier2,
+        earnedTestBadges: earnedTestBadges2,
+        earnedOverallBadges: earnedOverallBadges2,
+        totalSubmissions: totalExams2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const student = req.user;
   const linkedParentUser = users.find(
     (u) => u.role === "parent" && (u.id === student.parentId || u.childrenIds && u.childrenIds.includes(student.id))
   );
-  const studentSubmissions = submissions.filter((s) => s.studentId === student.id);
+  const studentSubmissions = getActiveSubmissions().filter((s) => s.studentId === student.id);
   const totalExams = studentSubmissions.length;
   const avgScore = totalExams > 0 ? Math.round(studentSubmissions.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams) : student.bonusPoints ? Math.min(100, Math.round(student.bonusPoints / 3)) : 85;
   let assignedTier = academicConfig.standingTiers[academicConfig.standingTiers.length - 1];
@@ -4600,9 +13628,13 @@ app.get("/api/student/profile", requireAuth, requireRole("student"), (req, res) 
       earnedOverallBadges.push(rule);
     }
   });
+  const studentClass = classes.find((c) => c.id === student.classId);
+  const studentDiv = divisions.find((d) => d.id === student.divisionId);
   res.json({
     student: {
       ...publicUser(student),
+      className: studentClass?.name || null,
+      divisionName: studentDiv?.name || null,
       averagePercentage: avgScore,
       academicStanding: assignedTier
     },
@@ -4621,46 +13653,172 @@ app.get("/api/student/profile", requireAuth, requireRole("student"), (req, res) 
     }
   });
 });
-app.get("/api/exams/:id/take", requireAuth, requireRole("student"), (req, res) => {
+app.get("/api/exams/:id/take", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const student2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const exam2 = await repos.exams.findById(id2);
+      if (!exam2) return res.status(404).json({ error: "Exam not found" });
+      const existingSub = await repos.attemptsAndSubmissions.findActiveSubmission(exam2.id, student2.id);
+      const { matchesClass, matchesDiv } = doesExamMatchStudent(exam2, student2);
+      if (exam2.status !== "published") {
+        return res.status(403).json({ error: "This examination is not currently published.", locked: true });
+      }
+      if (!matchesClass || !matchesDiv) {
+        return res.status(403).json({ error: "This examination is not assigned to your class or division.", locked: true });
+      }
+      if (existingSub) {
+        return res.status(403).json({ error: "You have already submitted this examination.", locked: true });
+      }
+      const now3 = /* @__PURE__ */ new Date();
+      if (now3 < new Date(exam2.startTime)) {
+        return res.status(403).json({ error: "This examination has not started yet.", locked: true });
+      }
+      if (now3 > new Date(exam2.endTime)) {
+        return res.status(403).json({ error: "The examination window has closed.", locked: true });
+      }
+      let attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
+        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        examId: exam2.id,
+        studentId: student2.id,
+        startedAt: now3.toISOString(),
+        savedAnswers: {},
+        serverViolationCount: 0,
+        processedEventIds: [],
+        status: "in_progress",
+        rescheduled: false
+      });
+      const timing2 = getAttemptTiming(exam2, attempt2, now3.getTime());
+      const serverViolationCount2 = Number(attempt2.serverViolationCount) || 0;
+      if (attempt2.status === "completed" || attempt2.status === "expired" || timing2.isExpired) {
+        if (attempt2.status === "in_progress" && timing2.isExpired) {
+          const expiredAttempt = await repos.attemptsAndSubmissions.markAttemptExpired(attempt2.id);
+          if (expiredAttempt) attempt2 = expiredAttempt;
+        }
+        return res.status(403).json({
+          error: attempt2.status === "completed" ? "Exam attempt is already completed." : "Your personal examination timer has expired. This attempt is now locked.",
+          locked: true,
+          expired: true,
+          withinGrace: attempt2.status !== "completed" && !timing2.isBeyondGrace,
+          attemptStatus: attempt2.status === "completed" ? "completed" : "expired",
+          remainingSeconds: 0,
+          serverViolationCount: serverViolationCount2,
+          attempt: {
+            id: attempt2.id,
+            startedAt: attempt2.startedAt,
+            savedAnswers: attempt2.savedAnswers || {},
+            remainingSeconds: 0,
+            serverViolationCount: serverViolationCount2,
+            status: attempt2.status === "completed" ? "completed" : "expired"
+          }
+        });
+      }
+      const sanitizedQuestions2 = (exam2.questions || []).map((q) => {
+        const canonicalType = normalizeQuestionType(q.type, "single") || q.type;
+        return {
+          id: q.id,
+          text: q.text,
+          type: canonicalType,
+          options: safeOptionsArray(q.options),
+          points: getQuestionPoints(q, 1),
+          imageUrl: q.imageUrl
+        };
+      });
+      return res.json({
+        exam: {
+          id: exam2.id,
+          title: exam2.title,
+          description: exam2.description,
+          subjectId: exam2.subjectId,
+          classId: exam2.classId,
+          divisionId: exam2.divisionId,
+          teacherId: exam2.teacherId,
+          durationMinutes: timing2.durationMinutes,
+          totalMarks: exam2.totalMarks,
+          passingScore: exam2.passingScore,
+          endTime: exam2.endTime,
+          questions: sanitizedQuestions2
+        },
+        questions: sanitizedQuestions2,
+        attempt: {
+          id: attempt2.id,
+          startedAt: attempt2.startedAt,
+          savedAnswers: attempt2.savedAnswers || {},
+          remainingSeconds: timing2.remainingSeconds,
+          serverViolationCount: serverViolationCount2,
+          status: attempt2.status
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const student = req.user;
   const exam = exams.find((e) => e.id === id);
   if (!exam) return res.status(404).json({ error: "Exam not found" });
   const check = canStudentTakeExam(student, exam);
   if (!check.allowed) {
-    return res.status(check.status).json({ error: check.error });
+    return res.status(check.status).json({ error: check.error, locked: check.status === 403 });
   }
-  let attempt = examAttempts.find((a) => a.examId === exam.id && a.studentId === student.id);
+  let attempt = getActiveExamAttempt(exam.id, student.id);
   const now2 = /* @__PURE__ */ new Date();
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${student.id.slice(-4)}`,
+      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: now2.toISOString(),
       savedAnswers: {},
+      serverViolationCount: 0,
+      processedEventIds: [],
       status: "in_progress"
     };
     examAttempts.push(attempt);
     saveStateToDisk();
   }
-  const totalDurationSec = (exam.durationMinutes || 30) * 60;
-  const startedAtMs = new Date(attempt.startedAt).getTime();
-  const elapsedSec = Math.max(0, Math.floor((now2.getTime() - startedAtMs) / 1e3));
-  let remainingSeconds = Math.max(0, totalDurationSec - elapsedSec);
-  if (exam.endTime) {
-    const endMs = new Date(exam.endTime).getTime();
-    const untilEndSec = Math.max(0, Math.floor((endMs - now2.getTime()) / 1e3));
-    remainingSeconds = Math.min(remainingSeconds, untilEndSec);
+  const timing = getAttemptTiming(exam, attempt, now2.getTime());
+  const serverViolationCount = Math.max(
+    Number(attempt.serverViolationCount) || 0,
+    getExamCheatingAuditsForAttempt(student.id, exam.id, attempt.id).length
+  );
+  if (attempt.status === "completed" || attempt.status === "expired" || timing.isExpired) {
+    if (attempt.status === "in_progress" && timing.isExpired) {
+      attempt.status = "expired";
+      attempt.expiredAt = now2.toISOString();
+      saveStateToDisk();
+    }
+    return res.status(403).json({
+      error: attempt.status === "completed" ? "Exam attempt is already completed." : "Your personal examination timer has expired. This attempt is now locked.",
+      locked: true,
+      expired: true,
+      withinGrace: attempt.status !== "completed" && !timing.isBeyondGrace,
+      attemptStatus: attempt.status === "completed" ? "completed" : "expired",
+      remainingSeconds: 0,
+      serverViolationCount,
+      attempt: {
+        id: attempt.id,
+        startedAt: attempt.startedAt,
+        savedAnswers: attempt.savedAnswers || {},
+        remainingSeconds: 0,
+        serverViolationCount,
+        status: attempt.status === "completed" ? "completed" : "expired"
+      }
+    });
   }
-  const sanitizedQuestions = (exam.questions || []).map((q) => ({
-    id: q.id,
-    text: q.text,
-    type: q.type,
-    options: q.options,
-    points: q.points,
-    imageUrl: q.imageUrl
-  }));
+  const sanitizedQuestions = (exam.questions || []).map((q) => {
+    const canonicalType = normalizeQuestionType(q.type, "single") || q.type;
+    return {
+      id: q.id,
+      text: q.text,
+      type: canonicalType,
+      options: safeOptionsArray(q.options),
+      points: getQuestionPoints(q, 1),
+      imageUrl: q.imageUrl
+    };
+  });
   res.json({
     exam: {
       id: exam.id,
@@ -4670,7 +13828,7 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), (req, res) =
       className: exam.className,
       divisionName: exam.divisionName,
       teacherName: exam.teacherName,
-      durationMinutes: exam.durationMinutes,
+      durationMinutes: timing.durationMinutes,
       totalMarks: exam.totalMarks,
       passingScore: exam.passingScore,
       endTime: exam.endTime,
@@ -4681,52 +13839,271 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), (req, res) =
       id: attempt.id,
       startedAt: attempt.startedAt,
       savedAnswers: attempt.savedAnswers || {},
-      remainingSeconds,
+      remainingSeconds: timing.remainingSeconds,
+      serverViolationCount,
       status: attempt.status
     }
   });
 });
-app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), (req, res) => {
+app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { answers: answers2 } = req.body;
+      const student2 = req.user;
+      if (!answers2 || typeof answers2 !== "object" || Array.isArray(answers2)) {
+        return res.status(400).json({ error: "answers object is required." });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const exam2 = await repos.exams.findById(id2);
+      if (!exam2) return res.status(404).json({ error: "Exam not found" });
+      const { matchesClass, matchesDiv } = doesExamMatchStudent(exam2, student2);
+      if (exam2.status !== "published" || !matchesClass || !matchesDiv) {
+        return res.status(403).json({ error: "Not authorized to access this exam.", locked: true });
+      }
+      const existingSub = await repos.attemptsAndSubmissions.findActiveSubmission(exam2.id, student2.id);
+      if (existingSub) {
+        return res.status(403).json({ error: "You have already submitted this examination.", locked: true });
+      }
+      const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
+        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        examId: id2,
+        studentId: student2.id,
+        startedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        savedAnswers: {},
+        serverViolationCount: 0,
+        processedEventIds: [],
+        status: "in_progress",
+        rescheduled: false
+      });
+      if (attempt2.status === "completed") {
+        return res.status(400).json({ error: "Exam attempt is already closed.", locked: true, attemptStatus: "completed" });
+      }
+      const timing2 = getAttemptTiming(exam2, attempt2, Date.now());
+      if (attempt2.status === "expired" || timing2.isExpired) {
+        return res.status(403).json({
+          error: "Your personal examination timer has expired. Further answer updates are not permitted.",
+          locked: true,
+          expired: true,
+          attemptStatus: "expired"
+        });
+      }
+      const updatedAttempt = await repos.attemptsAndSubmissions.saveAttemptAnswers(
+        attempt2.id,
+        answers2,
+        void 0,
+        { studentId: student2.id, now: /* @__PURE__ */ new Date() }
+      );
+      return res.json({
+        success: true,
+        savedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        remainingSeconds: timing2.remainingSeconds,
+        answerCount: Object.keys(updatedAttempt?.savedAnswers || {}).length
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { answers } = req.body;
   const student = req.user;
-  const alreadySubmitted = submissions.some((s) => s.examId === id && s.studentId === student.id && !s.rescheduled);
-  if (alreadySubmitted) {
-    return res.status(409).json({ error: "Exam has already been submitted." });
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    return res.status(400).json({ error: "answers object is required." });
   }
-  let attempt = examAttempts.find((a) => a.examId === id && a.studentId === student.id);
+  const exam = exams.find((e) => e.id === id);
+  const eligibility = canStudentTakeExam(student, exam);
+  if (!eligibility.allowed) {
+    return res.status(eligibility.status).json({ error: eligibility.error, locked: eligibility.status === 403 });
+  }
+  let attempt = getActiveExamAttempt(id, student.id);
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${student.id.slice(-4)}`,
+      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
       examId: id,
       studentId: student.id,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
       savedAnswers: {},
+      serverViolationCount: 0,
+      processedEventIds: [],
       status: "in_progress"
     };
     examAttempts.push(attempt);
   }
   if (attempt.status === "completed") {
-    return res.status(400).json({ error: "Exam attempt is already closed." });
+    return res.status(400).json({ error: "Exam attempt is already closed.", locked: true, attemptStatus: "completed" });
   }
-  attempt.savedAnswers = { ...attempt.savedAnswers || {}, ...answers || {} };
+  const timing = getAttemptTiming(exam, attempt, Date.now());
+  if (attempt.status === "expired" || timing.isExpired) {
+    return res.status(403).json({
+      error: "Your personal examination timer has expired. Further answer updates are not permitted.",
+      locked: true,
+      expired: true,
+      attemptStatus: "expired"
+    });
+  }
+  attempt.savedAnswers = { ...attempt.savedAnswers || {}, ...answers };
   attempt.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
   saveStateToDisk();
   res.json({
     success: true,
     savedAt: attempt.updatedAt,
+    remainingSeconds: timing.remainingSeconds,
     answerCount: Object.keys(attempt.savedAnswers).length
   });
 });
-app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res) => {
+app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { answers: answers2, cheatingLog: cheatingLog2 } = req.body;
+      const student2 = req.user;
+      const idempotencyKey2 = req.headers["idempotency-key"] || req.body?.idempotencyKey;
+      const repos = runtimeStorage.getRepositories();
+      const exam2 = await repos.exams.findById(id2);
+      if (!exam2) return res.status(404).json({ error: "Exam not found" });
+      if (idempotencyKey2) {
+        const existing = await repos.attemptsAndSubmissions.findByIdempotencyKey(exam2.id, student2.id, idempotencyKey2);
+        if (existing) {
+          return res.status(200).json({
+            message: "Submission replayed idempotently",
+            score: existing.score,
+            totalMarks: existing.totalMarks,
+            percentage: existing.percentage,
+            passed: existing.passed,
+            submission: existing,
+            result: {
+              score: existing.score,
+              totalMarks: existing.totalMarks,
+              percentage: existing.percentage,
+              passed: existing.passed,
+              bonusPointsAwarded: existing.bonusPointsAwarded,
+              cheatingFlagged: existing.cheatingFlagged
+            },
+            idempotentReplay: true
+          });
+        }
+      }
+      const { matchesClass: matchesClass2, matchesDiv: matchesDiv2 } = doesExamMatchStudent(exam2, student2);
+      if (exam2.status !== "published" || !matchesClass2 || !matchesDiv2) {
+        return res.status(403).json({ error: "Not authorized to submit this examination.", locked: true });
+      }
+      const alreadySubmitted2 = await repos.attemptsAndSubmissions.findActiveSubmission(exam2.id, student2.id);
+      if (alreadySubmitted2) {
+        return res.status(409).json({ error: "You have already submitted this examination.", submission: alreadySubmitted2 });
+      }
+      const attempt2 = await repos.attemptsAndSubmissions.getActiveAttempt(exam2.id, student2.id);
+      const effectiveAnswers2 = answers2 && typeof answers2 === "object" && !Array.isArray(answers2) ? { ...attempt2?.savedAnswers || {}, ...answers2 } : { ...attempt2?.savedAnswers || {} };
+      const questions2 = Array.isArray(exam2.questions) ? exam2.questions : [];
+      let score2 = 0;
+      let totalMarks2 = 0;
+      let hasSubjectiveQuestions2 = false;
+      const questionEvaluations2 = {};
+      questions2.forEach((q) => {
+        const ans = effectiveAnswers2[q.id];
+        const evalRes = gradeQuestionResponse(q, ans);
+        totalMarks2 += evalRes.maxPoints;
+        score2 += evalRes.awardedPoints;
+        if (evalRes.pendingManual) hasSubjectiveQuestions2 = true;
+        questionEvaluations2[q.id] = {
+          canonicalType: evalRes.canonicalType,
+          maxPoints: evalRes.maxPoints,
+          awardedPoints: evalRes.awardedPoints,
+          isCorrect: evalRes.isCorrect,
+          pendingManual: evalRes.pendingManual
+        };
+      });
+      const clampedScore2 = totalMarks2 > 0 ? Math.max(0, Math.min(totalMarks2, Math.round(score2 * 100) / 100)) : 0;
+      const percentage2 = totalMarks2 > 0 && Number.isFinite(clampedScore2) ? Math.max(0, Math.min(100, Math.round(clampedScore2 / totalMarks2 * 100))) : 0;
+      const rawPassScore2 = exam2.passingScore !== void 0 && exam2.passingScore !== null ? Number(exam2.passingScore) : 40;
+      const effectivePassingScore2 = Number.isFinite(rawPassScore2) ? rawPassScore2 : 40;
+      const evaluationStatus2 = hasSubjectiveQuestions2 ? "pending_manual" : "evaluated";
+      const passed2 = hasSubjectiveQuestions2 ? null : percentage2 >= effectivePassingScore2;
+      const bonusAwarded2 = hasSubjectiveQuestions2 ? 0 : percentage2;
+      const clientViolationCount2 = Math.max(0, Number(cheatingLog2?.violationCount) || 0);
+      const violationCount2 = Math.max(Number(attempt2?.serverViolationCount) || 0, clientViolationCount2);
+      const cheatingFlagged2 = violationCount2 >= 3 || cheatingLog2?.cheatingFlagged === true;
+      const submittedIso2 = (/* @__PURE__ */ new Date()).toISOString();
+      const created = await repos.attemptsAndSubmissions.createSubmission(
+        {
+          id: `subm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          examId: exam2.id,
+          studentId: student2.id,
+          classId: exam2.classId,
+          divisionId: exam2.divisionId,
+          answers: effectiveAnswers2,
+          questionEvaluations: questionEvaluations2,
+          evaluationStatus: evaluationStatus2,
+          status: hasSubjectiveQuestions2 ? "pending_evaluation" : "evaluated",
+          manualGrades: {},
+          feedback: {},
+          score: clampedScore2,
+          totalMarks: totalMarks2,
+          percentage: percentage2,
+          passed: passed2,
+          bonusPointsAwarded: bonusAwarded2,
+          bonusPointsReversed: false,
+          submittedAt: submittedIso2,
+          cheatingFlagged: cheatingFlagged2,
+          cheatingDetails: {
+            violationCount: violationCount2,
+            blurTimestamps: cheatingLog2?.blurTimestamps || [],
+            reason: cheatingFlagged2 ? `Exceeded 2 window blur warnings (Total ${violationCount2} focus losses detected). Exam force-submitted.` : violationCount2 > 0 ? `${violationCount2} minor focus loss warnings logged.` : "Clean session with no tab switches."
+          },
+          rescheduled: false,
+          deleted: false,
+          idempotencyKey: idempotencyKey2 || null
+        },
+        void 0,
+        { now: /* @__PURE__ */ new Date(), enforceDeadline: true }
+      );
+      if (cheatingFlagged2 || violationCount2 > 0) {
+        await repos.attemptsAndSubmissions.recordCheatingAudit({
+          id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          attemptId: attempt2?.id || null,
+          superseded: false,
+          timestamp: submittedIso2,
+          studentId: student2.id,
+          studentName: student2.name,
+          studentRollNo: student2.rollNo || "NRES-ST-001",
+          examId: exam2.id,
+          examTitle: exam2.title,
+          violationCount: violationCount2,
+          actionTaken: cheatingFlagged2 ? "Flagged & Force-Submitted" : violationCount2 === 2 ? "Warning 2" : "Warning 1",
+          details: cheatingFlagged2 ? "Exceeded 2 window blur warnings. Force-submitted with malpractice cheating flag." : `${violationCount2} window focus losses recorded during exam session.`
+        });
+      }
+      const [hydratedCreated] = await hydratePgSubmissions([created]);
+      return res.status(201).json({
+        message: "Examination submitted and graded",
+        score: created.score,
+        totalMarks: created.totalMarks,
+        percentage: created.percentage,
+        passed: created.passed,
+        submission: hydratedCreated,
+        result: {
+          score: created.score,
+          totalMarks: created.totalMarks,
+          percentage: created.percentage,
+          passed: created.passed,
+          bonusPointsAwarded: created.bonusPointsAwarded,
+          cheatingFlagged: created.cheatingFlagged
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { answers, cheatingLog } = req.body;
   const student = req.user;
   const idempotencyKey = req.headers["idempotency-key"] || req.body?.idempotencyKey;
   const exam = exams.find((e) => e.id === id);
   if (!exam) return res.status(404).json({ error: "Exam not found" });
+  const activeSubs = getActiveSubmissions();
   if (idempotencyKey) {
-    const existing = submissions.find((s) => s.idempotencyKey === idempotencyKey);
+    const existing = activeSubs.find(
+      (s) => s.idempotencyKey === idempotencyKey && s.studentId === student.id && s.examId === exam.id
+    );
     if (existing) {
       return res.status(200).json({
         message: "Submission replayed idempotently",
@@ -4754,15 +14131,11 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res
   if (exam.startTime && now2 < new Date(exam.startTime)) {
     return res.status(400).json({ error: "Examination window has not opened yet." });
   }
-  if (exam.endTime && now2.getTime() > new Date(exam.endTime).getTime() + 5 * 60 * 1e3) {
-    return res.status(400).json({ error: "Examination window has expired." });
-  }
-  const matchesClass = !exam.classId || exam.classId === student.classId || exam.targetClassId === student.classId;
-  const matchesDiv = !exam.divisionId || exam.divisionId === "all" || exam.targetDivisionId === "all" || exam.divisionId === student.divisionId || exam.targetDivisionId === student.divisionId;
+  const { matchesClass, matchesDiv } = doesExamMatchStudent(exam, student);
   if (!matchesClass || !matchesDiv) {
     return res.status(403).json({ error: "This examination is not assigned to your class and division." });
   }
-  const alreadySubmitted = submissions.find((s) => s.examId === exam.id && s.studentId === student.id && !s.rescheduled);
+  const alreadySubmitted = activeSubs.find((s) => s.examId === exam.id && s.studentId === student.id);
   if (alreadySubmitted) {
     if (idempotencyKey) {
       return res.status(200).json({
@@ -4785,41 +14158,65 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res
     }
     return res.status(409).json({ error: "You have already submitted this exam. Duplicate submissions are not permitted." });
   }
+  const attempt = getActiveExamAttempt(exam.id, student.id);
+  if (attempt && attempt.status === "completed") {
+    return res.status(409).json({ error: "Exam attempt is already completed and cannot accept further submissions.", locked: true });
+  }
+  const timing = getAttemptTiming(exam, attempt, now2.getTime());
+  if (timing.isBeyondGrace) {
+    return res.status(403).json({
+      error: "Submission rejected: your personal examination timer and transmission grace window have expired.",
+      locked: true,
+      expired: true
+    });
+  }
+  const effectiveAnswers = answers !== void 0 && answers !== null && typeof answers === "object" && !Array.isArray(answers) ? answers : attempt?.savedAnswers || {};
   let score = 0;
+  let computedTotal = 0;
+  let hasSubjectiveQuestions = false;
+  const questionEvaluations = {};
   const questions = exam.questions || [];
-  const computedTotal = questions.reduce((sum, q) => sum + (Number(q.points) || 0), 0);
-  const totalMarks = computedTotal > 0 ? computedTotal : Number(exam.totalMarks) || 10;
   questions.forEach((q) => {
-    const studentAns = answers ? answers[q.id] : void 0;
-    const pts = Number(q.points) || 1;
-    if (studentAns !== void 0 && studentAns !== null && studentAns !== "") {
-      if (q.type === "single" || q.type === "true_false" || q.type === "mcq") {
-        if (String(studentAns).trim().toLowerCase() === String(q.correctAnswer ?? "").trim().toLowerCase()) {
-          score += pts;
-        }
-      } else if (q.type === "multi" || q.type === "multiple") {
-        const correctList = (Array.isArray(q.correctAnswer) ? q.correctAnswer : [q.correctAnswer]).map(String).sort();
-        const studentList = (Array.isArray(studentAns) ? studentAns : [studentAns]).map(String).sort();
-        const isExactMatch = correctList.length === studentList.length && correctList.every((val, i) => val === studentList[i]);
-        if (isExactMatch) {
-          score += pts;
-        }
-      } else if (q.type === "short" || q.type === "text") {
-        if (q.correctAnswer != null && String(studentAns).trim().toLowerCase() === String(q.correctAnswer).trim().toLowerCase()) {
-          score += pts;
-        }
-      }
+    const studentAns = effectiveAnswers ? effectiveAnswers[q.id] : void 0;
+    const evalRes = gradeQuestionResponse(q, studentAns);
+    computedTotal += evalRes.maxPoints;
+    if (evalRes.pendingManual) {
+      hasSubjectiveQuestions = true;
+    } else {
+      score += evalRes.awardedPoints;
     }
+    questionEvaluations[q.id] = {
+      canonicalType: evalRes.canonicalType,
+      maxPoints: evalRes.maxPoints,
+      awardedPoints: evalRes.awardedPoints,
+      isCorrect: evalRes.isCorrect,
+      pendingManual: evalRes.pendingManual
+    };
   });
-  const percentage = totalMarks > 0 ? Math.round(score / totalMarks * 100) : 0;
-  const passed = percentage >= (exam.passingScore || 40);
-  const bonusAwarded = percentage;
-  student.bonusPoints = (student.bonusPoints || 0) + bonusAwarded;
-  const violationCount = Number(cheatingLog?.violationCount) || 0;
+  const totalMarks = questions.length > 0 ? computedTotal : getQuestionPoints({ points: exam.totalMarks }, 0);
+  const clampedScore = totalMarks > 0 ? Math.max(0, Math.min(totalMarks, Math.round(score * 100) / 100)) : 0;
+  const percentage = totalMarks > 0 && Number.isFinite(clampedScore) ? Math.max(0, Math.min(100, Math.round(clampedScore / totalMarks * 100))) : 0;
+  const rawPassScore = exam.passingScore !== void 0 && exam.passingScore !== null ? Number(exam.passingScore) : 40;
+  const effectivePassingScore = Number.isFinite(rawPassScore) ? rawPassScore : 40;
+  const evaluationStatus = hasSubjectiveQuestions ? "pending_manual" : "evaluated";
+  const passed = hasSubjectiveQuestions ? null : percentage >= effectivePassingScore;
+  const bonusAwarded = hasSubjectiveQuestions ? 0 : percentage;
+  if (bonusAwarded > 0) {
+    student.bonusPoints = (Number(student.bonusPoints) || 0) + bonusAwarded;
+  }
+  const serverAuditEntries = getExamCheatingAuditsForAttempt(student.id, exam.id, attempt?.id || null);
+  const serverMaxViolation = serverAuditEntries.reduce(
+    (maxVal, entry) => Math.max(maxVal, Number(entry.violationCount) || 1),
+    Number(attempt?.serverViolationCount) || 0
+  );
+  const clientViolationCount = Math.max(0, Number(cheatingLog?.violationCount) || 0);
+  const violationCount = Math.max(serverMaxViolation, serverAuditEntries.length, clientViolationCount);
   const cheatingFlagged = violationCount >= 3 || cheatingLog?.cheatingFlagged === true;
-  if (violationCount > 0) {
+  if (clientViolationCount > serverMaxViolation && violationCount > 0) {
     cheatingAudits.unshift({
-      id: `cht-${Date.now()}`,
+      id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+      attemptId: attempt?.id || null,
+      superseded: false,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
       studentId: student.id,
       studentName: student.name,
@@ -4832,8 +14229,10 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res
     });
     if (cheatingAudits.length > 500) cheatingAudits.pop();
   }
+  const submittedIso = (/* @__PURE__ */ new Date()).toISOString();
   const newSubmission = {
-    id: `subm-${Date.now()}`,
+    id: `subm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    attemptId: attempt?.id || null,
     examId: exam.id,
     examTitle: exam.title,
     subjectName: exam.subjectName,
@@ -4842,13 +14241,19 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res
     studentRollNo: student.rollNo || "NRES-ST-001",
     classId: exam.classId,
     divisionId: exam.divisionId,
-    answers: answers || {},
-    score,
+    answers: effectiveAnswers,
+    questionEvaluations,
+    hasSubjectiveQuestions,
+    evaluationStatus,
+    status: hasSubjectiveQuestions ? "pending_evaluation" : "evaluated",
+    manualGrades: {},
+    score: clampedScore,
     totalMarks,
     percentage,
     passed,
     bonusPointsAwarded: bonusAwarded,
-    submittedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    bonusPointsReversed: false,
+    submittedAt: submittedIso,
     cheatingFlagged,
     cheatingDetails: {
       violationCount,
@@ -4859,47 +14264,185 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), (req, res
     idempotencyKey: idempotencyKey || null
   };
   submissions.unshift(newSubmission);
-  const attempt = examAttempts.find((a) => a.examId === exam.id && a.studentId === student.id);
   if (attempt) {
     attempt.status = "completed";
-    attempt.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    attempt.completedAt = submittedIso;
+    attempt.serverViolationCount = violationCount;
+  } else {
+    examAttempts.push({
+      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      examId: exam.id,
+      studentId: student.id,
+      startedAt: submittedIso,
+      completedAt: submittedIso,
+      savedAnswers: effectiveAnswers,
+      serverViolationCount: violationCount,
+      processedEventIds: [],
+      status: "completed"
+    });
+  }
+  notifyStudentExamEvent(exam, student, "submitted", newSubmission.id);
+  if (!hasSubjectiveQuestions) {
+    notifyStudentExamEvent(exam, student, "results_published", newSubmission.id);
   }
   saveStateToDisk();
   res.status(201).json({
-    message: "Examination submitted and auto-graded successfully",
-    score,
+    message: hasSubjectiveQuestions ? "Examination submitted; objective questions graded and subjective responses queued for manual evaluation" : "Examination submitted and auto-graded successfully",
+    score: clampedScore,
     totalMarks,
     percentage,
     passed,
+    evaluationStatus,
     submission: newSubmission,
     result: {
-      score,
+      score: clampedScore,
       totalMarks,
       percentage,
       passed,
+      evaluationStatus,
+      hasSubjectiveQuestions,
       bonusPointsAwarded: bonusAwarded,
       newTotalBonusPoints: student.bonusPoints,
       cheatingFlagged,
+      violationCount,
       isWindowClosed: /* @__PURE__ */ new Date() > new Date(exam.endTime)
     }
   });
 });
-app.get("/api/exams/:id/review", requireAuth, (req, res) => {
+app.get("/api/exams/:id/review", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const caller2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const exam2 = await repos.exams.findById(id2);
+      if (!exam2) return res.status(404).json({ error: "Exam not found" });
+      let submission2 = null;
+      if (caller2.role === "student") {
+        submission2 = await repos.attemptsAndSubmissions.findActiveSubmission(id2, caller2.id);
+      } else if (caller2.role === "parent") {
+        const studentIdQuery = req.query.studentId || "";
+        const childIds = await repos.userAuth.getLinkedChildIds(caller2.id);
+        if (studentIdQuery) {
+          if (!childIds.includes(studentIdQuery)) {
+            return res.status(403).json({ error: "Access denied: you can only review submissions for your linked children." });
+          }
+          submission2 = await repos.attemptsAndSubmissions.findActiveSubmission(id2, studentIdQuery);
+        } else {
+          for (const cid of childIds) {
+            submission2 = await repos.attemptsAndSubmissions.findActiveSubmission(id2, cid);
+            if (submission2) break;
+          }
+        }
+      } else if (caller2.role === "teacher") {
+        const examClassId = exam2.classId || "";
+        if (exam2.teacherId !== caller2.id && !canTeacherAccessClass(caller2, examClassId)) {
+          return res.status(403).json({ error: "Access denied: you are not authorized to review submissions for this examination." });
+        }
+        const studentIdQuery = req.query.studentId || "";
+        if (studentIdQuery) {
+          const targetStudent = await repos.userAuth.findById(studentIdQuery);
+          if (targetStudent && !canTeacherAccessClass(caller2, targetStudent.classId)) {
+            return res.status(403).json({ error: "Access denied: student is outside your assigned classes." });
+          }
+          submission2 = await repos.attemptsAndSubmissions.findActiveSubmission(id2, studentIdQuery);
+        } else {
+          const list = await repos.attemptsAndSubmissions.listSubmissions({ examId: id2 }, { page: 1, limit: 100 });
+          submission2 = list.items.find((s) => canTeacherAccessClass(caller2, s.classId)) || null;
+        }
+      } else if (caller2.role === "superadmin") {
+        const studentIdQuery = req.query.studentId || "";
+        if (studentIdQuery) {
+          submission2 = await repos.attemptsAndSubmissions.findActiveSubmission(id2, studentIdQuery);
+        } else {
+          const list = await repos.attemptsAndSubmissions.listSubmissions({ examId: id2 }, { page: 1, limit: 1 });
+          submission2 = list.items[0] || null;
+        }
+      }
+      if (!submission2) {
+        return res.status(404).json({ error: "No submission record found for this examination." });
+      }
+      const isWindowClosed2 = /* @__PURE__ */ new Date() > new Date(exam2.endTime);
+      if ((caller2.role === "student" || caller2.role === "parent") && !isWindowClosed2) {
+        return res.status(403).json({
+          error: "Exam review is locked until the entire examination window closes.",
+          locked: true,
+          windowClosesAt: exam2.endTime
+        });
+      }
+      const reviewQuestions = (exam2.questions || []).map((q) => {
+        const studentAnswer = submission2.answers?.[q.id] ?? null;
+        const evalRes = gradeQuestionResponse(q, studentAnswer, submission2.manualGrades?.[q.id]);
+        return {
+          id: q.id,
+          text: q.text,
+          type: evalRes.canonicalType,
+          options: safeOptionsArray(q.options),
+          points: evalRes.maxPoints,
+          awardedPoints: evalRes.awardedPoints,
+          pendingManual: evalRes.pendingManual,
+          studentAnswer,
+          correctAnswer: evalRes.canonicalType === "subjective" ? void 0 : q.correctAnswer,
+          explanation: q.explanation || null,
+          isCorrect: evalRes.isCorrect
+        };
+      });
+      return res.json({
+        exam: {
+          id: exam2.id,
+          title: exam2.title,
+          subjectId: exam2.subjectId,
+          classId: exam2.classId,
+          divisionId: exam2.divisionId,
+          totalMarks: exam2.totalMarks,
+          passingScore: exam2.passingScore,
+          endTime: exam2.endTime
+        },
+        submission: submission2,
+        questions: reviewQuestions
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const caller = req.user;
   const exam = exams.find((e) => e.id === id);
   if (!exam) return res.status(404).json({ error: "Exam not found" });
+  const activeSubs = getActiveSubmissions();
   let submission = null;
   if (caller.role === "student") {
-    submission = submissions.find((s) => s.examId === id && s.studentId === caller.id);
+    submission = activeSubs.find((s) => s.examId === id && s.studentId === caller.id);
   } else if (caller.role === "parent") {
     const studentIdQuery = req.query.studentId || "";
-    submission = submissions.find(
-      (s) => s.examId === id && (caller.childrenIds || []).includes(s.studentId) && (!studentIdQuery || s.studentId === studentIdQuery)
-    );
-  } else if (caller.role === "teacher" || caller.role === "superadmin") {
+    if (studentIdQuery) {
+      const targetStudent = users.find((u) => u.id === studentIdQuery);
+      if (!targetStudent || !canParentAccessStudent(caller, targetStudent)) {
+        return res.status(403).json({ error: "Access denied: you can only review submissions for your linked children." });
+      }
+      submission = activeSubs.find((s) => s.examId === id && s.studentId === studentIdQuery);
+    } else {
+      const childIds = getParentLinkedChildIds(caller);
+      submission = activeSubs.find((s) => s.examId === id && childIds.has(s.studentId));
+    }
+  } else if (caller.role === "teacher") {
+    const examClassId = exam.classId || exam.targetClassId || "";
+    if (exam.teacherId !== caller.id && !canTeacherAccessClass(caller, examClassId)) {
+      return res.status(403).json({ error: "Access denied: you are not authorized to review submissions for this examination." });
+    }
     const studentIdQuery = req.query.studentId || "";
-    submission = studentIdQuery ? submissions.find((s) => s.examId === id && s.studentId === studentIdQuery) : submissions.find((s) => s.examId === id);
+    if (studentIdQuery) {
+      const targetStudent = users.find((u) => u.id === studentIdQuery && u.role === "student");
+      if (targetStudent && !canTeacherAccessClass(caller, targetStudent.classId)) {
+        return res.status(403).json({ error: "Access denied: student is outside your assigned classes." });
+      }
+      submission = activeSubs.find((s) => s.examId === id && s.studentId === studentIdQuery);
+    } else {
+      submission = activeSubs.find((s) => s.examId === id && canTeacherAccessClass(caller, s.classId));
+    }
+  } else if (caller.role === "superadmin") {
+    const studentIdQuery = req.query.studentId || "";
+    submission = studentIdQuery ? activeSubs.find((s) => s.examId === id && s.studentId === studentIdQuery) : activeSubs.find((s) => s.examId === id);
   }
   if (!submission) {
     return res.status(404).json({ error: "No submission found for this exam." });
@@ -4934,17 +14477,27 @@ app.get("/api/exams/:id/review", requireAuth, (req, res) => {
       }
     });
   }
-  const questionsWithAnswers = (exam.questions || []).map((q) => ({
-    id: q.id,
-    text: q.text,
-    type: q.type,
-    options: q.options,
-    points: q.points,
-    imageUrl: q.imageUrl,
-    correctAnswer: q.correctAnswer,
-    explanation: q.explanation,
-    studentAnswer: submission.answers ? submission.answers[q.id] : void 0
-  }));
+  const questionsWithAnswers = (exam.questions || []).map((q) => {
+    const studentAnswer = submission.answers ? submission.answers[q.id] : void 0;
+    const manualGrade = submission.manualGrades && typeof submission.manualGrades[q.id] === "number" ? submission.manualGrades[q.id] : void 0;
+    const evalRes = gradeQuestionResponse(q, studentAnswer, manualGrade);
+    return {
+      id: q.id,
+      text: q.text,
+      type: normalizeQuestionType(q.type, "single") || q.type,
+      options: safeOptionsArray(q.options),
+      points: getQuestionPoints(q, 1),
+      tolerance: q.tolerance,
+      imageUrl: q.imageUrl,
+      correctAnswer: q.correctAnswer,
+      explanation: q.explanation,
+      studentAnswer,
+      awardedPoints: evalRes.awardedPoints,
+      isCorrect: evalRes.isCorrect,
+      pendingManual: evalRes.pendingManual,
+      teacherFeedback: submission.feedback ? submission.feedback[q.id] : void 0
+    };
+  });
   res.json({
     locked: false,
     examTitle: exam.title,
@@ -4953,10 +14506,63 @@ app.get("/api/exams/:id/review", requireAuth, (req, res) => {
     questions: questionsWithAnswers
   });
 });
-app.get("/api/parent/children", requireAuth, requireRole("parent", "superadmin"), (req, res) => {
-  const targetParent = req.user.role === "superadmin" && req.query.parentId ? users.find((u) => u.id === req.query.parentId && u.role === "parent") || req.user : req.user;
-  if (!targetParent) return res.status(404).json({ error: "Parent not found" });
-  const children = users.filter((u) => (targetParent.childrenIds || []).includes(u.id));
+app.get("/api/parent/children", requireAuth, requireRole("parent", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      let targetParent2 = req.user;
+      if (req.user.role === "superadmin") {
+        const requestedParentId = typeof req.query.parentId === "string" ? req.query.parentId.trim() : "";
+        if (requestedParentId) {
+          const explicitParent = await repos.userAuth.findById(requestedParentId);
+          if (!explicitParent) {
+            return res.status(404).json({ error: "Selected parent account was not found." });
+          }
+          if (explicitParent.role !== "parent") {
+            return res.status(400).json({ error: "Selected user ID is not a parent account." });
+          }
+          targetParent2 = await hydratePgUserForAuth(explicitParent);
+        } else {
+          return res.json({ parent: publicUser(req.user), children: [] });
+        }
+      }
+      const childIds = await repos.userAuth.getLinkedChildIds(targetParent2.id);
+      const [allCls, allDiv, ...childUsers] = await Promise.all([
+        repos.academicStructure.listClasses(),
+        repos.academicStructure.listDivisions(),
+        ...childIds.map((cid) => repos.userAuth.findById(cid))
+      ]);
+      const childrenWithClasses2 = childUsers.filter((ch) => Boolean(ch && ch.role === "student")).map((ch) => {
+        const cls = allCls.find((c) => c.id === ch.classId);
+        const div = allDiv.find((d) => d.id === ch.divisionId);
+        return {
+          ...ch,
+          className: cls?.name || "Standard 10",
+          divisionName: div?.name || "Division A"
+        };
+      });
+      return res.json({ parent: publicUser(targetParent2), children: childrenWithClasses2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  let targetParent = req.user;
+  if (req.user.role === "superadmin") {
+    const requestedParentId = typeof req.query.parentId === "string" ? req.query.parentId.trim() : "";
+    if (requestedParentId) {
+      const explicitParent = users.find((u) => u.id === requestedParentId);
+      if (!explicitParent) {
+        return res.status(404).json({ error: "Selected parent account was not found." });
+      }
+      if (explicitParent.role !== "parent") {
+        return res.status(400).json({ error: "Selected user ID is not a parent account." });
+      }
+      targetParent = explicitParent;
+    } else {
+      return res.json({ parent: publicUser(req.user), children: [] });
+    }
+  }
+  const children = users.filter((u) => u.role === "student" && canParentAccessStudent(targetParent, u));
   const childrenWithClasses = children.map((ch) => {
     const cls = classes.find((c) => c.id === ch.classId);
     const div = divisions.find((d) => d.id === ch.divisionId);
@@ -4968,14 +14574,46 @@ app.get("/api/parent/children", requireAuth, requireRole("parent", "superadmin")
   });
   res.json({ parent: publicUser(targetParent), children: childrenWithClasses });
 });
-app.get("/api/parent/child/:studentId/results", requireAuth, (req, res) => {
+app.get("/api/parent/child/:studentId/results", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { studentId: studentId2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const student2 = await repos.userAuth.findById(studentId2);
+      if (!student2) return res.status(404).json({ error: "Child not found" });
+      const callerChildIds = req.user.role === "parent" ? await repos.userAuth.getLinkedChildIds(req.user.id) : [];
+      const allowed = req.user.role === "superadmin" || req.user.role === "parent" && callerChildIds.includes(student2.id) || req.user.role === "student" && req.user.id === student2.id || req.user.role === "teacher" && canTeacherAccessClass(req.user, student2.classId);
+      if (!allowed) {
+        return res.status(403).json({ error: "Access denied: You are not authorized to view this student's records." });
+      }
+      const [subsRes, allCls, allDiv] = await Promise.all([
+        repos.attemptsAndSubmissions.listSubmissions({ studentId: studentId2 }, { page: 1, limit: 1e3 }),
+        repos.academicStructure.listClasses(),
+        repos.academicStructure.listDivisions()
+      ]);
+      const childSubmissions2 = await hydratePgSubmissions(subsRes.items.filter((s) => !s.rescheduled && !s.deleted));
+      const childClass2 = allCls.find((c) => c.id === student2.classId);
+      const childDiv2 = allDiv.find((d) => d.id === student2.divisionId);
+      return res.json({
+        student: {
+          ...student2,
+          className: childClass2?.name || "Standard 10",
+          divisionName: childDiv2?.name || "Division A"
+        },
+        submissions: childSubmissions2,
+        results: childSubmissions2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { studentId } = req.params;
   const student = users.find((u) => u.id === studentId);
   if (!student) return res.status(404).json({ error: "Child not found" });
   if (!canParentAccessStudent(req.user, student)) {
     return res.status(403).json({ error: "Access denied: You are not authorized to view this student's records." });
   }
-  const childSubmissions = submissions.filter((s) => s.studentId === studentId);
+  const childSubmissions = getActiveSubmissions().filter((s) => s.studentId === studentId);
   const childClass = classes.find((c) => c.id === student.classId);
   const childDiv = divisions.find((d) => d.id === student.divisionId);
   res.json({
@@ -4988,14 +14626,45 @@ app.get("/api/parent/child/:studentId/results", requireAuth, (req, res) => {
     results: childSubmissions
   });
 });
-app.get("/api/parent/children/:studentId/details", requireAuth, (req, res) => {
+app.get("/api/parent/children/:studentId/details", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { studentId: studentId2 } = req.params;
+      const repos = runtimeStorage.getRepositories();
+      const student2 = await repos.userAuth.findById(studentId2);
+      if (!student2) return res.status(404).json({ error: "Child not found" });
+      const callerChildIds = req.user.role === "parent" ? await repos.userAuth.getLinkedChildIds(req.user.id) : [];
+      const allowed = req.user.role === "superadmin" || req.user.role === "parent" && callerChildIds.includes(student2.id) || req.user.role === "student" && req.user.id === student2.id || req.user.role === "teacher" && canTeacherAccessClass(req.user, student2.classId);
+      if (!allowed) {
+        return res.status(403).json({ error: "Access denied: You are not authorized to view this student's records." });
+      }
+      const [subsRes, pgClasses, pgDivisions] = await Promise.all([
+        repos.attemptsAndSubmissions.listSubmissions({ studentId: studentId2 }, { page: 1, limit: 1e3 }),
+        repos.academicStructure.listClasses(true),
+        repos.academicStructure.listDivisions(void 0, true)
+      ]);
+      const childSubmissions2 = await hydratePgSubmissions(subsRes.items.filter((s) => !s.rescheduled && !s.deleted));
+      const childClass2 = pgClasses.find((c) => c.id === student2.classId);
+      const childDiv2 = pgDivisions.find((d) => d.id === student2.divisionId);
+      return res.json({
+        student: {
+          ...student2,
+          className: childClass2?.name || "Standard 10",
+          divisionName: childDiv2?.name || "Division A"
+        },
+        submissions: childSubmissions2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { studentId } = req.params;
   const student = users.find((u) => u.id === studentId);
   if (!student) return res.status(404).json({ error: "Child not found" });
   if (!canParentAccessStudent(req.user, student)) {
     return res.status(403).json({ error: "Access denied: You are not authorized to view this student's records." });
   }
-  const childSubmissions = submissions.filter((s) => s.studentId === studentId);
+  const childSubmissions = getActiveSubmissions().filter((s) => s.studentId === studentId);
   const childClass = classes.find((c) => c.id === student.classId);
   const childDiv = divisions.find((d) => d.id === student.divisionId);
   res.json({
@@ -5007,9 +14676,20 @@ app.get("/api/parent/children/:studentId/details", requireAuth, (req, res) => {
     submissions: childSubmissions
   });
 });
-app.get("/api/notices", requireAuth, (req, res) => {
-  const { audience, limit } = req.query;
-  let filtered = [...schoolNotices];
+app.get("/api/notices", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const audience2 = typeof req.query.audience === "string" ? req.query.audience : void 0;
+      const allNotices = await runtimeStorage.getRepositories().communications.listNotices(audience2);
+      const filtered2 = allNotices.filter((n) => isNoticeVisibleToUser(req.user, n));
+      const { items: items2, pagination: pagination2 } = paginateArray(filtered2, req);
+      return res.json({ notices: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { audience } = req.query;
+  let filtered = schoolNotices.filter((n) => isNoticeVisibleToUser(req.user, n));
   if (audience && typeof audience === "string") {
     const target = audience.toLowerCase();
     filtered = filtered.filter((n) => {
@@ -5020,7 +14700,32 @@ app.get("/api/notices", requireAuth, (req, res) => {
   const { items, pagination } = paginateArray(filtered, req);
   res.json({ notices: items, pagination, total: pagination.total });
 });
-app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { title: title2, content: content2, category: category2, targetAudience: targetAudience2, isPinned: isPinned2, priority: priority2 } = req.body;
+      const author2 = req.user;
+      if (!title2 || !content2) {
+        return res.status(400).json({ error: "Title and content are required for notice publication" });
+      }
+      const created = await runtimeStorage.getRepositories().communications.createNotice({
+        id: `ntc-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        title: String(title2).trim(),
+        content: String(content2).trim(),
+        category: category2 || "General Announcement",
+        targetAudience: targetAudience2 || "All",
+        isPinned: Boolean(isPinned2),
+        priority: priority2 || "normal",
+        authorId: author2.id,
+        authorName: author2.name,
+        authorRole: author2.role,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      return res.status(201).json({ message: "Notice published and broadcasted successfully", notice: created });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { title, content, category, targetAudience, isPinned, priority } = req.body;
   const author = req.user;
   if (!title || !content) {
@@ -5034,6 +14739,7 @@ app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), (req
     targetAudience: targetAudience || "All",
     isPinned: Boolean(isPinned),
     priority: priority || "normal",
+    authorId: author.id,
     authorName: author.name,
     authorRole: author.role,
     createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -5045,17 +14751,95 @@ app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), (req
   saveStateToDisk();
   res.status(201).json({ message: "Notice published and broadcasted successfully", notice: newNotice });
 });
-app.delete("/api/notices/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/notices/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const removed = await runtimeStorage.getRepositories().communications.notices.deleteNotice(
+        req.params.id,
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      if (!removed) {
+        return res.status(404).json({ error: "Notice not found" });
+      }
+      return res.json({ message: "Notice removed" });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
+  const notice = schoolNotices.find((n) => n.id === id);
+  if (!notice) {
+    return res.status(404).json({ error: "Notice not found" });
+  }
+  if (req.user.role === "teacher" && notice.authorId !== req.user.id) {
+    return res.status(403).json({ error: "Unauthorized: teachers can only delete notices they authored." });
+  }
   schoolNotices = schoolNotices.filter((n) => n.id !== id);
   saveStateToDisk();
   res.json({ message: "Notice removed" });
 });
-app.get("/api/parent/recipients", requireAuth, requireRole("parent", "superadmin"), (req, res) => {
-  const { studentId } = req.query;
-  const student = users.find((u) => u.id === studentId);
-  if (!student) {
+app.get("/api/parent/recipients", requireAuth, requireRole("parent", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const rawStudentId2 = typeof req.query.studentId === "string" ? req.query.studentId.trim() : "";
+      if (!rawStudentId2) return res.json({ recipients: [] });
+      const repos = runtimeStorage.getRepositories();
+      const student2 = await repos.userAuth.findById(rawStudentId2);
+      if (req.user.role === "parent") {
+        const childIds = await repos.userAuth.getLinkedChildIds(req.user.id);
+        if (!student2 || student2.role !== "student" || !childIds.includes(student2.id)) {
+          return res.status(403).json({ error: "Access denied: you are not authorized to view faculty recipients for this student." });
+        }
+      } else if (!student2 || student2.role !== "student") {
+        return res.status(404).json({ error: "Student not found." });
+      }
+      const [teachersRes, pgSubjects] = await Promise.all([
+        repos.userAuth.listUsers({ role: "teacher" }, { page: 1, limit: 1e3 }),
+        repos.academicStructure.listSubjects()
+      ]);
+      const hydratedTeachers = await Promise.all(teachersRes.items.map((t) => hydratePgUserForAuth(t)));
+      const assignedTeachers2 = [];
+      const addedKeys2 = /* @__PURE__ */ new Set();
+      hydratedTeachers.forEach((t) => {
+        (t.assignedSubjects || []).forEach((asg) => {
+          const matchesClass = asg.classId === student2.classId;
+          const matchesDivision = !asg.divisionId || asg.divisionId === "all" || asg.divisionId === student2.divisionId;
+          if (matchesClass && matchesDivision) {
+            const subj = pgSubjects.find((s) => s.id === asg.subjectId);
+            const key = `${t.id}-${asg.subjectId}`;
+            if (!addedKeys2.has(key)) {
+              addedKeys2.add(key);
+              assignedTeachers2.push({
+                id: t.id,
+                name: t.name,
+                role: "teacher",
+                email: t.email,
+                subjectName: subj?.name || "Assigned Subject",
+                subjectCode: subj?.code || "",
+                label: `${t.name} (${subj?.name || "Subject Faculty"})`,
+                subject: subj?.name || "Subject Teacher"
+              });
+            }
+          }
+        });
+      });
+      return res.json({ recipients: assignedTeachers2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const rawStudentId = typeof req.query.studentId === "string" ? req.query.studentId.trim() : "";
+  if (!rawStudentId) {
     return res.json({ recipients: [] });
+  }
+  const student = users.find((u) => u.id === rawStudentId && u.role === "student");
+  if (req.user.role === "parent") {
+    if (!student || !canParentAccessStudent(req.user, student)) {
+      return res.status(403).json({ error: "Access denied: you are not authorized to view faculty recipients for this student." });
+    }
+  } else if (!student) {
+    return res.status(404).json({ error: "Student not found." });
   }
   const teachers = users.filter((u) => u.role === "teacher");
   const assignedTeachers = [];
@@ -5106,7 +14890,91 @@ app.get("/api/parent/recipients", requireAuth, requireRole("parent", "superadmin
     recipients: assignedTeachers
   });
 });
-app.get("/api/teacher/roster", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.get("/api/teacher/roster", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const teacherId2 = req.user.role === "teacher" ? req.user.id : req.query.teacherId || req.user.id;
+      const rawTeacher = await repos.userAuth.findById(teacherId2);
+      const teacher2 = rawTeacher ? await hydratePgUserForAuth(rawTeacher) : req.user;
+      if (!teacher2) return res.status(404).json({ error: "Teacher profile not found" });
+      const assignedClassIds2 = /* @__PURE__ */ new Set();
+      (teacher2.assignedSubjects || []).forEach((asg) => {
+        if (asg.classId) assignedClassIds2.add(asg.classId);
+      });
+      const filterByClass2 = req.user.role === "teacher" || teacher2.role === "teacher";
+      const [studentsRes, parentsRes, pgClasses, pgDivisions] = await Promise.all([
+        repos.userAuth.listUsers({ role: "student" }, { page: 1, limit: 5e3 }),
+        repos.userAuth.listUsers({ role: "parent" }, { page: 1, limit: 5e3 }),
+        repos.academicStructure.listClasses(true),
+        repos.academicStructure.listDivisions(void 0, true)
+      ]);
+      const rosterStudents2 = studentsRes.items.filter((u) => !filterByClass2 || u.classId && assignedClassIds2.has(u.classId));
+      const studentIds2 = new Set(rosterStudents2.map((s) => s.id));
+      const hydratedParents = await Promise.all(parentsRes.items.map((p) => hydratePgUserForAuth(p)));
+      const rosterParents2 = hydratedParents.filter((p) => (p.childrenIds || []).some((cid) => studentIds2.has(cid)));
+      const enrichedStudents2 = await Promise.all(
+        rosterStudents2.map(async (s) => {
+          const parentIds = await repos.userAuth.getLinkedParentIds(s.id);
+          const parent = parentIds.length > 0 ? hydratedParents.find((p) => p.id === parentIds[0]) : void 0;
+          const cls = pgClasses.find((c) => c.id === s.classId);
+          const div = pgDivisions.find((d) => d.id === s.divisionId);
+          return {
+            ...s,
+            parentId: parent?.id,
+            className: cls?.name || "Assigned Class",
+            divisionName: div?.name || "",
+            parentName: parent?.name || null,
+            parentPhone: parent?.phone || null,
+            parentEmail: parent?.email || null
+          };
+        })
+      );
+      const enrichedParents2 = rosterParents2.map((p) => ({
+        ...p,
+        linkedStudents: (p.childrenIds || []).map((cid) => {
+          const stud = studentsRes.items.find((u) => u.id === cid);
+          if (!stud) return null;
+          const cls = pgClasses.find((c) => c.id === stud.classId);
+          const div = pgDivisions.find((d) => d.id === stud.divisionId);
+          return {
+            id: stud.id,
+            name: stud.name,
+            rollNo: stud.rollNo,
+            classId: stud.classId,
+            className: cls?.name || "",
+            divisionName: div?.name || "",
+            isAssignedToTeacher: filterByClass2 ? Boolean(stud.classId && assignedClassIds2.has(stud.classId)) : true
+          };
+        }).filter(Boolean)
+      }));
+      const teacherClassesList2 = pgClasses.filter((c) => !filterByClass2 || assignedClassIds2.has(c.id));
+      const teacherDivisionsList2 = pgDivisions.filter((d) => !filterByClass2 || assignedClassIds2.has(d.classId));
+      const { limit: limit2, offset: offset2 } = parsePagination(req, 100, 100);
+      return res.json({
+        teacher: {
+          id: teacher2.id,
+          name: teacher2.name,
+          employeeId: teacher2.employeeId,
+          assignedClassIds: Array.from(assignedClassIds2)
+        },
+        students: enrichedStudents2.slice(offset2, offset2 + limit2),
+        parents: enrichedParents2.slice(offset2, offset2 + limit2),
+        classes: teacherClassesList2,
+        divisions: teacherDivisionsList2,
+        pagination: {
+          limit: limit2,
+          offset: offset2,
+          totalStudents: enrichedStudents2.length,
+          totalParents: enrichedParents2.length,
+          hasMoreStudents: offset2 + limit2 < enrichedStudents2.length,
+          hasMoreParents: offset2 + limit2 < enrichedParents2.length
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const teacherId = req.user.role === "teacher" ? req.user.id : req.query.teacherId || req.user.id;
   const teacher = users.find((u) => u.id === teacherId && (u.role === "teacher" || u.role === "superadmin")) || (req.user.role === "teacher" || req.user.role === "superadmin" ? req.user : null);
   if (!teacher) {
@@ -5118,7 +14986,7 @@ app.get("/api/teacher/roster", requireAuth, requireRole("teacher", "superadmin")
     if (asg.classId) assignedClassIds.add(asg.classId);
     if (asg.divisionId) assignedDivIds.add(asg.divisionId);
   });
-  const filterByClass = assignedClassIds.size > 0;
+  const filterByClass = req.user.role === "teacher" || teacher.role === "teacher";
   const rosterStudents = users.filter((u) => {
     if (u.role !== "student") return false;
     if (!filterByClass) return true;
@@ -5190,7 +15058,109 @@ app.get("/api/teacher/roster", requireAuth, requireRole("teacher", "superadmin")
     }
   });
 });
-app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { name: name2, phone: phone2, email: email2, rollNo: rollNo2, classId: classId2, divisionId: divisionId2, username: username2, password: password2, existingParentId: existingParentId2, parentName: parentName2, parentPhone: parentPhone2, parentEmail: parentEmail2 } = req.body;
+      if (!name2 || !phone2 || !classId2) {
+        return res.status(400).json({ error: "Student Full Name, Mobile Number, and Class are required" });
+      }
+      if (!divisionId2) {
+        return res.status(400).json({ error: "Division is required when registering a student" });
+      }
+      if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, classId2)) {
+        return res.status(403).json({ error: "You are only authorized to register students into classes assigned to your faculty profile." });
+      }
+      if (password2 !== void 0 && password2 !== null && String(password2).trim().length > 0 && String(password2).trim().length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters long." });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const explicitStudUsername2 = (username2 || "").trim();
+      if (explicitStudUsername2) {
+        const dupU = await repos.userAuth.findByIdentifier(explicitStudUsername2);
+        if (dupU && dupU.username.toLowerCase() === explicitStudUsername2.toLowerCase()) {
+          return res.status(409).json({ error: `Username "${explicitStudUsername2}" is already taken.` });
+        }
+      }
+      const studUsername2 = explicitStudUsername2 || `stu.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const hasCustomStudPass2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
+      const studPassword2 = hasCustomStudPass2 ? String(password2).trim() : generateSecureTemporaryPassword();
+      const studEmail2 = (email2 || "").trim() || `${studUsername2}@student.nexusrana.edu`;
+      const dupE = await repos.userAuth.findByIdentifier(studEmail2);
+      if (dupE && dupE.email?.toLowerCase() === studEmail2.toLowerCase()) {
+        return res.status(409).json({ error: `A user with email ${studEmail2} already exists.` });
+      }
+      const studentId2 = `usr-stu-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const txResult = await runtimeStorage.withTransaction(async (tx) => {
+        let linkedParentUser2 = null;
+        let newParentUser2 = null;
+        let parentTempPassword2;
+        if (existingParentId2 && String(existingParentId2).trim()) {
+          const ep = await repos.userAuth.findById(String(existingParentId2).trim(), tx);
+          if (!ep) throw new AppDatabaseError({ code: "NOT_FOUND", httpStatus: 404, message: "Selected parent account was not found." });
+          if (ep.role !== "parent") throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Selected user ID is not a parent account." });
+          linkedParentUser2 = ep;
+        } else if (parentName2 && parentPhone2) {
+          const pNorm = normalizePhone(String(parentPhone2));
+          if (!pNorm) throw new AppDatabaseError({ code: "VALIDATION_ERROR", httpStatus: 400, message: "Invalid parent mobile number." });
+          const existingP = await repos.userAuth.findByIdentifier(pNorm, tx);
+          if (existingP && existingP.role === "parent") {
+            linkedParentUser2 = existingP;
+          } else {
+            parentTempPassword2 = generateSecureTemporaryPassword();
+            const pUsername = `par.${String(parentName2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+            newParentUser2 = await repos.userAuth.createUser(
+              {
+                id: `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+                name: String(parentName2).trim(),
+                username: pUsername,
+                phone: pNorm,
+                email: (parentEmail2 || "").trim() || `${pUsername}@parent.nexusrana.edu`,
+                role: "parent",
+                passwordHash: bcrypt.hashSync(parentTempPassword2, 12),
+                mustChangePassword: true,
+                bonusPoints: 0,
+                createdAt: nowIso
+              },
+              tx
+            );
+          }
+        }
+        const createdStudent = await repos.userAuth.createUser(
+          {
+            id: studentId2,
+            name: String(name2).trim(),
+            username: studUsername2,
+            email: studEmail2,
+            phone: String(phone2).trim(),
+            role: "student",
+            passwordHash: bcrypt.hashSync(studPassword2, 12),
+            mustChangePassword: !hasCustomStudPass2,
+            rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto2.randomInt(100, 999)}`,
+            classId: classId2,
+            divisionId: divisionId2,
+            bonusPoints: 100,
+            createdAt: nowIso
+          },
+          tx
+        );
+        const targetParentId = newParentUser2?.id || linkedParentUser2?.id;
+        if (targetParentId) {
+          await repos.userAuth.linkParentChild(targetParentId, studentId2, tx);
+        }
+        return { createdStudent, newParentUser: newParentUser2, linkedParentUser: linkedParentUser2, parentTempPassword: parentTempPassword2 };
+      });
+      return res.status(201).json({
+        message: "Student registered and enrolled successfully",
+        student: await hydratePgUserForAuth(txResult.createdStudent),
+        temporaryPassword: studPassword2,
+        ...txResult.newParentUser ? { parent: await hydratePgUserForAuth(txResult.newParentUser), parentTemporaryPassword: txResult.parentTempPassword } : txResult.linkedParentUser ? { parent: await hydratePgUserForAuth(txResult.linkedParentUser) } : {}
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const {
     name,
     phone,
@@ -5212,46 +15182,97 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
   if (!divisionId) {
     return res.status(400).json({ error: "Division is required when registering a student" });
   }
-  const assignedClassIds = /* @__PURE__ */ new Set();
-  (teacher?.assignedSubjects || []).forEach((asg) => {
-    if (asg.classId) assignedClassIds.add(asg.classId);
-  });
-  if (assignedClassIds.size > 0 && !assignedClassIds.has(classId)) {
+  if (req.user.role === "teacher" && !canTeacherAccessClass(req.user, classId)) {
     return res.status(403).json({ error: "You are only authorized to register students into classes assigned to your faculty profile." });
   }
-  const studentId = `usr-stud-${Date.now().toString().slice(-5)}`;
-  const studUsername = (username || `student.${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`).trim();
-  const studPassword = (password || "StudentPass#101").trim();
-  const studEmail = (email || `${studUsername}@student.nexusrana.edu`).trim();
+  if (password !== void 0 && password !== null && String(password).trim().length > 0 && String(password).trim().length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+  const explicitStudUsername = (username || "").trim();
+  if (explicitStudUsername && isUsernameTaken(explicitStudUsername)) {
+    return res.status(409).json({ error: `Username "${explicitStudUsername}" is already taken.` });
+  }
+  const studUsername = explicitStudUsername || generateUniqueUsername("student", name);
+  const hasCustomStudPass = Boolean(password && typeof password === "string" && password.trim().length > 0);
+  const studPassword = hasCustomStudPass ? String(password).trim() : generateSecureTemporaryPassword();
+  const explicitStudEmail = (email || "").trim();
+  const studEmail = explicitStudEmail || `${studUsername}@student.nexusrana.edu`;
+  if (isEmailTaken(studEmail)) {
+    return res.status(409).json({ error: `A user with email ${studEmail} already exists.` });
+  }
   let parentId = void 0;
+  let linkedParentUser = null;
   let newParentUser = null;
-  if (existingParentId) {
-    const existingParent = users.find((u) => u.id === existingParentId && u.role === "parent");
-    if (existingParent) {
-      parentId = existingParent.id;
-      existingParent.childrenIds = existingParent.childrenIds || [];
-      if (!existingParent.childrenIds.includes(studentId)) {
-        existingParent.childrenIds.push(studentId);
+  let parentTempPassword = void 0;
+  if (existingParentId !== void 0 && existingParentId !== null && String(existingParentId).trim().length > 0) {
+    const existingParent = users.find((u) => u.id === String(existingParentId).trim());
+    if (!existingParent) {
+      return res.status(404).json({ error: "Selected parent account was not found." });
+    }
+    if (existingParent.role !== "parent") {
+      return res.status(400).json({ error: "Selected user ID is not a parent account." });
+    }
+    parentId = existingParent.id;
+    linkedParentUser = existingParent;
+  } else {
+    const pName = (parentName || "").trim();
+    const pPhoneRaw = (parentPhone || "").trim();
+    if (pName || pPhoneRaw) {
+      if (!pName || !pPhoneRaw) {
+        return res.status(400).json({
+          error: "Both Parent Name and Parent Mobile Number are required to link or create a parent."
+        });
+      }
+      const phoneLookup = findParentByExactPhone(pPhoneRaw);
+      if (!phoneLookup.normalizedPhone) {
+        return res.status(400).json({
+          error: "Invalid parent mobile number. Please provide a valid 10-digit mobile number."
+        });
+      }
+      if (phoneLookup.ambiguous) {
+        return res.status(409).json({
+          error: "Multiple parent accounts match this mobile number. Please select the exact parent account."
+        });
+      }
+      if (phoneLookup.parent) {
+        parentId = phoneLookup.parent.id;
+        linkedParentUser = phoneLookup.parent;
+      } else {
+        const parentUsername = generateUniqueUsername("parent", pName);
+        const explicitParentEmail = (parentEmail || "").trim();
+        const resolvedParentEmail = explicitParentEmail || `${parentUsername}@parent.nexusrana.edu`;
+        if (resolvedParentEmail.toLowerCase() === studEmail.toLowerCase() || isEmailTaken(resolvedParentEmail)) {
+          return res.status(409).json({ error: `A user with email ${resolvedParentEmail} already exists.` });
+        }
+        parentId = generateUniqueUserId("parent");
+        parentTempPassword = generateSecureTemporaryPassword();
+        newParentUser = {
+          id: parentId,
+          name: pName,
+          phone: pPhoneRaw,
+          email: resolvedParentEmail,
+          role: "parent",
+          username: parentUsername,
+          password: bcrypt.hashSync(parentTempPassword, 12),
+          mustChangePassword: true,
+          childrenIds: [],
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(pName)}`
+        };
       }
     }
-  } else if (parentName && parentPhone) {
-    const parentUsername = `parent.${parentName.toLowerCase().replace(/[^a-z0-9]/g, "")}`;
-    parentId = `usr-parent-${Date.now().toString().slice(-5)}`;
-    newParentUser = {
-      id: parentId,
-      name: parentName.trim(),
-      phone: parentPhone.trim(),
-      email: (parentEmail || `${parentUsername}@parent.nexusrana.edu`).trim(),
-      role: "parent",
-      username: parentUsername,
-      password: bcrypt.hashSync("ParentPass#2025", 10),
-      childrenIds: [studentId],
-      createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-      avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(parentName)}`
-    };
-    users.push(newParentUser);
   }
-  const hashedStudentPassword = bcrypt.hashSync(studPassword, 10);
+  const studentId = generateUniqueUserId("stud", newParentUser ? [newParentUser] : []);
+  if (newParentUser) {
+    newParentUser.childrenIds = [studentId];
+    users.push(newParentUser);
+  } else if (linkedParentUser) {
+    linkedParentUser.childrenIds = linkedParentUser.childrenIds || [];
+    if (!linkedParentUser.childrenIds.includes(studentId)) {
+      linkedParentUser.childrenIds.push(studentId);
+    }
+  }
+  const hashedStudentPassword = bcrypt.hashSync(studPassword, 12);
   const newStudent = {
     id: studentId,
     name: name.trim(),
@@ -5260,7 +15281,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
     role: "student",
     username: studUsername,
     password: hashedStudentPassword,
-    rawPassword: studPassword,
+    mustChangePassword: !hasCustomStudPass,
     rollNo: rollNo || `NRES-${Date.now().toString().slice(-4)}`,
     classId,
     divisionId: divisionId || (divisions.find((d) => d.classId === classId)?.id || "div-10a"),
@@ -5275,20 +15296,87 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
     message: "Student account generated successfully",
     student: {
       ...publicUser(newStudent),
-      password: studPassword,
-      rawPassword: studPassword,
       rollNo: newStudent.rollNo,
       classId: newStudent.classId,
       divisionId: newStudent.divisionId
     },
-    parent: newParentUser ? {
-      ...publicUser(newParentUser),
-      password: "ParentPass#2025",
-      rawPassword: "ParentPass#2025"
-    } : null
+    temporaryPassword: studPassword,
+    ...newParentUser ? {
+      parent: publicUser(newParentUser),
+      parentTemporaryPassword: parentTempPassword
+    } : linkedParentUser ? {
+      parent: publicUser(linkedParentUser)
+    } : {
+      parent: null
+    }
   });
 });
-app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { name: name2, phone: phone2, email: email2, studentIds: studentIds2, username: username2, password: password2 } = req.body;
+      if (!name2 || !phone2) {
+        return res.status(400).json({ error: "Parent Full Name and Mobile Contact are required." });
+      }
+      if (!Array.isArray(studentIds2) || studentIds2.length === 0) {
+        return res.status(400).json({ error: "Please select at least one student ward from your classes to link with this parent." });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const uniqueStudentIds = Array.from(new Set(studentIds2.map((s) => String(s || "").trim()).filter(Boolean)));
+      const validStudents2 = (await Promise.all(uniqueStudentIds.map((sid) => repos.userAuth.findById(sid)))).filter(
+        (u) => Boolean(u && u.role === "student")
+      );
+      if (validStudents2.length !== uniqueStudentIds.length) {
+        return res.status(404).json({ error: "One or more selected student accounts do not exist." });
+      }
+      if (req.user.role === "teacher" && validStudents2.some((s) => !canTeacherAccessClass(req.user, s.classId))) {
+        return res.status(403).json({ error: "You can only link parents to students assigned to your classes." });
+      }
+      if (password2 !== void 0 && password2 !== null && String(password2).trim().length > 0 && String(password2).trim().length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters long." });
+      }
+      const pNorm = normalizePhone(String(phone2));
+      if (!pNorm) {
+        return res.status(400).json({ error: "Invalid parent mobile number. Please provide a valid 10-digit mobile number." });
+      }
+      const dupPhone = await repos.userAuth.findByIdentifier(pNorm);
+      if (dupPhone && dupPhone.role === "parent") {
+        return res.status(409).json({ error: "A parent account with this mobile number already exists." });
+      }
+      const explicitUsername = (username2 || "").trim();
+      const parentUsername2 = explicitUsername || `par.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const hasCustomPass = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
+      const parentPassword2 = hasCustomPass ? String(password2).trim() : generateSecureTemporaryPassword();
+      const parentEmail2 = (email2 || "").trim() || `${parentUsername2}@parent.nexusrana.edu`;
+      const parentId2 = `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const createdParent = await runtimeStorage.withTransaction(async (tx) => {
+        const p = await repos.userAuth.createUser(
+          {
+            id: parentId2,
+            name: String(name2).trim(),
+            username: parentUsername2,
+            phone: pNorm,
+            email: parentEmail2,
+            role: "parent",
+            passwordHash: bcrypt.hashSync(parentPassword2, 12),
+            mustChangePassword: !hasCustomPass,
+            bonusPoints: 0,
+            createdAt: (/* @__PURE__ */ new Date()).toISOString()
+          },
+          tx
+        );
+        await repos.userAuth.replaceParentChildren(parentId2, uniqueStudentIds, tx);
+        return p;
+      });
+      return res.status(201).json({
+        message: "Parent account registered and linked successfully",
+        parent: await hydratePgUserForAuth(createdParent),
+        temporaryPassword: parentPassword2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { name, phone, email, studentIds, username, password } = req.body;
   const teacher = req.user.role === "teacher" ? req.user : users.find((u) => u.role === "teacher");
   if (!name || !phone) {
@@ -5297,26 +15385,48 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
   if (!Array.isArray(studentIds) || studentIds.length === 0) {
     return res.status(400).json({ error: "Please select at least one student ward from your classes to link with this parent." });
   }
-  const assignedClassIds = /* @__PURE__ */ new Set();
-  (teacher?.assignedSubjects || []).forEach((asg) => {
-    if (asg.classId) assignedClassIds.add(asg.classId);
-  });
-  const filterByClass = assignedClassIds.size > 0;
-  const validStudents = users.filter((u) => u.role === "student" && studentIds.includes(u.id));
-  if (validStudents.length === 0) {
-    return res.status(400).json({ error: "None of the selected students exist." });
+  const uniqueRequestedStudentIds = Array.from(
+    new Set(studentIds.map((sid) => typeof sid === "string" ? sid.trim() : "").filter(Boolean))
+  );
+  if (uniqueRequestedStudentIds.length === 0) {
+    return res.status(400).json({ error: "Please select valid student IDs to link with this parent." });
   }
-  if (filterByClass) {
-    const hasUnauthorized = validStudents.some((s) => !assignedClassIds.has(s.classId));
+  const validStudents = users.filter((u) => u.role === "student" && uniqueRequestedStudentIds.includes(u.id));
+  if (validStudents.length !== uniqueRequestedStudentIds.length) {
+    return res.status(404).json({ error: "One or more selected student accounts do not exist." });
+  }
+  if (req.user.role === "teacher") {
+    const hasUnauthorized = validStudents.some((s) => !canTeacherAccessClass(req.user, s.classId));
     if (hasUnauthorized) {
       return res.status(403).json({ error: "You can only link parents to students assigned to your classes." });
     }
   }
-  const parentId = `usr-parent-${Date.now().toString().slice(-5)}`;
-  const parentUsername = (username || `parent.${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`).trim();
-  const parentPassword = (password || "ParentPass#2025").trim();
-  const parentEmail = (email || `${parentUsername}@parent.nexusrana.edu`).trim();
-  const hashedParentPassword = bcrypt.hashSync(parentPassword, 10);
+  if (password !== void 0 && password !== null && String(password).trim().length > 0 && String(password).trim().length < 8) {
+    return res.status(400).json({ error: "Password must be at least 8 characters long." });
+  }
+  const phoneLookup = findParentByExactPhone(phone);
+  if (!phoneLookup.normalizedPhone) {
+    return res.status(400).json({ error: "Invalid parent mobile number. Please provide a valid 10-digit mobile number." });
+  }
+  if (phoneLookup.ambiguous || phoneLookup.parent) {
+    return res.status(409).json({
+      error: "A parent account with this mobile number already exists."
+    });
+  }
+  const explicitParentUsername = (username || "").trim();
+  if (explicitParentUsername && isUsernameTaken(explicitParentUsername)) {
+    return res.status(409).json({ error: `Username "${explicitParentUsername}" is already taken.` });
+  }
+  const parentUsername = explicitParentUsername || generateUniqueUsername("parent", name);
+  const hasCustomParentPass = Boolean(password && typeof password === "string" && password.trim().length > 0);
+  const parentPassword = hasCustomParentPass ? String(password).trim() : generateSecureTemporaryPassword();
+  const explicitParentEmail = (email || "").trim();
+  const parentEmail = explicitParentEmail || `${parentUsername}@parent.nexusrana.edu`;
+  if (isEmailTaken(parentEmail)) {
+    return res.status(409).json({ error: `A user with email ${parentEmail} already exists.` });
+  }
+  const parentId = generateUniqueUserId("parent");
+  const hashedParentPassword = bcrypt.hashSync(parentPassword, 12);
   const newParentUser = {
     id: parentId,
     name: name.trim(),
@@ -5325,7 +15435,7 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
     role: "parent",
     username: parentUsername,
     password: hashedParentPassword,
-    rawPassword: parentPassword,
+    mustChangePassword: !hasCustomParentPass,
     childrenIds: validStudents.map((s) => s.id),
     createdAt: (/* @__PURE__ */ new Date()).toISOString(),
     avatarUrl: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(name)}`
@@ -5337,17 +15447,82 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
   saveStateToDisk();
   res.status(201).json({
     message: "Parent account registered and linked successfully",
-    parent: {
-      ...publicUser(newParentUser),
-      password: parentPassword,
-      rawPassword: parentPassword
-    },
+    parent: publicUser(newParentUser),
+    temporaryPassword: parentPassword,
     linkedStudents: validStudents.map((s) => ({ id: s.id, name: s.name }))
   });
 });
-app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const isTeacherCaller2 = req.user.role === "teacher";
+      const repos = runtimeStorage.getRepositories();
+      const current2 = await repos.userAuth.findById(id2);
+      if (!current2) return res.status(404).json({ error: "User record not found" });
+      if (current2.role !== "student" && current2.role !== "parent") {
+        return res.status(403).json({ error: "Teachers can only modify student and parent records" });
+      }
+      const { name: name2, phone: phone2, email: email2, rollNo: rollNo2, classId: classId2, divisionId: divisionId2, password: password2, parentId: parentId2, childrenIds: childrenIds2 } = req.body;
+      if (email2 !== void 0 && email2 !== null && String(email2).trim().length > 0) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email2).trim())) {
+          return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+        }
+      }
+      if (current2.role === "student") {
+        if (isTeacherCaller2 && !canTeacherAccessClass(req.user, current2.classId)) {
+          return res.status(403).json({ error: "You are not authorized to edit students outside your assigned classes." });
+        }
+        if (classId2 && isTeacherCaller2 && !canTeacherAccessClass(req.user, classId2)) {
+          return res.status(403).json({ error: "Cannot reassign student to a class you do not teach." });
+        }
+      } else if (current2.role === "parent" && isTeacherCaller2) {
+        const currentWards = await repos.userAuth.getLinkedChildIds(id2);
+        const wardUsers = (await Promise.all(currentWards.map((cid) => repos.userAuth.findById(cid)))).filter(Boolean);
+        if (wardUsers.length === 0 || wardUsers.some((w) => !canTeacherAccessClass(req.user, w.classId))) {
+          return res.status(403).json({ error: "You cannot edit orphan parents or parents linked to students outside your assigned classes." });
+        }
+      }
+      if (password2 && typeof password2 === "string" && password2.trim().length > 0 && password2.trim().length < 8) {
+        return res.status(400).json({ error: "Password must be at least 8 characters long." });
+      }
+      const updated = await runtimeStorage.withTransaction(async (tx) => {
+        const u = await repos.userAuth.updateUser(
+          id2,
+          {
+            ...name2 ? { name: String(name2).trim() } : {},
+            ...phone2 !== void 0 ? { phone: String(phone2).trim() || void 0 } : {},
+            ...email2 !== void 0 ? { email: String(email2).trim() || void 0 } : {},
+            ...rollNo2 !== void 0 ? { rollNo: String(rollNo2).trim() || void 0 } : {},
+            ...classId2 !== void 0 ? { classId: classId2 || void 0 } : {},
+            ...divisionId2 !== void 0 ? { divisionId: divisionId2 || void 0 } : {}
+          },
+          tx
+        );
+        if (password2 && typeof password2 === "string" && password2.trim().length >= 8) {
+          await repos.userAuth.updatePasswordHash(id2, bcrypt.hashSync(password2.trim(), 12), false, tx);
+        }
+        if (current2.role === "student" && parentId2 !== void 0) {
+          const prevParents = await repos.userAuth.getLinkedParentIds(id2, tx);
+          for (const pp of prevParents) {
+            if (pp !== parentId2) await repos.userAuth.unlinkParentChild(pp, id2, tx);
+          }
+          if (parentId2 && String(parentId2).trim()) {
+            await repos.userAuth.linkParentChild(String(parentId2).trim(), id2, tx);
+          }
+        }
+        if (current2.role === "parent" && Array.isArray(childrenIds2)) {
+          await repos.userAuth.replaceParentChildren(id2, childrenIds2, tx);
+        }
+        return u;
+      });
+      return res.json({ message: "User record updated successfully", user: updated ? await hydratePgUserForAuth(updated) : null });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
-  const teacher = req.user.role === "teacher" ? req.user : users.find((u) => u.role === "teacher");
+  const isTeacherCaller = req.user.role === "teacher";
   const index = users.findIndex((u) => u.id === id);
   if (index === -1) {
     return res.status(404).json({ error: "User record not found" });
@@ -5356,33 +15531,49 @@ app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmi
   if (current.role !== "student" && current.role !== "parent") {
     return res.status(403).json({ error: "Teachers can only modify student and parent records" });
   }
-  const assignedClassIds = /* @__PURE__ */ new Set();
-  (teacher?.assignedSubjects || []).forEach((asg) => {
-    if (asg.classId) assignedClassIds.add(asg.classId);
-  });
-  const filterByClass = assignedClassIds.size > 0;
   const { name, phone, email, rollNo, classId, divisionId, password, parentId, childrenIds } = req.body;
+  if (email !== void 0 && email !== null && String(email).trim().length > 0) {
+    const trimmedEmail = String(email).trim();
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(trimmedEmail)) {
+      return res.status(400).json({ error: "Invalid email format. Please provide a valid email address." });
+    }
+    if (isEmailTaken(trimmedEmail, id)) {
+      return res.status(409).json({ error: `Email "${trimmedEmail}" is already assigned to another account.` });
+    }
+  }
   if (current.role === "student") {
-    if (filterByClass && !assignedClassIds.has(current.classId)) {
+    if (isTeacherCaller && !canTeacherAccessClass(req.user, current.classId)) {
       return res.status(403).json({ error: "You are not authorized to edit students outside your assigned classes." });
     }
-    if (classId && filterByClass && !assignedClassIds.has(classId)) {
+    if (classId && isTeacherCaller && !canTeacherAccessClass(req.user, classId)) {
       return res.status(403).json({ error: "Cannot reassign student to a class you do not teach." });
     }
+    const trimmedParentId = parentId !== void 0 && parentId !== null ? String(parentId).trim() : void 0;
+    let validatedNewParent = null;
+    if (trimmedParentId) {
+      validatedNewParent = users.find((u) => u.id === trimmedParentId);
+      if (!validatedNewParent) {
+        return res.status(404).json({ error: "Selected parent account was not found." });
+      }
+      if (validatedNewParent.role !== "parent") {
+        return res.status(400).json({ error: "Selected user ID is not a parent account." });
+      }
+    }
+    if (password && typeof password === "string" && password.trim().length > 0 && password.trim().length < 8) {
+      return res.status(400).json({ error: "Password must be at least 8 characters long." });
+    }
     if (parentId !== void 0) {
-      if (current.parentId && current.parentId !== parentId) {
+      if (current.parentId && current.parentId !== trimmedParentId) {
         const prevParent = users.find((u) => u.id === current.parentId && u.role === "parent");
         if (prevParent && prevParent.childrenIds) {
           prevParent.childrenIds = prevParent.childrenIds.filter((cid) => cid !== id);
         }
       }
-      if (parentId) {
-        const newParent = users.find((u) => u.id === parentId && u.role === "parent");
-        if (newParent) {
-          newParent.childrenIds = newParent.childrenIds || [];
-          if (!newParent.childrenIds.includes(id)) {
-            newParent.childrenIds.push(id);
-          }
+      if (validatedNewParent) {
+        validatedNewParent.childrenIds = validatedNewParent.childrenIds || [];
+        if (!validatedNewParent.childrenIds.includes(id)) {
+          validatedNewParent.childrenIds.push(id);
         }
       }
     }
@@ -5390,71 +15581,152 @@ app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmi
       ...current,
       ...name && { name: name.trim() },
       ...phone && { phone: phone.trim() },
-      ...email && { email: email.trim() },
+      ...email !== void 0 && String(email || "").trim().length > 0 && { email: String(email).trim() },
       ...rollNo && { rollNo: rollNo.trim() },
       ...classId && { classId },
       ...divisionId && { divisionId },
-      parentId: parentId !== void 0 ? parentId || void 0 : current.parentId
+      parentId: parentId !== void 0 ? trimmedParentId || void 0 : current.parentId
     };
     if (password && typeof password === "string" && password.trim().length > 0) {
       const cleanPwd = password.trim();
       updated.password = bcrypt.hashSync(cleanPwd, 12);
-      updated.rawPassword = cleanPwd;
+      delete updated.rawPassword;
       updated.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-      updated.mustChangePassword = false;
+      updated.mustChangePassword = true;
     }
+    delete updated.rawPassword;
     users[index] = updated;
+    saveStateToDisk();
     return res.json({ message: "Student updated successfully", user: publicUser(updated) });
   }
   if (current.role === "parent") {
-    if (filterByClass) {
-      const hasChildInTeacherClass = (current.childrenIds || []).some((cid) => {
-        const stud = users.find((u) => u.id === cid);
-        return stud && assignedClassIds.has(stud.classId);
-      });
-      if (!hasChildInTeacherClass && current.childrenIds?.length > 0) {
-        return res.status(403).json({ error: "You are not authorized to edit parents outside your assigned classes." });
+    const existingLinkedWards = users.filter(
+      (u) => u.role === "student" && (u.parentId === id || Array.isArray(current.childrenIds) && current.childrenIds.includes(u.id))
+    );
+    if (isTeacherCaller) {
+      const hasInScopeWard = existingLinkedWards.some((w) => canTeacherAccessClass(req.user, w.classId));
+      if (!hasInScopeWard) {
+        return res.status(403).json({ error: "You are not authorized to edit parents without wards in your assigned classes." });
       }
     }
-    if (Array.isArray(childrenIds)) {
-      const oldChildren = current.childrenIds || [];
+    let normalizedChildrenIds;
+    let validatedChildUsers = [];
+    if (childrenIds !== void 0) {
+      if (!Array.isArray(childrenIds)) {
+        return res.status(400).json({ error: "childrenIds must be an array of student user IDs." });
+      }
+      const dedupedIds = [];
+      for (const rawCid of childrenIds) {
+        const cid = typeof rawCid === "string" ? rawCid.trim() : "";
+        if (!cid) {
+          return res.status(400).json({ error: "Every child ID must be a valid non-empty student ID." });
+        }
+        const childUser = users.find((u) => u.id === cid);
+        if (!childUser) {
+          return res.status(404).json({ error: `Referenced student account "${cid}" was not found.` });
+        }
+        if (childUser.role !== "student") {
+          return res.status(400).json({ error: `Referenced user "${cid}" is not a student account.` });
+        }
+        if (isTeacherCaller && !canTeacherAccessClass(req.user, childUser.classId)) {
+          return res.status(403).json({ error: "You can only link students assigned to your classes." });
+        }
+        if (!dedupedIds.includes(cid)) {
+          dedupedIds.push(cid);
+          validatedChildUsers.push(childUser);
+        }
+      }
+      if (isTeacherCaller) {
+        const removesOutOfScopeWard = existingLinkedWards.some(
+          (w) => !dedupedIds.includes(w.id) && !canTeacherAccessClass(req.user, w.classId)
+        );
+        if (removesOutOfScopeWard) {
+          return res.status(403).json({ error: "You cannot unlink student wards belonging to classes outside your assignment." });
+        }
+      }
+      normalizedChildrenIds = dedupedIds;
+    }
+    if (password && typeof password === "string" && password.trim().length > 0 && password.trim().length < 8) {
+      return res.status(400).json({ error: "Password must be at least 8 characters long." });
+    }
+    if (normalizedChildrenIds !== void 0) {
+      const oldChildren = Array.isArray(current.childrenIds) ? current.childrenIds : [];
       oldChildren.forEach((cid) => {
-        if (!childrenIds.includes(cid)) {
+        if (!normalizedChildrenIds.includes(cid)) {
           const s = users.find((u) => u.id === cid && u.role === "student");
           if (s && s.parentId === id) {
             s.parentId = void 0;
           }
         }
       });
-      childrenIds.forEach((cid) => {
-        const s = users.find((u) => u.id === cid && u.role === "student");
-        if (s) {
-          s.parentId = id;
+      validatedChildUsers.forEach((s) => {
+        if (s.parentId && s.parentId !== id) {
+          const prevParent = users.find((u) => u.id === s.parentId && u.role === "parent");
+          if (prevParent && Array.isArray(prevParent.childrenIds)) {
+            prevParent.childrenIds = prevParent.childrenIds.filter((cid) => cid !== s.id);
+          }
         }
+        s.parentId = id;
       });
     }
     const updated = {
       ...current,
       ...name && { name: name.trim() },
       ...phone && { phone: phone.trim() },
-      ...email && { email: email.trim() },
-      ...Array.isArray(childrenIds) && { childrenIds }
+      ...email !== void 0 && String(email || "").trim().length > 0 && { email: String(email).trim() },
+      ...normalizedChildrenIds !== void 0 && { childrenIds: normalizedChildrenIds }
     };
     if (password && typeof password === "string" && password.trim().length > 0) {
       const cleanPwd = password.trim();
       updated.password = bcrypt.hashSync(cleanPwd, 12);
-      updated.rawPassword = cleanPwd;
+      delete updated.rawPassword;
       updated.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
-      updated.mustChangePassword = false;
+      updated.mustChangePassword = true;
     }
+    delete updated.rawPassword;
     users[index] = updated;
+    saveStateToDisk();
     return res.json({ message: "Parent updated successfully", user: publicUser(updated) });
   }
   res.status(400).json({ error: "Invalid operation" });
 });
-app.delete("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.delete("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const isTeacherCaller2 = req.user.role === "teacher";
+      const repos = runtimeStorage.getRepositories();
+      const user2 = await repos.userAuth.findById(id2);
+      if (!user2) return res.status(404).json({ error: "User not found" });
+      if (user2.role !== "student" && user2.role !== "parent") {
+        return res.status(403).json({ error: "Teachers can only remove student and parent accounts" });
+      }
+      if (isTeacherCaller2 && user2.role === "student" && !canTeacherAccessClass(req.user, user2.classId)) {
+        return res.status(403).json({ error: "You cannot remove students from classes you do not teach." });
+      }
+      if (isTeacherCaller2 && user2.role === "parent") {
+        const wardIds = await repos.userAuth.getLinkedChildIds(id2);
+        const wards = (await Promise.all(wardIds.map((wid) => repos.userAuth.findById(wid)))).filter(Boolean);
+        if (wards.length === 0 || wards.some((w) => !canTeacherAccessClass(req.user, w.classId))) {
+          return res.status(403).json({ error: "You cannot remove orphan parents or parents linked to students outside your assigned classes." });
+        }
+      }
+      await repos.userAuth.deleteUser(id2, {
+        id: `del-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        deletedUserName: user2.name,
+        role: user2.role,
+        identifier: user2.rollNo || user2.phone || user2.username || user2.email || user2.id,
+        deletedBy: `${req.user.name} (Teacher)`,
+        reason: req.body?.reason || "Roster update by class teacher"
+      });
+      return res.json({ message: `${user2.role === "student" ? "Student" : "Parent"} removed from roster`, deletedUserId: id2 });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
-  const teacher = req.user.role === "teacher" ? req.user : users.find((u) => u.role === "teacher");
+  const isTeacherCaller = req.user.role === "teacher";
+  const teacher = isTeacherCaller ? req.user : users.find((u) => u.role === "teacher");
   const index = users.findIndex((u) => u.id === id);
   if (index === -1) {
     return res.status(404).json({ error: "User not found" });
@@ -5463,21 +15735,15 @@ app.delete("/api/teacher/users/:id", requireAuth, requireRole("teacher", "supera
   if (user.role !== "student" && user.role !== "parent") {
     return res.status(403).json({ error: "Teachers can only remove student and parent accounts" });
   }
-  const assignedClassIds = /* @__PURE__ */ new Set();
-  (teacher?.assignedSubjects || []).forEach((asg) => {
-    if (asg.classId) assignedClassIds.add(asg.classId);
-  });
-  const filterByClass = assignedClassIds.size > 0;
-  if (user.role === "student" && filterByClass && !assignedClassIds.has(user.classId)) {
+  if (isTeacherCaller && user.role === "student" && !canTeacherAccessClass(req.user, user.classId)) {
     return res.status(403).json({ error: "You cannot remove students from classes you do not teach." });
   }
-  if (user.role === "parent" && filterByClass) {
-    const hasChildInClass = (user.childrenIds || []).some((cid) => {
-      const stud = users.find((u) => u.id === cid);
-      return stud && assignedClassIds.has(stud.classId);
-    });
-    if (!hasChildInClass && (user.childrenIds || []).length > 0) {
-      return res.status(403).json({ error: "You cannot remove parents without wards in your assigned classes." });
+  if (isTeacherCaller && user.role === "parent") {
+    const linkedWards = users.filter(
+      (u) => u.role === "student" && (u.parentId === id || Array.isArray(user.childrenIds) && user.childrenIds.includes(u.id))
+    );
+    if (linkedWards.length === 0 || linkedWards.some((w) => !canTeacherAccessClass(req.user, w.classId))) {
+      return res.status(403).json({ error: "You cannot remove orphan parents or parents linked to students outside your assigned classes." });
     }
   }
   const teacherName = req.body?.teacherName || teacher?.name || "Subject Teacher";
@@ -5785,16 +16051,200 @@ app.delete("/api/ai/threads/:id", requireAuth, (req, res) => {
   const deleted = aiThreads.splice(threadIndex, 1)[0];
   res.json({ message: "Conversation thread permanently deleted", threadId: deleted.id });
 });
-app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superadmin"), (req, res) => {
+app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const repos = runtimeStorage.getRepositories();
+      const [teachersRes, studentsRes, parentsRes, subsRes, pgClasses, pgDivisions, examsRes, pgSubjects] = await Promise.all([
+        repos.userAuth.listUsers({ role: "teacher" }, { page: 1, limit: 1 }),
+        repos.userAuth.listUsers({ role: "student" }, { page: 1, limit: 5e3 }),
+        repos.userAuth.listUsers({ role: "parent" }, { page: 1, limit: 1 }),
+        repos.attemptsAndSubmissions.listSubmissions({}, { page: 1, limit: 5e3 }),
+        repos.academicStructure.listClasses(true),
+        repos.academicStructure.listDivisions(void 0, true),
+        repos.exams.listExams({}, { page: 1, limit: 2e3 }),
+        repos.academicStructure.listSubjects()
+      ]);
+      const students2 = studentsRes.items;
+      const activeSubs2 = subsRes.items.filter((s) => !s.rescheduled && !s.deleted);
+      const allPercentages2 = activeSubs2.map((s) => Number(s.percentage) || 0).filter((p) => !isNaN(p));
+      const overallAverageScore2 = allPercentages2.length > 0 ? Math.round(allPercentages2.reduce((a, b) => a + b, 0) / allPercentages2.length * 10) / 10 : 0;
+      const overallPassCount2 = allPercentages2.filter((p) => p >= 40).length;
+      const overallPassRate2 = allPercentages2.length > 0 ? Math.round(overallPassCount2 / allPercentages2.length * 1e3) / 10 : 0;
+      const studentAvgs2 = students2.map((s) => {
+        const sSubs = activeSubs2.filter((sub) => sub.studentId === s.id);
+        if (sSubs.length === 0) return null;
+        return sSubs.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / sSubs.length;
+      }).filter((v) => v !== null);
+      const gradeBuckets2 = [
+        { grade: "A1", range: "91% - 100%", description: "Outstanding", min: 91, max: 100 },
+        { grade: "A2", range: "81% - 90%", description: "Excellent", min: 81, max: 90.999 },
+        { grade: "B1", range: "71% - 80%", description: "Very Good", min: 71, max: 80.999 },
+        { grade: "B2", range: "61% - 70%", description: "Good", min: 61, max: 70.999 },
+        { grade: "C1", range: "51% - 60%", description: "Fair", min: 51, max: 60.999 },
+        { grade: "C2", range: "41% - 50%", description: "Average", min: 41, max: 50.999 },
+        { grade: "D", range: "33% - 40%", description: "Pass Threshold", min: 33, max: 40.999 },
+        { grade: "E", range: "Below 33%", description: "Remedial Support Required", min: 0, max: 32.999 }
+      ];
+      const totalGraded2 = studentAvgs2.length || 1;
+      const cbseGradeDistribution2 = gradeBuckets2.map((b) => {
+        const count = studentAvgs2.filter((avg) => avg >= b.min && avg <= b.max).length;
+        return { grade: b.grade, range: b.range, description: b.description, count, percentage: Math.round(count / totalGraded2 * 1e3) / 10 };
+      });
+      const classDivisionStats2 = pgClasses.map((c) => {
+        const classDivs = pgDivisions.filter((d) => d.classId === c.id);
+        return {
+          classId: c.id,
+          className: c.name,
+          divisions: classDivs.map((div) => {
+            const divStudents = students2.filter((s) => s.classId === c.id && s.divisionId === div.id);
+            const divExams = examsRes.items.filter((ex) => ex.classId === c.id);
+            const divSubmissions = activeSubs2.filter((sub) => divStudents.some((s) => s.id === sub.studentId));
+            const avgScore = divSubmissions.length > 0 ? Math.round(divSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / divSubmissions.length) : 0;
+            const passCount = divSubmissions.filter((s) => (Number(s.percentage) || 0) >= 40).length;
+            return {
+              divisionId: div.id,
+              divisionName: div.name,
+              studentCount: divStudents.length,
+              totalExamsConducted: divExams.length,
+              totalSubmissions: divSubmissions.length,
+              averageScorePercentage: avgScore,
+              passRatePercentage: divSubmissions.length > 0 ? Math.round(passCount / divSubmissions.length * 100) : 0
+            };
+          })
+        };
+      });
+      const subjectPerformance2 = pgSubjects.map((sub) => {
+        const subExams = examsRes.items.filter((e) => e.subjectId === sub.id);
+        const subExamIds = new Set(subExams.map((e) => e.id));
+        const subSubmissions = activeSubs2.filter((s) => subExamIds.has(s.examId));
+        const avgScore = subSubmissions.length > 0 ? Math.round(subSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / subSubmissions.length) : 0;
+        const passCount = subSubmissions.filter((s) => (Number(s.percentage) || 0) >= 40).length;
+        return {
+          subjectId: sub.id,
+          subjectName: sub.name,
+          subjectCode: sub.code,
+          totalExams: subExams.length,
+          totalEvaluations: subSubmissions.length,
+          averageScore: avgScore,
+          passRatePercentage: subSubmissions.length > 0 ? Math.round(passCount / subSubmissions.length * 100) : 0
+        };
+      });
+      const studentProgressList2 = students2.map((s) => {
+        const sSubmissions = activeSubs2.filter((sub) => sub.studentId === s.id);
+        const avgScore = sSubmissions.length > 0 ? Math.round(sSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / sSubmissions.length) : 0;
+        const cls = pgClasses.find((c) => c.id === s.classId);
+        const div = pgDivisions.find((d) => d.id === s.divisionId);
+        let standing = "No Attempts Yet";
+        if (sSubmissions.length > 0) {
+          standing = avgScore >= 90 ? "Diamond Scholar (Distinction)" : avgScore >= 75 ? "Gold Scholar (First Class)" : avgScore >= 60 ? "Silver Scholar (Second Class)" : avgScore >= 40 ? "Pass" : "Needs Improvement";
+        }
+        return {
+          id: s.id,
+          rollNo: s.rollNo || "N/A",
+          name: s.name,
+          className: cls?.name || "N/A",
+          divisionName: div?.name || "N/A",
+          examsAttempted: sSubmissions.length,
+          averagePercentage: avgScore,
+          bonusPoints: s.bonusPoints ?? 0,
+          standing
+        };
+      });
+      const hierarchicalPerformance2 = pgClasses.map((c) => {
+        const classDivs = pgDivisions.filter((d) => d.classId === c.id);
+        const classStudents = students2.filter((s) => s.classId === c.id);
+        const classExams = examsRes.items.filter((ex) => ex.classId === c.id);
+        const classSubmissions = activeSubs2.filter((sub) => classStudents.some((s) => s.id === sub.studentId));
+        const classAvg = classSubmissions.length > 0 ? Math.round(classSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / classSubmissions.length) : 0;
+        const classPassCount = classSubmissions.filter((s) => (Number(s.percentage) || 0) >= 40).length;
+        const classPassRate = classSubmissions.length > 0 ? Math.round(classPassCount / classSubmissions.length * 100) : 0;
+        const divisionsData = classDivs.map((div) => {
+          const divStudents = classStudents.filter((s) => s.divisionId === div.id);
+          const divStudentIds = new Set(divStudents.map((s) => s.id));
+          const divSubmissions = classSubmissions.filter((sub) => divStudentIds.has(sub.studentId));
+          const divAvg = divSubmissions.length > 0 ? Math.round(divSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / divSubmissions.length) : 0;
+          const divPassCount = divSubmissions.filter((s) => (Number(s.percentage) || 0) >= 40).length;
+          const divPassRate = divSubmissions.length > 0 ? Math.round(divPassCount / divSubmissions.length * 100) : 0;
+          const subjectStats = pgSubjects.map((subj) => {
+            const subjExams = classExams.filter((e) => e.subjectId === subj.id && (e.isAllDivisions || e.divisionId === div.id));
+            const subjExamIds = new Set(subjExams.map((e) => e.id));
+            const subjSubs = divSubmissions.filter((s) => subjExamIds.has(s.examId));
+            const pcts = subjSubs.map((s) => Number(s.percentage) || 0);
+            const subjAvg = pcts.length > 0 ? Math.round(pcts.reduce((a, b) => a + b, 0) / pcts.length) : 0;
+            const subjPass = pcts.filter((p) => p >= 40).length;
+            return {
+              subjectId: subj.id,
+              subjectName: subj.name,
+              subjectCode: subj.code,
+              icon: subj.icon || "BookOpen",
+              totalExams: subjExams.length,
+              totalEvaluations: subjSubs.length,
+              averageScore: subjAvg,
+              highestScore: pcts.length > 0 ? Math.max(...pcts) : 0,
+              lowestScore: pcts.length > 0 ? Math.min(...pcts) : 0,
+              passRatePercentage: subjSubs.length > 0 ? Math.round(subjPass / subjSubs.length * 100) : 0,
+              totalPassed: subjPass,
+              totalFailed: subjSubs.length - subjPass
+            };
+          });
+          return {
+            divisionId: div.id,
+            divisionName: div.name,
+            roomNumber: div.roomNumber || "N/A",
+            studentCount: divStudents.length,
+            totalSubmissions: divSubmissions.length,
+            averageScorePercentage: divAvg,
+            passRatePercentage: divPassRate,
+            subjects: subjectStats
+          };
+        });
+        return {
+          classId: c.id,
+          className: c.name,
+          level: c.level,
+          totalDivisions: classDivs.length,
+          totalStudents: classStudents.length,
+          totalSubmissions: classSubmissions.length,
+          averageScore: classAvg,
+          overallAverageScore: classAvg,
+          overallPassRate: classPassRate,
+          divisions: divisionsData
+        };
+      });
+      return res.json({
+        generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        summary: {
+          totalStudents: students2.length,
+          totalTeachers: teachersRes.total,
+          totalParents: parentsRes.total,
+          totalClasses: pgClasses.length,
+          totalExams: examsRes.total,
+          totalSubmissions: activeSubs2.length,
+          overallAverageScore: overallAverageScore2,
+          overallPassRate: overallPassRate2,
+          flaggedMalpracticeCount: activeSubs2.filter((s) => s.cheatingFlagged).length
+        },
+        cbseGradeDistribution: cbseGradeDistribution2,
+        classDivisionStats: classDivisionStats2,
+        subjectPerformance: subjectPerformance2,
+        hierarchicalPerformance: hierarchicalPerformance2,
+        studentProgressList: studentProgressList2
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const teachersCount = users.filter((u) => u.role === "teacher").length;
   const students = users.filter((u) => u.role === "student");
   const parentsCount = users.filter((u) => u.role === "parent").length;
-  const allPercentages = submissions.map((s) => Number(s.percentage) || 0).filter((p) => !isNaN(p));
+  const activeSubs = getActiveSubmissions();
+  const allPercentages = activeSubs.map((s) => Number(s.percentage) || 0).filter((p) => !isNaN(p));
   const overallAverageScore = allPercentages.length > 0 ? Math.round(allPercentages.reduce((a, b) => a + b, 0) / allPercentages.length * 10) / 10 : 0;
   const overallPassCount = allPercentages.filter((p) => p >= 40).length;
   const overallPassRate = allPercentages.length > 0 ? Math.round(overallPassCount / allPercentages.length * 1e3) / 10 : 0;
   const studentAvgs = students.map((s) => {
-    const sSubs = submissions.filter((sub) => sub.studentId === s.id);
+    const sSubs = activeSubs.filter((sub) => sub.studentId === s.id);
     if (sSubs.length === 0) return null;
     return sSubs.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / sSubs.length;
   }).filter((v) => v !== null);
@@ -5827,7 +16277,7 @@ app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superad
       divisions: classDivs.map((div) => {
         const divStudents = students.filter((s) => s.classId === c.id && s.divisionId === div.id);
         const divExams = exams.filter((ex) => ex.targetClassId === c.id || ex.classId === c.id);
-        const divSubmissions = submissions.filter(
+        const divSubmissions = activeSubs.filter(
           (sub) => divStudents.some((s) => s.id === sub.studentId)
         );
         const avgScore = divSubmissions.length > 0 ? Math.round(divSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / divSubmissions.length) : 0;
@@ -5846,7 +16296,7 @@ app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superad
     };
   });
   const studentProgressList = students.map((s) => {
-    const sSubmissions = submissions.filter((sub) => sub.studentId === s.id);
+    const sSubmissions = activeSubs.filter((sub) => sub.studentId === s.id);
     const avgScore = sSubmissions.length > 0 ? Math.round(sSubmissions.reduce((a, b) => a + (Number(b.percentage) || 0), 0) / sSubmissions.length) : 0;
     const cls = classes.find((c) => c.id === s.classId);
     const div = divisions.find((d) => d.id === s.divisionId);
@@ -6030,16 +16480,40 @@ app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superad
     hierarchicalPerformance
   });
 });
-app.get("/api/notifications", requireAuth, (req, res) => {
-  const userId = req.user.id;
-  const userRole = req.user.role;
-  const userNotifications = (appNotifications || []).filter((n) => {
-    if (!n.targetRole || n.targetRole === "all") return true;
-    if (n.targetRole === userRole) return true;
-    if (userRole === "parent" && n.targetRole === "student") return true;
-    if (userId && n.targetUserId === userId) return true;
-    return false;
-  });
+app.get("/api/notifications", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const caller2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const linkedChildIds2 = caller2.role === "parent" ? await repos.userAuth.getLinkedChildIds(caller2.id) : [];
+      const page = Math.max(1, Number(req.query.page) || 1);
+      const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 50));
+      const allVisible = await repos.notifications.listVisibleForUser(
+        { userId: caller2.id, role: caller2.role, linkedChildIds: linkedChildIds2 },
+        { page: 1, limit: 1e3 }
+      );
+      const unreadCount2 = allVisible.items.filter((n) => !n.read).length;
+      const paged = paginateArray(allVisible.items, { query: { page: String(page), limit: String(limit) } });
+      return res.json({
+        notifications: paged.items,
+        unreadCount: unreadCount2,
+        pagination: paged.pagination,
+        total: paged.pagination.total
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const caller = req.user;
+  const approachingAdded = emitApproachingExamNotifications();
+  if (approachingAdded > 0) {
+    saveStateToDisk();
+  }
+  const linkedChildIds = getParentLinkedChildIds(caller);
+  const userNotifications = (appNotifications || []).filter((n) => isNotificationVisibleToUser(caller, n, linkedChildIds)).map((n) => ({
+    ...n,
+    read: isNotificationReadByUser(n, caller.id)
+  }));
   const unreadCount = userNotifications.filter((n) => !n.read).length;
   const { items, pagination } = paginateArray(userNotifications, req);
   res.json({
@@ -6049,29 +16523,133 @@ app.get("/api/notifications", requireAuth, (req, res) => {
     total: pagination.total
   });
 });
-app.patch("/api/notifications/:id/read", requireAuth, (req, res) => {
-  const { id } = req.params;
-  const notif = (appNotifications || []).find((n) => n.id === id);
-  if (notif) {
-    notif.read = true;
-    return res.json({ success: true, notification: notif });
+app.patch("/api/notifications/:id/read", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const caller2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const linkedChildIds2 = caller2.role === "parent" ? await repos.userAuth.getLinkedChildIds(caller2.id) : [];
+      const notif2 = await repos.notifications.findById(id2, void 0, {
+        userId: caller2.id,
+        role: caller2.role,
+        linkedChildIds: linkedChildIds2
+      });
+      if (!notif2) {
+        return res.status(404).json({ error: "Notification not found" });
+      }
+      await repos.notifications.markReadForUser(id2, caller2.id, void 0, {
+        role: caller2.role,
+        linkedChildIds: linkedChildIds2
+      });
+      return res.json({
+        success: true,
+        notification: {
+          ...notif2,
+          read: true
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
   }
-  res.status(404).json({ error: "Notification not found" });
-});
-app.post("/api/notifications/read-all", requireAuth, (req, res) => {
-  const userId = req.user.id;
-  const userRole = req.user.role;
-  (appNotifications || []).forEach((n) => {
-    if (!n.targetRole || n.targetRole === "all" || n.targetRole === userRole || n.targetUserId === userId) {
-      n.read = true;
+  const { id } = req.params;
+  const caller = req.user;
+  const notif = (appNotifications || []).find((n) => n.id === id);
+  if (!notif) {
+    return res.status(404).json({ error: "Notification not found" });
+  }
+  const linkedChildIds = getParentLinkedChildIds(caller);
+  if (!isNotificationVisibleToUser(caller, notif, linkedChildIds)) {
+    return res.status(403).json({ error: "Access denied: you are not authorized to update this notification." });
+  }
+  markNotificationReadForUser(notif, caller.id);
+  saveStateToDisk();
+  return res.json({
+    success: true,
+    notification: {
+      ...notif,
+      read: isNotificationReadByUser(notif, caller.id)
     }
   });
+});
+app.post("/api/notifications/read-all", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const caller2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const linkedChildIds2 = caller2.role === "parent" ? await repos.userAuth.getLinkedChildIds(caller2.id) : [];
+      const visible = await repos.notifications.listVisibleForUser(
+        { userId: caller2.id, role: caller2.role, linkedChildIds: linkedChildIds2 },
+        { page: 1, limit: 1e3 }
+      );
+      await repos.notifications.markAllReadForUser(
+        caller2.id,
+        visible.items.map((n) => n.id)
+      );
+      return res.json({ success: true });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const caller = req.user;
+  const linkedChildIds = getParentLinkedChildIds(caller);
+  (appNotifications || []).forEach((n) => {
+    if (isNotificationVisibleToUser(caller, n, linkedChildIds)) {
+      markNotificationReadForUser(n, caller.id);
+    }
+  });
+  saveStateToDisk();
   res.json({ success: true });
 });
-app.post("/api/notifications", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.post("/api/notifications", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { title: title2, message: message2, category: category2, targetRole: targetRole2, targetUserId: targetUserId2, linkTab: linkTab2, linkId: linkId2, metadata: metadata2 } = req.body;
+      if (!title2 || !message2) {
+        return res.status(400).json({ error: "Title and message are required" });
+      }
+      const repos = runtimeStorage.getRepositories();
+      const cleanTargetUid2 = typeof targetUserId2 === "string" && targetUserId2.trim().length > 0 ? targetUserId2.trim() : void 0;
+      if (req.user.role === "teacher" && cleanTargetUid2) {
+        const targetUser = await repos.userAuth.findById(cleanTargetUid2);
+        if (!targetUser) return res.status(404).json({ error: "Target user not found." });
+        if (targetUser.role === "student" && !canTeacherAccessClass(req.user, targetUser.classId)) {
+          return res.status(403).json({ error: "Teachers cannot send targeted notifications to students outside assigned classes." });
+        }
+      }
+      const newNotif2 = {
+        id: `notif-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        title: title2,
+        message: message2,
+        category: category2 || "announcement",
+        targetRole: targetRole2 || "all",
+        targetUserId: cleanTargetUid2,
+        linkTab: linkTab2 || "exams",
+        linkId: linkId2,
+        metadata: metadata2 || {},
+        legacyReadAll: false,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      await repos.notifications.createIfNotExists(newNotif2);
+      return res.status(201).json({ success: true, notification: { ...newNotif2, read: false, readBy: [] } });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { title, message, category, targetRole, targetUserId, linkTab, linkId, metadata } = req.body;
   if (!title || !message) {
     return res.status(400).json({ error: "Title and message are required" });
+  }
+  const cleanTargetUid = typeof targetUserId === "string" && targetUserId.trim().length > 0 ? targetUserId.trim() : void 0;
+  if (req.user.role === "teacher" && cleanTargetUid) {
+    const targetUser = users.find((u) => u.id === cleanTargetUid);
+    if (!targetUser) {
+      return res.status(404).json({ error: "Target user not found." });
+    }
+    if (targetUser.role === "student" && !canTeacherAccessClass(req.user, targetUser.classId)) {
+      return res.status(403).json({ error: "Teachers cannot send targeted notifications to students outside assigned classes." });
+    }
   }
   const newNotif = {
     id: `notif-${Date.now()}`,
@@ -6079,37 +16657,185 @@ app.post("/api/notifications", requireAuth, requireRole("teacher", "superadmin")
     message,
     category: category || "announcement",
     targetRole: targetRole || "all",
-    targetUserId,
+    targetUserId: cleanTargetUid,
     linkTab: linkTab || "exams",
     linkId,
     metadata: metadata || {},
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    read: false
+    read: false,
+    readBy: []
   };
   appNotifications.unshift(newNotif);
+  saveStateToDisk();
   res.status(201).json({ success: true, notification: newNotif });
 });
-app.post("/api/student/cheating-event", requireAuth, requireRole("student"), (req, res) => {
-  const { examId, violationCount, reason } = req.body;
+app.post("/api/student/cheating-event", requireAuth, requireRole("student"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { examId: examId2, reason: reason2, eventId: eventId2 } = req.body;
+      const student2 = req.user;
+      const repos = runtimeStorage.getRepositories();
+      const exam2 = await repos.exams.findById(examId2);
+      if (!exam2) return res.status(404).json({ error: "Exam not found" });
+      const { matchesClass, matchesDiv } = doesExamMatchStudent(exam2, student2);
+      if (exam2.status !== "published" || !matchesClass || !matchesDiv) {
+        return res.status(403).json({ error: "Not authorized to access this exam.", locked: true });
+      }
+      const existingSub = await repos.attemptsAndSubmissions.findActiveSubmission(exam2.id, student2.id);
+      if (existingSub) {
+        return res.status(403).json({ error: "Exam already submitted.", locked: true });
+      }
+      const now2 = /* @__PURE__ */ new Date();
+      if (now2 < new Date(exam2.startTime) || now2 > new Date(exam2.endTime)) {
+        return res.status(403).json({ error: "Examination window is not active.", locked: true });
+      }
+      const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
+        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        examId: exam2.id,
+        studentId: student2.id,
+        startedAt: now2.toISOString(),
+        savedAnswers: {},
+        serverViolationCount: 0,
+        processedEventIds: [],
+        status: "in_progress",
+        rescheduled: false
+      });
+      if (attempt2.status === "completed" || attempt2.status === "expired") {
+        return res.status(403).json({ error: "Cannot log proctoring event on a closed or expired attempt.", locked: true, attemptStatus: attempt2.status });
+      }
+      const timing2 = getAttemptTiming(exam2, attempt2, Date.now());
+      if (timing2.isBeyondGrace) {
+        return res.status(403).json({ error: "Examination timer has expired.", locked: true, expired: true });
+      }
+      const rawEventKey2 = eventId2 || req.headers["idempotency-key"] || req.body?.idempotencyKey;
+      const cleanEventId2 = typeof rawEventKey2 === "string" && rawEventKey2.trim().length > 0 ? rawEventKey2.trim() : `evt-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+      const result = await repos.attemptsAndSubmissions.recordProctoringEvent({
+        auditId: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        examId: exam2.id,
+        studentId: student2.id,
+        eventId: cleanEventId2,
+        studentName: student2.name,
+        studentRollNo: student2.rollNo || "NRES-ST-001",
+        examTitle: exam2.title,
+        reason: reason2 || "Window focus loss"
+      });
+      return res.json({
+        message: result.duplicate ? "Duplicate proctoring event acknowledged without inflation" : "Proctoring event recorded",
+        duplicate: result.duplicate,
+        actionTaken: result.actionTaken,
+        violationCount: result.violationCount
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
+  const { examId, violationCount, reason, eventId } = req.body;
   const student = req.user;
   const exam = exams.find((e) => e.id === examId);
-  const action = violationCount >= 3 ? "Flagged & Force-Submitted" : violationCount === 2 ? "Warning 2" : "Warning 1";
+  const eligibility = canStudentTakeExam(student, exam);
+  if (!eligibility.allowed) {
+    return res.status(eligibility.status).json({ error: eligibility.error, locked: eligibility.status === 403 });
+  }
+  let attempt = getActiveExamAttempt(exam.id, student.id);
+  if (!attempt) {
+    attempt = {
+      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      examId: exam.id,
+      studentId: student.id,
+      startedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      savedAnswers: {},
+      serverViolationCount: 0,
+      processedEventIds: [],
+      status: "in_progress"
+    };
+    examAttempts.push(attempt);
+  }
+  if (attempt.status === "completed" || attempt.status === "expired") {
+    return res.status(403).json({
+      error: "Cannot log proctoring event on a closed or expired attempt.",
+      locked: true,
+      attemptStatus: attempt.status
+    });
+  }
+  const timing = getAttemptTiming(exam, attempt, Date.now());
+  if (timing.isBeyondGrace) {
+    return res.status(403).json({
+      error: "Examination timer has expired.",
+      locked: true,
+      expired: true
+    });
+  }
+  const rawEventKey = eventId || req.headers["idempotency-key"] || req.body?.idempotencyKey;
+  const cleanEventId = typeof rawEventKey === "string" && rawEventKey.trim().length > 0 ? rawEventKey.trim() : "";
+  if (!Array.isArray(attempt.processedEventIds)) {
+    attempt.processedEventIds = [];
+  }
+  if (cleanEventId && attempt.processedEventIds.includes(cleanEventId)) {
+    const currentCount = Number(attempt.serverViolationCount) || 0;
+    const currentAction = currentCount >= 3 ? "Flagged & Force-Submitted" : currentCount === 2 ? "Warning 2" : "Warning 1";
+    return res.json({
+      message: "Duplicate proctoring event acknowledged without inflation",
+      duplicate: true,
+      actionTaken: currentAction,
+      violationCount: currentCount
+    });
+  }
+  const attemptAuditCount = getExamCheatingAuditsForAttempt(student.id, exam.id, attempt.id).length;
+  const previousCount = Math.max(Number(attempt.serverViolationCount) || 0, attemptAuditCount);
+  const requestedCount = Number(violationCount);
+  const nextViolationCount = Math.max(
+    previousCount + 1,
+    Number.isFinite(requestedCount) ? Math.floor(requestedCount) : 1
+  );
+  attempt.serverViolationCount = nextViolationCount;
+  if (cleanEventId) {
+    attempt.processedEventIds.push(cleanEventId);
+    if (attempt.processedEventIds.length > 100) {
+      attempt.processedEventIds.shift();
+    }
+  }
+  const action = nextViolationCount >= 3 ? "Flagged & Force-Submitted" : nextViolationCount === 2 ? "Warning 2" : "Warning 1";
   cheatingAudits.unshift({
-    id: `cht-${Date.now()}`,
+    id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    attemptId: attempt.id,
+    superseded: false,
+    eventId: cleanEventId || null,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-    studentId: student?.id || "usr-stud-1",
-    studentName: student?.name || "Student Candidate",
-    studentRollNo: student?.rollNo || "NRES-ST-001",
-    examId: exam?.id || examId || "exam-active",
-    examTitle: exam?.title || "Active Online Examination Session",
-    violationCount: Number(violationCount) || 1,
+    studentId: student.id,
+    studentName: student.name,
+    studentRollNo: student.rollNo || "NRES-ST-001",
+    examId: exam.id,
+    examTitle: exam.title,
+    violationCount: nextViolationCount,
     actionTaken: action,
-    details: reason || `Window blur focus switch detected (#${violationCount})`
+    details: reason || `Window blur focus switch detected (#${nextViolationCount})`
   });
   if (cheatingAudits.length > 500) cheatingAudits.pop();
-  res.json({ message: "Window blur audit recorded", actionTaken: action });
+  saveStateToDisk();
+  res.json({
+    message: "Window blur audit recorded",
+    actionTaken: action,
+    violationCount: nextViolationCount
+  });
 });
-app.get("/api/tickets", requireAuth, (req, res) => {
+app.get("/api/tickets", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const user2 = req.user;
+      if (user2.role !== "parent" && user2.role !== "teacher" && user2.role !== "superadmin") {
+        return res.status(403).json({ error: "Not authorized to view support tickets" });
+      }
+      const list2 = await runtimeStorage.getRepositories().communications.listSupportTickets(
+        user2.role === "parent" ? { parentId: user2.id } : user2.role === "teacher" ? { recipientId: user2.id } : {},
+        void 0,
+        { id: user2.id, role: user2.role }
+      );
+      const { items: items2, pagination: pagination2 } = paginateArray(list2, req);
+      return res.json({ tickets: items2, pagination: pagination2, total: pagination2.total });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const user = req.user;
   let list = supportTickets;
   if (user.role === "parent") {
@@ -6122,7 +16848,77 @@ app.get("/api/tickets", requireAuth, (req, res) => {
   const { items, pagination } = paginateArray(list, req);
   res.json({ tickets: items, pagination, total: pagination.total });
 });
-app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), (req, res) => {
+app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { studentId: studentId2, recipientId: recipientId2, subject: subject2, category: category2, message: message2, priority: priority2 } = req.body;
+      const repos = runtimeStorage.getRepositories();
+      const parent2 = req.user.role === "parent" ? req.user : req.body.parentId ? await repos.userAuth.findById(String(req.body.parentId)) : null;
+      if (!parent2 || parent2.role !== "parent") {
+        return res.status(400).json({ error: "Parent account is required to open a support ticket" });
+      }
+      const student2 = studentId2 ? await repos.userAuth.findById(String(studentId2)) : null;
+      const parentChildIds = await repos.userAuth.getLinkedChildIds(parent2.id);
+      if (!student2 || student2.role !== "student" || !parentChildIds.includes(student2.id)) {
+        return res.status(403).json({ error: "You may only open tickets for your linked children" });
+      }
+      const cleanRecipientId2 = typeof recipientId2 === "string" ? recipientId2.trim() : "";
+      if (!cleanRecipientId2) {
+        return res.status(400).json({ error: "Assigned subject teacher recipientId is required." });
+      }
+      const rawRecipient = await repos.userAuth.findById(cleanRecipientId2);
+      const recipient2 = rawRecipient ? await hydratePgUserForAuth(rawRecipient) : null;
+      if (!recipient2) {
+        return res.status(404).json({ error: "Selected teacher recipient was not found." });
+      }
+      if (recipient2.role !== "teacher") {
+        return res.status(400).json({ error: "Inquiries must be directed to your child's assigned subject teachers, not management." });
+      }
+      if (!canTeacherAccessClass(recipient2, student2.classId)) {
+        return res.status(403).json({ error: "Selected teacher is not assigned to your child's class." });
+      }
+      if (!subject2 || !message2) {
+        return res.status(400).json({ error: "Subject and message are required" });
+      }
+      const [allCls, allDiv] = await Promise.all([
+        repos.academicStructure.listClasses(),
+        repos.academicStructure.listDivisions()
+      ]);
+      const cls2 = allCls.find((c) => c.id === student2.classId);
+      const div2 = allDiv.find((d) => d.id === student2.divisionId);
+      const created = await repos.communications.createSupportTicket(
+        {
+          id: `tkt-${Date.now().toString().slice(-4)}-${crypto2.randomBytes(2).toString("hex")}`,
+          parentId: parent2.id,
+          studentId: student2.id,
+          recipientId: recipient2.id,
+          subject: subject2,
+          category: category2 || "Subject Academic Query",
+          message: message2,
+          status: "Open",
+          priority: priority2 || "medium",
+          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+          updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role, linkedChildIds: parentChildIds }
+      );
+      return res.status(201).json({
+        message: "Support query submitted successfully",
+        ticket: {
+          ...created,
+          parentName: parent2.name,
+          studentName: student2.name,
+          studentClass: `${cls2?.name || "N/A"} - ${div2?.name || "N/A"}`,
+          recipientName: recipient2.name,
+          recipientRole: "teacher",
+          replies: []
+        }
+      });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { studentId, recipientId, subject, category, message, priority } = req.body;
   const parent = req.user.role === "parent" ? req.user : users.find((u) => u.id === req.body.parentId && u.role === "parent");
   if (!parent) {
@@ -6132,7 +16928,20 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), (req,
   if (!student || !canParentAccessStudent(parent, student)) {
     return res.status(403).json({ error: "You may only open tickets for your linked children" });
   }
-  const recipient = users.find((u) => u.id === recipientId);
+  const cleanRecipientId = typeof recipientId === "string" ? recipientId.trim() : "";
+  if (!cleanRecipientId) {
+    return res.status(400).json({ error: "Assigned subject teacher recipientId is required." });
+  }
+  const recipient = users.find((u) => u.id === cleanRecipientId);
+  if (!recipient) {
+    return res.status(404).json({ error: "Selected teacher recipient was not found." });
+  }
+  if (recipient.role !== "teacher") {
+    return res.status(400).json({ error: "Inquiries must be directed to your child's assigned subject teachers, not management." });
+  }
+  if (!canTeacherAccessClass(recipient, student.classId)) {
+    return res.status(403).json({ error: "Selected teacher is not assigned to your child's class." });
+  }
   if (!subject || !message) {
     return res.status(400).json({ error: "Subject and message are required" });
   }
@@ -6141,9 +16950,6 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), (req,
   );
   if (isDuplicate) {
     return res.status(409).json({ error: "A ticket with this exact subject and message is already open. Please wait for faculty response." });
-  }
-  if (recipient && recipient.role !== "teacher") {
-    return res.status(400).json({ error: "Inquiries must be directed to your child's assigned subject teachers, not management." });
   }
   const cls = classes.find((c) => c.id === student.classId);
   const div = divisions.find((d) => d.id === student.divisionId);
@@ -6154,8 +16960,8 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), (req,
     studentId: student.id,
     studentName: student.name,
     studentClass: `${cls?.name || "N/A"} - ${div?.name || "N/A"}`,
-    recipientId: recipient?.id || "",
-    recipientName: recipient?.name || "Subject Teacher",
+    recipientId: recipient.id,
+    recipientName: recipient.name,
     recipientRole: "teacher",
     subject,
     category: category || "Subject Academic Query",
@@ -6170,7 +16976,21 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), (req,
   saveStateToDisk();
   res.status(201).json({ message: "Support query submitted successfully", ticket: newTicket });
 });
-app.delete("/api/tickets/:id", requireAuth, (req, res) => {
+app.delete("/api/tickets/:id", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const ticketRepo = runtimeStorage.getRepositories().communications.supportTickets;
+      const existing = await ticketRepo.findById(id2, void 0, { id: req.user.id, role: req.user.role });
+      if (!existing) {
+        return res.status(404).json({ error: "Ticket query not found" });
+      }
+      await ticketRepo.deleteSupportTicket(id2, void 0, { id: req.user.id, role: req.user.role });
+      return res.json({ message: "Query record permanently deleted", ticket: existing });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const index = supportTickets.findIndex((t) => t.id === id);
   if (index === -1) {
@@ -6186,7 +17006,29 @@ app.delete("/api/tickets/:id", requireAuth, (req, res) => {
   saveStateToDisk();
   res.json({ message: "Query record permanently deleted", ticket: deleted });
 });
-app.post("/api/tickets/:id/reply", requireAuth, (req, res) => {
+app.post("/api/tickets/:id/reply", requireAuth, async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { message: message2 } = req.body;
+      const sender2 = req.user;
+      if (!message2) return res.status(400).json({ error: "Message cannot be empty" });
+      const repos = runtimeStorage.getRepositories();
+      const reply2 = {
+        id: `rep-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        senderId: sender2.id,
+        senderName: sender2.name,
+        senderRole: sender2.role,
+        message: message2,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      await repos.communications.addTicketReply(id2, reply2, void 0, { id: sender2.id, role: sender2.role });
+      const updated = await repos.communications.supportTickets.findById(id2, void 0, { id: sender2.id, role: sender2.role });
+      return res.status(201).json({ message: "Reply added", ticket: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { message } = req.body;
   const sender = req.user;
@@ -6214,11 +17056,34 @@ app.post("/api/tickets/:id/reply", requireAuth, (req, res) => {
   saveStateToDisk();
   res.status(201).json({ message: "Reply added", ticket });
 });
-app.patch("/api/tickets/:id/status", requireAuth, requireRole("teacher", "superadmin"), (req, res) => {
+app.patch("/api/tickets/:id/status", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+  if (isPostgresMode()) {
+    try {
+      const { id: id2 } = req.params;
+      const { status: status2 } = req.body;
+      const normStatus2 = typeof status2 === "string" ? status2.toLowerCase() === "resolved" ? "Resolved" : status2.toLowerCase() === "in progress" ? "In Progress" : status2.toLowerCase() === "open" ? "Open" : status2 : status2;
+      if (!["Open", "In Progress", "Resolved"].includes(normStatus2)) {
+        return res.status(400).json({ error: "Invalid status. Must be Open, In Progress, or Resolved" });
+      }
+      const updated = await runtimeStorage.getRepositories().communications.supportTickets.updateTicketStatus(
+        id2,
+        normStatus2,
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+      if (!updated) return res.status(404).json({ error: "Ticket not found" });
+      return res.json({ message: `Ticket status updated to ${normStatus2}`, ticket: updated });
+    } catch (err) {
+      return sendPgRouteError(res, err);
+    }
+  }
   const { id } = req.params;
   const { status } = req.body;
   const ticket = supportTickets.find((t) => t.id === id);
   if (!ticket) return res.status(404).json({ error: "Ticket not found" });
+  if (req.user.role === "teacher" && ticket.recipientId !== req.user.id) {
+    return res.status(403).json({ error: "Not authorized to update the status of a ticket assigned to another faculty member." });
+  }
   const normStatus = typeof status === "string" ? status.toLowerCase() === "resolved" ? "Resolved" : status.toLowerCase() === "in progress" ? "In Progress" : status.toLowerCase() === "open" ? "Open" : status : status;
   if (!["Open", "In Progress", "Resolved"].includes(normStatus)) {
     return res.status(400).json({ error: "Invalid status. Must be Open, In Progress, or Resolved" });
@@ -6229,18 +17094,22 @@ app.patch("/api/tickets/:id/status", requireAuth, requireRole("teacher", "supera
   res.json({ message: "Status updated", ticket });
 });
 app.post("/api/system/reset-demo", requireAuth, requireRole("superadmin"), (req, res) => {
+  if (isPostgresMode()) {
+    return res.status(400).json({ error: "Demo state reset is disabled in PostgreSQL mode." });
+  }
   res.json({ message: "System state active" });
 });
 app.get("/api/database/status", requireAuth, requireRole("superadmin"), async (req, res) => {
-  const configured = isDatabaseConfigured();
-  const host = getDatabaseHost();
-  const healthy = await healthCheck();
+  const storageHealth = await runtimeStorage.healthCheck();
+  const configured = storageHealth.mode === "postgres";
+  const host = configured ? storageHealth.host : getDatabaseHost();
   res.json({
     configured,
-    connected: configured ? healthy : true,
-    engine: configured ? "supabase_postgres" : "local_json_ephemeral",
+    storageMode: storageHealth.mode,
+    connected: storageHealth.ok,
+    engine: configured ? "postgres_adapter" : "local_json_adapter",
     host: host || "Local Container Storage",
-    healthy,
+    healthy: storageHealth.ok,
     stats: {
       users: users.length,
       exams: exams.length,
@@ -6256,6 +17125,14 @@ app.post("/api/database/connect", (req, res) => {
   });
 });
 app.post("/api/database/sync", requireAuth, requireRole("superadmin"), async (req, res) => {
+  opsMetrics.recordSecurityEvent("admin_action");
+  opsLogger.security({
+    event: "ADMIN_DB_ACTION",
+    action: "database_sync",
+    requestId: req.requestId || null,
+    userId: req.user?.id || null,
+    role: req.user?.role || null
+  });
   try {
     if (!isDatabaseConfigured()) {
       return res.status(400).json({ error: "No PostgreSQL database is currently configured." });
@@ -6271,10 +17148,18 @@ app.post("/api/database/sync", requireAuth, requireRole("superadmin"), async (re
       timestamp: (/* @__PURE__ */ new Date()).toISOString()
     });
   } catch (err) {
-    res.status(500).json({ error: err.message || "Failed to sync with database" });
+    res.status(500).json({ error: process.env.NODE_ENV === "production" ? "Failed to sync with database" : err.message || "Failed to sync with database" });
   }
 });
 app.post("/api/database/run-migrations", requireAuth, requireRole("superadmin"), async (req, res) => {
+  opsMetrics.recordSecurityEvent("admin_action");
+  opsLogger.security({
+    event: "ADMIN_DB_ACTION",
+    action: "database_run_migrations",
+    requestId: req.requestId || null,
+    userId: req.user?.id || null,
+    role: req.user?.role || null
+  });
   try {
     if (!isDatabaseConfigured()) {
       return res.status(400).json({ error: "Cannot run migrations without DATABASE_URL configured." });
@@ -6282,18 +17167,51 @@ app.post("/api/database/run-migrations", requireAuth, requireRole("superadmin"),
     const result = await runAllMigrations();
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message || "Migration execution failed" });
+    res.status(500).json({ error: process.env.NODE_ENV === "production" ? "Migration execution failed" : err.message || "Migration execution failed" });
   }
 });
-app.get(["/healthz", "/api/health"], async (_req, res) => {
+app.get("/api/admin/ops/metrics", requireAuth, requireRole("superadmin"), async (_req, res) => {
   try {
-    const isHealthy = await healthCheck();
-    if (isHealthy) {
-      return res.status(200).json({ status: "ok" });
-    } else {
-      return res.status(503).json({ status: "unhealthy", error: "Database check failed" });
+    const storageHealth = await runtimeStorage.healthCheck();
+    const snapshot = opsMetrics.getSnapshot({
+      mode: storageHealth.mode,
+      initialized: runtimeStorage.isInitialized(),
+      healthy: storageHealth.ok,
+      latencyMs: storageHealth.latencyMs,
+      pool: runtimeStorage.getPoolStats()
+    });
+    res.json(snapshot);
+  } catch {
+    res.status(500).json({ error: "Failed to collect operational metrics" });
+  }
+});
+app.get(["/livez", "/api/health/live"], (_req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({ status: "shutting_down" });
+  }
+  return res.status(200).json({
+    status: "alive",
+    uptimeSeconds: Math.round(process.uptime())
+  });
+});
+app.get(["/readyz", "/api/health/ready", "/healthz", "/api/health"], async (_req, res) => {
+  if (isShuttingDown) {
+    return res.status(503).json({ status: "unhealthy", error: "Server is shutting down" });
+  }
+  if (!runtimeStorage.isInitialized()) {
+    return res.status(503).json({ status: "unhealthy", storageMode: "uninitialized", error: "Storage not initialized" });
+  }
+  try {
+    const storageHealth = await runtimeStorage.healthCheck();
+    if (storageHealth.ok) {
+      return res.status(200).json({
+        status: "ok",
+        storageMode: storageHealth.mode,
+        initialized: true
+      });
     }
-  } catch (err) {
+    return res.status(503).json({ status: "unhealthy", storageMode: storageHealth.mode, error: "Database check failed" });
+  } catch {
     return res.status(503).json({ status: "unhealthy", error: "Database unavailable" });
   }
 });
@@ -6302,57 +17220,80 @@ app.all("/api/*", (req, res) => {
 });
 app.use((err, req, res, next) => {
   const requestId = req.requestId || `err_${Date.now()}`;
-  console.error(JSON.stringify({
+  const statusCode = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+  opsLogger.error({
     event: "GLOBAL_ERROR_HANDLER",
     requestId,
     method: req.method,
     path: req.path,
-    error: err?.message || "Internal Server Error",
-    status: err?.status || 500
-  }));
+    error: sanitizeLogText(err?.message || "Internal Server Error"),
+    status: statusCode
+  });
   if (res.headersSent) {
     return next(err);
   }
-  res.status(err?.status || 500).json({
-    error: err?.message || "Internal Server Error",
+  const clientError = process.env.NODE_ENV === "production" && statusCode >= 500 ? "Internal Server Error" : sanitizeLogText(err?.message || "Internal Server Error");
+  res.status(statusCode).json({
+    error: clientError,
     requestId
   });
 });
 process.on("uncaughtException", (err) => {
-  console.error(JSON.stringify({
+  opsLogger.error({
     event: "UNCAUGHT_EXCEPTION",
-    error: err.message,
-    stack: err.stack,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  }));
+    error: sanitizeLogText(err.message),
+    stack: sanitizeLogText(err.stack || "")
+  });
   try {
-    saveStateToDisk();
-  } catch (e) {
+    if (runtimeStorage.isInitialized() && runtimeStorage.getMode() === "json") {
+      saveStateToDisk();
+    }
+  } catch {
   }
   process.exit(1);
 });
 process.on("unhandledRejection", (reason) => {
-  console.error(JSON.stringify({
+  opsLogger.error({
     event: "UNHANDLED_REJECTION",
-    reason: reason?.message || String(reason),
-    stack: reason?.stack,
-    timestamp: (/* @__PURE__ */ new Date()).toISOString()
-  }));
+    reason: sanitizeLogText(reason?.message || String(reason)),
+    stack: reason?.stack ? sanitizeLogText(String(reason.stack)) : void 0
+  });
   try {
-    saveStateToDisk();
-  } catch (e) {
+    if (runtimeStorage.isInitialized() && runtimeStorage.getMode() === "json") {
+      saveStateToDisk();
+    }
+  } catch {
   }
   process.exit(1);
 });
 async function startServer() {
-  const distPath = path2.join(process.cwd(), "dist");
-  const distIndexPath = path2.join(distPath, "index.html");
-  let distExists = fs2.existsSync(distIndexPath);
+  try {
+    await runtimeStorage.initialize({
+      env: process.env,
+      stateFilePath: STATE_FILE,
+      jsonHooks: {
+        getSnapshot: getSystemStatePayload,
+        restoreSnapshot: applyLoadedState,
+        persistToDisk: saveStateToDisk
+      }
+    });
+    app.locals.runtimeStorage = runtimeStorage;
+    app.locals.storageAdapter = runtimeStorage.getAdapter();
+  } catch (err) {
+    console.error(JSON.stringify({
+      event: "STORAGE_INITIALIZATION_FAILED",
+      error: err?.message || "Storage initialization failed"
+    }));
+    process.exit(1);
+  }
+  const distPath = path3.join(process.cwd(), "dist");
+  const distIndexPath = path3.join(distPath, "index.html");
+  let distExists = fs3.existsSync(distIndexPath);
   if (!distExists && process.env.NODE_ENV === "production") {
     console.log("[Server] Production environment detected but dist/index.html not found. Building with Vite...");
     try {
       await viteBuild();
-      distExists = fs2.existsSync(distIndexPath);
+      distExists = fs3.existsSync(distIndexPath);
       console.log(`[Server] Vite build completed. distExists: ${distExists}`);
     } catch (buildErr) {
       console.error("[Server] On-startup Vite build failed:", buildErr);
@@ -6365,7 +17306,7 @@ async function startServer() {
       if (req.path.startsWith("/api")) {
         return next();
       }
-      if (fs2.existsSync(distIndexPath)) {
+      if (fs3.existsSync(distIndexPath)) {
         res.sendFile(distIndexPath, (err) => {
           if (err && !res.headersSent) {
             console.error("[Server] Failed to send index.html:", err);
@@ -6385,15 +17326,28 @@ async function startServer() {
     app.use(vite.middlewares);
   }
   const server = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Nexus Ranaji English School Server running on http://0.0.0.0:${PORT}`);
+    opsLogger.info({
+      event: "SERVER_STARTED",
+      port: PORT,
+      storageMode: runtimeStorage.isInitialized() ? runtimeStorage.getMode() : "uninitialized"
+    });
   });
+  server.requestTimeout = 3e4;
+  server.headersTimeout = 15e3;
+  server.keepAliveTimeout = 5e3;
   const gracefulShutdown = (signal) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    console.log(JSON.stringify({ event: "SHUTDOWN_SIGNAL_RECEIVED", signal }));
-    saveStateToDisk();
+    opsLogger.info({ event: "SHUTDOWN_SIGNAL_RECEIVED", signal, inFlightRequests });
+    if (runtimeStorage.isInitialized() && runtimeStorage.getMode() === "json") {
+      saveStateToDisk();
+    }
     server.close(async () => {
-      console.log(JSON.stringify({ event: "SERVER_HTTP_CLOSED" }));
+      opsLogger.info({ event: "SERVER_HTTP_CLOSED" });
+      try {
+        await runtimeStorage.shutdown();
+      } catch {
+      }
       try {
         if (pool) {
           await pool.end();
@@ -6403,7 +17357,7 @@ async function startServer() {
       process.exit(0);
     });
     setTimeout(() => {
-      console.error(JSON.stringify({ event: "FORCED_SHUTDOWN_TIMEOUT" }));
+      opsLogger.error({ event: "FORCED_SHUTDOWN_TIMEOUT" });
       process.exit(1);
     }, 1e4).unref();
   };

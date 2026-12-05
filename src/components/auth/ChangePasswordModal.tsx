@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Lock, AlertCircle, CheckCircle2, X, Eye, EyeOff, KeyRound } from 'lucide-react';
 import { UserCredential } from '../../types';
 import { apiClient } from '../../lib/apiClient';
@@ -6,6 +6,7 @@ import { apiClient } from '../../lib/apiClient';
 interface ChangePasswordModalProps {
   user: UserCredential;
   isOpen?: boolean;
+  isForced?: boolean;
   onClose?: () => void;
   onPasswordChanged: (updatedUser: UserCredential) => void;
 }
@@ -13,9 +14,11 @@ interface ChangePasswordModalProps {
 export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   user,
   isOpen = true,
+  isForced = false,
   onClose,
   onPasswordChanged,
 }) => {
+  const forced = Boolean(isForced || user.mustChangePassword);
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -24,6 +27,18 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !forced) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [isOpen, forced]);
 
   if (!isOpen) return null;
 
@@ -66,9 +81,11 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
       setSuccess('Password updated successfully! Your new password has been saved.');
       onPasswordChanged(data.user);
-      setTimeout(() => {
-        if (onClose) onClose();
-      }, 1200);
+      if (!forced && onClose) {
+        setTimeout(() => {
+          onClose();
+        }, 1200);
+      }
     } catch (err: any) {
       setError(err?.data?.error || err.message || 'Error updating password. Please try again.');
     } finally {
@@ -79,13 +96,13 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   return (
     <div 
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md animate-in fade-in duration-150"
-      onClick={onClose}
+      onClick={!forced && onClose ? onClose : undefined}
     >
       <div 
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-md w-full p-6 sm:p-8 space-y-5 shadow-2xl animate-in zoom-in-95 duration-200 relative"
         onClick={(e) => e.stopPropagation()}
       >
-        {onClose && (
+        {!forced && onClose && (
           <button
             type="button"
             onClick={onClose}
@@ -102,13 +119,20 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
           </div>
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              Change Account Password
+              {forced ? 'Password Change Required' : 'Change Account Password'}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Update institutional credentials for <strong className="text-slate-700 dark:text-slate-300 font-semibold">{user.name}</strong>
             </p>
           </div>
         </div>
+
+        {forced && (
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs flex items-center gap-2">
+            <Lock className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>You are signing in with a temporary or reset password. Set a new personal password to unlock your portal.</span>
+          </div>
+        )}
 
         {error && (
           <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs flex items-center gap-2">
@@ -151,16 +175,16 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-              New Password (minimum 10 characters)
+              New Password (minimum 8 characters)
             </label>
             <div className="relative">
               <input
                 type={showNewPassword ? 'text' : 'password'}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Minimum 10 characters"
+                placeholder="Minimum 8 characters"
                 required
-                minLength={10}
+                minLength={8}
                 className="w-full px-3.5 py-2.5 pr-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
               />
               <button
@@ -184,13 +208,13 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
               onChange={(e) => setConfirmPassword(e.target.value)}
               placeholder="Re-enter new password"
               required
-              minLength={10}
+              minLength={8}
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
             />
           </div>
 
           <div className="flex items-center gap-2 pt-2">
-            {onClose && (
+            {!forced && onClose && (
               <button
                 type="button"
                 onClick={onClose}

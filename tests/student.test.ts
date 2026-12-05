@@ -10,19 +10,19 @@ describe('Student Portal & Examination Workflow Suite', () => {
   let adminToken: string;
 
   before(async () => {
-    server = await startTestServer();
+    server = await startTestServer({ DATABASE_URL: '' });
 
-    // Authenticate Student Aarav (Class 10A)
-    const studAuth = await server.login('student.aarav', 'StudentPass#101');
+    // Authenticate Demo Student (Class 10A)
+    const studAuth = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studAuth.token;
     studentUser = studAuth.user;
 
-    // Authenticate Teacher Sharma for exam authoring
-    const teachAuth = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    // Authenticate Demo Teacher for exam authoring
+    const teachAuth = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teachAuth.token;
 
     // Authenticate Admin for system-wide authoring
-    const adminAuth = await server.login('admin', 'Admin@Nexus2025!');
+    const adminAuth = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminAuth.token;
   });
 
@@ -81,7 +81,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
             id: 'q-hidden-1',
             text: 'Secret draft question',
             type: 'single',
-            options: [{ id: 'opt-1', text: 'Answer' }],
+            options: [{ id: 'opt-1', text: 'Answer' }, { id: 'opt-2', text: 'Other' }],
             correctAnswer: 'opt-1',
             points: 10,
           },
@@ -118,7 +118,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
             id: 'q-c9-1',
             text: 'Class 9 question',
             type: 'single',
-            options: [{ id: 'opt-1', text: 'Ans' }],
+            options: [{ id: 'opt-1', text: 'Ans' }, { id: 'opt-2', text: 'Other' }],
             correctAnswer: 'opt-1',
             points: 10,
           },
@@ -210,7 +210,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         durationMinutes: 30,
         passingScore: 50,
         status: 'draft',
-        questions: [{ id: 'q-blk-1', text: 'Test', type: 'single', options: [], correctAnswer: 'a', points: 5 }],
+        questions: [{ id: 'q-blk-1', text: 'Test', type: 'single', options: [{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }], correctAnswer: 'a', points: 5 }],
       }),
     });
     const examId = draftRes.body.exam.id;
@@ -237,7 +237,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         durationMinutes: 30,
         passingScore: 50,
         status: 'published',
-        questions: [{ id: 'q-exp-1', text: 'Expired', type: 'single', options: [], correctAnswer: 'a', points: 5 }],
+        questions: [{ id: 'q-exp-1', text: 'Expired', type: 'single', options: [{ id: 'a', text: 'A' }, { id: 'b', text: 'B' }], correctAnswer: 'a', points: 5 }],
       }),
     });
     assert.equal(expiredRes.status, 201);
@@ -267,7 +267,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         passingScore: 50,
         status: 'published',
         questions: [
-          { id: 'q-auto-1', text: 'Sample', type: 'single', options: [{ id: 'opt-1', text: '1' }], correctAnswer: 'opt-1', points: 10 },
+          { id: 'q-auto-1', text: 'Sample', type: 'single', options: [{ id: 'opt-1', text: '1' }, { id: 'opt-2', text: '2' }], correctAnswer: 'opt-1', points: 10 },
         ],
       }),
     });
@@ -340,7 +340,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         durationMinutes: 30,
         passingScore: 50,
         status: 'published',
-        questions: [{ id: 'q-dup-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }], correctAnswer: 'opt-1', points: 10 }],
+        questions: [{ id: 'q-dup-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }, { id: 'opt-2', text: 'B' }], correctAnswer: 'opt-1', points: 10 }],
       }),
     });
     const examId = createRes.body.exam.id;
@@ -378,7 +378,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         durationMinutes: 30,
         passingScore: 50,
         status: 'published',
-        questions: [{ id: 'q-idemp-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }], correctAnswer: 'opt-1', points: 10 }],
+        questions: [{ id: 'q-idemp-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }, { id: 'opt-2', text: 'B' }], correctAnswer: 'opt-1', points: 10 }],
       }),
     });
     const examId = createRes.body.exam.id;
@@ -424,7 +424,7 @@ describe('Student Portal & Examination Workflow Suite', () => {
         durationMinutes: 30,
         passingScore: 50,
         status: 'published',
-        questions: [{ id: 'q-rev-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }], correctAnswer: 'opt-1', points: 10 }],
+        questions: [{ id: 'q-rev-1', text: 'Q', type: 'single', options: [{ id: 'opt-1', text: 'A' }, { id: 'opt-2', text: 'B' }], correctAnswer: 'opt-1', points: 10 }],
       }),
     });
     const examId = createRes.body.exam.id;

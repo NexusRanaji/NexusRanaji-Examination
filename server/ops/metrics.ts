@@ -1,0 +1,99 @@
+export interface PoolStatsSnapshot {
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+  max: number | null;
+}
+
+export interface OpsMetricsSnapshot {
+  note: string;
+  startedAt: string;
+  uptimeSeconds: number;
+  requests: {
+    total: number;
+    status2xx3xx: number;
+    status4xx: number;
+    status5xx: number;
+    avgLatencyMs: number;
+    maxLatencyMs: number;
+  };
+  securityEvents: {
+    authFailures401: number;
+    forbidden403: number;
+    rateLimited429: number;
+    adminActions: number;
+  };
+  storage: {
+    mode: string;
+    initialized: boolean;
+    healthy: boolean;
+    latencyMs: number;
+    pool: PoolStatsSnapshot | null;
+  };
+}
+
+class OpsMetricsCollector {
+  private readonly startedAt = new Date().toISOString();
+  private totalRequests = 0;
+  private status2xx3xx = 0;
+  private status4xx = 0;
+  private status5xx = 0;
+  private totalLatencyMs = 0;
+  private maxLatencyMs = 0;
+  private authFailures401 = 0;
+  private forbidden403 = 0;
+  private rateLimited429 = 0;
+  private adminActions = 0;
+
+  public recordRequest(statusCode: number, latencyMs: number): void {
+    this.totalRequests += 1;
+    const safeLatency = Number.isFinite(latencyMs) && latencyMs >= 0 ? latencyMs : 0;
+    this.totalLatencyMs += safeLatency;
+    if (safeLatency > this.maxLatencyMs) {
+      this.maxLatencyMs = safeLatency;
+    }
+
+    if (statusCode >= 500) {
+      this.status5xx += 1;
+    } else if (statusCode >= 400) {
+      this.status4xx += 1;
+    } else {
+      this.status2xx3xx += 1;
+    }
+  }
+
+  public recordSecurityEvent(kind: 'auth_401' | 'forbidden_403' | 'rate_limit_429' | 'admin_action'): void {
+    if (kind === 'auth_401') this.authFailures401 += 1;
+    else if (kind === 'forbidden_403') this.forbidden403 += 1;
+    else if (kind === 'rate_limit_429') this.rateLimited429 += 1;
+    else if (kind === 'admin_action') this.adminActions += 1;
+  }
+
+  public getSnapshot(storage: OpsMetricsSnapshot['storage']): OpsMetricsSnapshot {
+    const avgLatencyMs =
+      this.totalRequests > 0 ? Math.round((this.totalLatencyMs / this.totalRequests) * 100) / 100 : 0;
+
+    return {
+      note: 'In-memory aggregate metrics; counters reset on process restart.',
+      startedAt: this.startedAt,
+      uptimeSeconds: Math.round(process.uptime()),
+      requests: {
+        total: this.totalRequests,
+        status2xx3xx: this.status2xx3xx,
+        status4xx: this.status4xx,
+        status5xx: this.status5xx,
+        avgLatencyMs,
+        maxLatencyMs: this.maxLatencyMs,
+      },
+      securityEvents: {
+        authFailures401: this.authFailures401,
+        forbidden403: this.forbidden403,
+        rateLimited429: this.rateLimited429,
+        adminActions: this.adminActions,
+      },
+      storage,
+    };
+  }
+}
+
+export const opsMetrics = new OpsMetricsCollector();

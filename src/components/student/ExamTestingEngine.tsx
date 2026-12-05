@@ -22,6 +22,13 @@ import confetti from 'canvas-confetti';
 import { Question, Exam } from '../../types';
 import { MathRenderer } from '../common/MathRenderer';
 import { apiClient } from '../../lib/apiClient';
+import {
+  isMultiSelectType,
+  isObjectiveQuestionType,
+  normalizeQuestionType,
+  safeOptionsArray,
+  QUESTION_TYPE_LABELS,
+} from '../../lib/questionTypes';
 
 interface ExamTestingEngineProps {
   examId: string;
@@ -72,6 +79,10 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
   // Refs for safe async & event coordination
   const answersRef = useRef(answers);
   answersRef.current = answers;
+  const violationCountRef = useRef(0);
+  const blurTimestampsRef = useRef<string[]>([]);
+  const attemptIdRef = useRef<string | null>(null);
+  const lastFocusStrikeAtRef = useRef<number>(0);
   const hasAutoSubmittedRef = useRef(false);
   const triggerButtonRef = useRef<HTMLButtonElement | null>(null);
 
@@ -120,6 +131,10 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
       });
       if (res.ok) {
         setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+      } else if (res.data?.locked || res.data?.expired || res.status === 403) {
+        setIsTimerRunning(false);
+        setExam(null);
+        setErrorMessage(res.data?.error || 'Your examination session has expired or is locked.');
       }
     } catch (err) {
       console.warn('[Autosave] Transient sync failure, answers remain safe in sessionStorage:', err);
@@ -149,6 +164,29 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
 
         if (!res.ok) {
           const errData = res.data || {};
+          // If timer just expired within transmission grace and locally saved answers exist, auto-submit once cleanly
+          if (errData.expired && errData.withinGrace && !hasAutoSubmittedRef.current) {
+            let localGraceAnswers: Record<string, any> = {};
+            try {
+              const raw = sessionStorage.getItem(storageKey);
+              if (raw) localGraceAnswers = JSON.parse(raw);
+            } catch {
+              // Ignore
+            }
+            answersRef.current = { ...(errData.attempt?.savedAnswers || {}), ...localGraceAnswers };
+            const srvViol = Number(errData.serverViolationCount ?? errData.attempt?.serverViolationCount) || 0;
+            violationCountRef.current = srvViol;
+            setViolationCount(srvViol);
+            await handleForceAutoSubmit('Time Expired! Examination automatically submitted.', {
+              violationCount: srvViol,
+              cheatingFlagged: srvViol >= 3,
+              blurTimestamps: blurTimestampsRef.current,
+            });
+            return;
+          }
+
+          setIsTimerRunning(false);
+          setExam(null);
           setErrorMessage(errData.error || 'Unable to access examination.');
           return;
         }
@@ -156,6 +194,12 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         const data = res.data;
         setExam(data.exam);
         setQuestions(data.exam.questions || []);
+        attemptIdRef.current = data.attempt?.id || null;
+
+        // Hydrate server-authoritative violation count across refreshes
+        const srvViolationCount = Number(data.attempt?.serverViolationCount) || 0;
+        violationCountRef.current = srvViolationCount;
+        setViolationCount(srvViolationCount);
 
         // Restore Answers: Combine server savedAnswers and local sessionStorage
         let localAnswers: Record<string, any> = {};
@@ -169,17 +213,28 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         const serverAnswers = data.attempt?.savedAnswers || {};
         const mergedAnswers = { ...serverAnswers, ...localAnswers };
         setAnswers(mergedAnswers);
+        answersRef.current = mergedAnswers;
 
         // Resume remaining time based on server's authoritative timer
-        if (data.attempt && typeof data.attempt.remainingSeconds === 'number') {
-          setTimeLeftSeconds(data.attempt.remainingSeconds);
-        } else {
-          setTimeLeftSeconds((data.exam.durationMinutes || 30) * 60);
-        }
+        const remSec =
+          data.attempt && typeof data.attempt.remainingSeconds === 'number'
+            ? data.attempt.remainingSeconds
+            : (data.exam.durationMinutes || 30) * 60;
 
-        setIsTimerRunning(true);
+        setTimeLeftSeconds(remSec);
+        if (remSec <= 0) {
+          setIsTimerRunning(false);
+          await handleForceAutoSubmit('Time Expired! Examination automatically submitted.', {
+            violationCount: srvViolationCount,
+            cheatingFlagged: srvViolationCount >= 3,
+            blurTimestamps: blurTimestampsRef.current,
+          });
+        } else {
+          setIsTimerRunning(true);
+        }
       } catch (err: any) {
         console.error('Failed to load exam:', err);
+        setIsTimerRunning(false);
         setErrorMessage(err.message || 'Network connection failed while opening exam.');
       } finally {
         setLoading(false);
@@ -209,37 +264,85 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
 
   // Anti-Cheating Event Listeners (Window Blur & Visibility Change)
   useEffect(() => {
-    if (loading || isSubmitting || submissionResult) return;
+    if (loading || isSubmitting || submissionResult || !exam) return;
 
-    const handleFocusLoss = () => {
+    const handleFocusLoss = async () => {
       if (hasAutoSubmittedRef.current) return;
 
-      const nowIso = new Date().toISOString();
-      const nextCount = violationCount + 1;
-      setViolationCount(nextCount);
-      setBlurTimestamps((prev) => [...prev, nowIso]);
+      const nowMs = Date.now();
+      // Coalesce simultaneous blur + visibilitychange for the same focus switch
+      if (nowMs - lastFocusStrikeAtRef.current < 400) return;
+      lastFocusStrikeAtRef.current = nowMs;
 
-      if (nextCount === 1) {
+      const nowIso = new Date(nowMs).toISOString();
+      const optimisticCount = violationCountRef.current + 1;
+      violationCountRef.current = optimisticCount;
+      setViolationCount(optimisticCount);
+
+      const nextTimestamps = [...blurTimestampsRef.current, nowIso];
+      blurTimestampsRef.current = nextTimestamps;
+      setBlurTimestamps(nextTimestamps);
+
+      const eventId = `evt_${examId}_${attemptIdRef.current || studentId}_${optimisticCount}_${nowMs}`;
+      const reasonText =
+        optimisticCount >= 3
+          ? 'Academic Malpractice: 3 window blur violations detected. Exam auto-submitted.'
+          : `Window blur / visibility loss (#${optimisticCount})`;
+
+      let effectiveCount = optimisticCount;
+      try {
+        const chRes = await apiClient.post(
+          '/api/student/cheating-event',
+          {
+            examId,
+            violationCount: optimisticCount,
+            reason: reasonText,
+            eventId,
+          },
+          { idempotencyKey: eventId }
+        );
+        if (chRes.ok && typeof chRes.data?.violationCount === 'number') {
+          effectiveCount = Math.max(optimisticCount, chRes.data.violationCount);
+          violationCountRef.current = effectiveCount;
+          setViolationCount(effectiveCount);
+        } else if (!chRes.ok && (chRes.data?.locked || chRes.data?.expired)) {
+          setIsTimerRunning(false);
+          setExam(null);
+          setErrorMessage(chRes.data?.error || 'Examination attempt is locked.');
+          return;
+        }
+      } catch (err) {
+        console.warn('[Proctoring] Failed to record server cheating event:', err);
+      }
+
+      if (effectiveCount === 1) {
         setWarningLevel(1);
         setWarningModalOpen(true);
-      } else if (nextCount === 2) {
+      } else if (effectiveCount === 2) {
         setWarningLevel(2);
         setWarningModalOpen(true);
-      } else if (nextCount >= 3) {
+      } else if (effectiveCount >= 3) {
         setWarningLevel(3);
         setWarningModalOpen(true);
-        handleForceAutoSubmit('Academic Malpractice: 3 window blur violations detected. Exam auto-submitted.');
+        await handleForceAutoSubmit(
+          'Academic Malpractice: 3 window blur violations detected. Exam auto-submitted.',
+          {
+            violationCount: effectiveCount,
+            cheatingFlagged: true,
+            blurTimestamps: nextTimestamps,
+          }
+        );
       }
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        handleFocusLoss();
+        void handleFocusLoss();
       }
     };
 
     const handleWindowBlur = () => {
-      handleFocusLoss();
+      void handleFocusLoss();
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -249,7 +352,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleWindowBlur);
     };
-  }, [violationCount, loading, isSubmitting, submissionResult]);
+  }, [exam, examId, studentId, loading, isSubmitting, submissionResult]);
 
   // Modal accessibility: Escape key listener
   useEffect(() => {
@@ -276,18 +379,25 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
   };
 
   // Safe Submit Logic with Idempotency Key
-  const handleForceAutoSubmit = async (reason?: string) => {
+  const handleForceAutoSubmit = async (
+    reason?: string,
+    overrideCheating?: { violationCount: number; cheatingFlagged: boolean; blurTimestamps: string[] }
+  ) => {
     if (hasAutoSubmittedRef.current) return;
     hasAutoSubmittedRef.current = true;
     setIsTimerRunning(false);
     setIsSubmitting(true);
 
     try {
+      const effectiveViolations = overrideCheating?.violationCount ?? violationCountRef.current;
+      const effectiveFlagged = overrideCheating?.cheatingFlagged ?? effectiveViolations >= 3;
+      const effectiveTimestamps = overrideCheating?.blurTimestamps ?? blurTimestampsRef.current;
+
       const cheatingLog = {
-        violationCount: violationCount >= 3 ? violationCount : violationCount,
-        cheatingFlagged: violationCount >= 3,
-        blurTimestamps,
-        reason: reason || (violationCount >= 3 ? 'Exceeded allowed focus blur strikes' : 'Standard submission'),
+        violationCount: effectiveViolations,
+        cheatingFlagged: effectiveFlagged,
+        blurTimestamps: effectiveTimestamps,
+        reason: reason || (effectiveViolations >= 3 ? 'Exceeded allowed focus blur strikes' : 'Standard submission'),
       };
 
       const key = typeof idempotencyKeyRef.current === 'function' ? (idempotencyKeyRef.current as any)() : idempotencyKeyRef.current;
@@ -297,6 +407,16 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         { answers: answersRef.current, cheatingLog },
         { idempotencyKey: key }
       );
+
+      if (!res.ok) {
+        const errData = res.data || {};
+        if (errData.locked || errData.expired || res.status === 403 || res.status === 409) {
+          setExam(null);
+          setErrorMessage(errData.error || 'Examination attempt is expired or already closed.');
+          return;
+        }
+        throw new Error(errData.error || 'Submission could not be recorded. Please retry.');
+      }
 
       const data = res.data;
       setSubmissionResult(data.result);
@@ -309,7 +429,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
         // Ignore
       }
 
-      if (data.result.passed && !data.result.cheatingFlagged) {
+      if (data.result?.passed && !data.result?.cheatingFlagged) {
         confetti({
           particleCount: 120,
           spread: 70,
@@ -331,19 +451,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
     handleForceAutoSubmit('Completed and submitted voluntarily.');
   };
 
-  // Select Option Helper with immediate local & debounced server autosave
-  const handleSelectOption = (questionId: string, optId: string, type: string) => {
-    let updatedAnswers: Record<string, any>;
-    if (type === 'multi') {
-      const currentList: string[] = Array.isArray(answers[questionId]) ? answers[questionId] : [];
-      const updated = currentList.includes(optId)
-        ? currentList.filter((id) => id !== optId)
-        : [...currentList, optId];
-      updatedAnswers = { ...answers, [questionId]: updated };
-    } else {
-      updatedAnswers = { ...answers, [questionId]: optId };
-    }
-
+  const persistAnswerSnapshot = (updatedAnswers: Record<string, any>) => {
     setAnswers(updatedAnswers);
     answersRef.current = updatedAnswers;
 
@@ -355,9 +463,32 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
       // Ignore
     }
 
-    // 2. Debounced push to server endpoint
+    // 2. Push to server endpoint
     syncAnswersToServer(updatedAnswers);
   };
+
+  // Select Option Helper with immediate local & server autosave
+  const handleSelectOption = (questionId: string, optId: string, type: string) => {
+    let updatedAnswers: Record<string, any>;
+    if (isMultiSelectType(type)) {
+      const currentList: string[] = Array.isArray(answers[questionId]) ? answers[questionId] : [];
+      const updated = currentList.includes(optId)
+        ? currentList.filter((id) => id !== optId)
+        : [...currentList, optId];
+      updatedAnswers = { ...answers, [questionId]: updated };
+    } else {
+      updatedAnswers = { ...answers, [questionId]: optId };
+    }
+    persistAnswerSnapshot(updatedAnswers);
+  };
+
+  const handleTextAnswerChange = (questionId: string, value: string) => {
+    const updatedAnswers = { ...answers, [questionId]: value };
+    persistAnswerSnapshot(updatedAnswers);
+  };
+
+  const isQuestionAnswered = (val: any) =>
+    Array.isArray(val) ? val.length > 0 : val !== undefined && val !== null && String(val).trim() !== '';
 
   if (loading) {
     return (
@@ -410,7 +541,9 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
 
           <div>
             <div className="flex items-center justify-center gap-1.5 mb-2">
-              {submissionResult.passed ? (
+              {submissionResult.evaluationStatus === 'pending_manual' ? (
+                <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+              ) : submissionResult.passed ? (
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
               ) : (
                 <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" aria-hidden="true" />
@@ -418,12 +551,16 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
               <span className={`text-xs font-bold uppercase tracking-wider px-3 py-1 rounded-full ${
                 submissionResult.cheatingFlagged
                   ? 'bg-rose-500/20 text-rose-700 dark:text-rose-300 border border-rose-500/30'
+                  : submissionResult.evaluationStatus === 'pending_manual'
+                  ? 'bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-500/30'
                   : submissionResult.passed
                   ? 'bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30'
                   : 'bg-rose-500/20 text-rose-800 dark:text-rose-300 border border-rose-500/30'
               }`}>
                 {submissionResult.cheatingFlagged 
                   ? 'Malpractice Detected & Logged'
+                  : submissionResult.evaluationStatus === 'pending_manual'
+                  ? 'Pending Manual Evaluation'
                   : submissionResult.passed
                   ? 'Passed Examination'
                   : 'Needs Improvement'}
@@ -434,7 +571,9 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
               {exam?.title}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Examination successfully graded by Nexus Institutional Engine
+              {submissionResult.evaluationStatus === 'pending_manual'
+                ? 'Objective questions scored; subjective answers are awaiting teacher evaluation.'
+                : 'Examination successfully graded by Nexus Institutional Engine'}
             </p>
           </div>
 
@@ -448,14 +587,14 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
             </div>
             <div>
               <p className="text-[10px] uppercase font-bold text-slate-400">Percentage</p>
-              <p className={`text-xl font-bold font-mono ${submissionResult.passed ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                {submissionResult.percentage}%
+              <p className={`text-xl font-bold font-mono ${submissionResult.evaluationStatus === 'pending_manual' ? 'text-amber-600 dark:text-amber-400' : submissionResult.passed ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                {submissionResult.evaluationStatus === 'pending_manual' ? 'Pending' : `${submissionResult.percentage}%`}
               </p>
             </div>
             <div>
               <p className="text-[10px] uppercase font-bold text-slate-400">Points Awarded</p>
               <p className="text-xl font-bold font-mono text-amber-600 dark:text-amber-400">
-                +{submissionResult.bonusPointsAwarded || submissionResult.percentage}
+                {submissionResult.evaluationStatus === 'pending_manual' ? 'Pending' : `+${submissionResult.bonusPointsAwarded ?? submissionResult.percentage}`}
               </p>
             </div>
           </div>
@@ -476,7 +615,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
 
   const currentQ = questions[currentIndex];
   const totalQuestions = questions.length;
-  const answeredCount = Object.keys(answers).length;
+  const answeredCount = questions.filter((q) => isQuestionAnswered(answers[q.id])).length;
   const isTimeCritical = timeLeftSeconds < 300; // Under 5 minutes
 
   return (
@@ -650,55 +789,118 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
                 </div>
               )}
 
-              {/* Real Accessible Radio / Checkbox Options Selector */}
-              <fieldset className="space-y-3 pt-2">
-                <legend className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-                  {currentQ.type === 'multi' ? 'Select all applicable statements:' : 'Choose the correct answer:'}
-                </legend>
+              {/* Question Answer Input (Objective Options or Numerical / Short / Fill-Blank / Subjective) */}
+              {(() => {
+                const canonicalQType = normalizeQuestionType(currentQ.type, 'single');
+                const normalizedOpts = safeOptionsArray(currentQ.options);
+                const isMulti = isMultiSelectType(currentQ.type);
 
-                <div className="space-y-2.5" role={currentQ.type === 'multi' ? 'group' : 'radiogroup'}>
-                  {currentQ.options.map((opt, oIdx) => {
-                    const isSelected = currentQ.type === 'multi'
-                      ? Array.isArray(answers[currentQ.id]) && answers[currentQ.id].includes(opt.id)
-                      : answers[currentQ.id] === opt.id;
+                if (isObjectiveQuestionType(canonicalQType) && normalizedOpts.length > 0) {
+                  return (
+                    <fieldset className="space-y-3 pt-2">
+                      <legend className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                        {isMulti ? 'Select all applicable statements:' : 'Choose the correct answer:'}
+                      </legend>
 
-                    const inputId = `opt-${currentQ.id}-${opt.id}`;
+                      <div className="space-y-2.5" role={isMulti ? 'group' : 'radiogroup'}>
+                        {normalizedOpts.map((opt, oIdx) => {
+                          const isSelected = isMulti
+                            ? Array.isArray(answers[currentQ.id]) && answers[currentQ.id].includes(opt.id)
+                            : answers[currentQ.id] === opt.id;
 
-                    return (
-                      <label
-                        key={opt.id}
-                        htmlFor={inputId}
-                        className={`w-full text-left p-4 rounded-2xl border text-xs sm:text-sm font-medium transition-all flex items-center gap-3 cursor-pointer focus-within:ring-2 focus-within:ring-amber-500 ${
-                          isSelected
-                            ? 'bg-amber-500/20 border-amber-500/60 text-amber-950 dark:text-amber-200 shadow-md shadow-amber-500/10'
-                            : 'bg-slate-50 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
-                        }`}
-                      >
-                        <input
-                          id={inputId}
-                          type={currentQ.type === 'multi' ? 'checkbox' : 'radio'}
-                          name={`question-${currentQ.id}`}
-                          value={opt.id}
-                          checked={isSelected}
-                          onChange={() => handleSelectOption(currentQ.id, opt.id, currentQ.type)}
-                          className="w-4 h-4 text-amber-600 focus:ring-amber-500 rounded border-slate-300 cursor-pointer shrink-0"
-                          aria-label={`Option ${String.fromCharCode(65 + oIdx)}: ${opt.text}`}
-                        />
-                        <span className={`w-6 h-6 rounded-lg font-mono text-xs flex items-center justify-center font-bold border transition-colors shrink-0 ${
-                          isSelected
-                            ? 'bg-amber-500 text-slate-950 border-amber-400'
-                            : 'bg-slate-200 dark:bg-slate-900 text-slate-700 dark:text-slate-400 border-slate-300 dark:border-slate-700'
-                        }`} aria-hidden="true">
-                          {String.fromCharCode(65 + oIdx)}
-                        </span>
-                        <div className="flex-1 min-w-0">
-                          <MathRenderer content={opt.text} inline />
-                        </div>
+                          const inputId = `opt-${currentQ.id}-${opt.id}`;
+
+                          return (
+                            <label
+                              key={opt.id}
+                              htmlFor={inputId}
+                              className={`w-full text-left p-4 rounded-2xl border text-xs sm:text-sm font-medium transition-all flex items-center gap-3 cursor-pointer focus-within:ring-2 focus-within:ring-amber-500 ${
+                                isSelected
+                                  ? 'bg-amber-500/20 border-amber-500/60 text-amber-950 dark:text-amber-200 shadow-md shadow-amber-500/10'
+                                  : 'bg-slate-50 dark:bg-slate-950/60 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/60'
+                              }`}
+                            >
+                              <input
+                                id={inputId}
+                                type={isMulti ? 'checkbox' : 'radio'}
+                                name={`question-${currentQ.id}`}
+                                value={opt.id}
+                                checked={isSelected}
+                                onChange={() => handleSelectOption(currentQ.id, opt.id, currentQ.type)}
+                                className="w-4 h-4 text-amber-600 focus:ring-amber-500 rounded border-slate-300 cursor-pointer shrink-0"
+                                aria-label={`Option ${String.fromCharCode(65 + oIdx)}: ${opt.text}`}
+                              />
+                              <span className={`w-6 h-6 rounded-lg font-mono text-xs flex items-center justify-center font-bold border transition-colors shrink-0 ${
+                                isSelected
+                                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                                  : 'bg-slate-200 dark:bg-slate-900 text-slate-700 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+                              }`} aria-hidden="true">
+                                {String.fromCharCode(65 + oIdx)}
+                              </span>
+                              <div className="flex-1 min-w-0">
+                                <MathRenderer content={opt.text} inline />
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </fieldset>
+                  );
+                }
+
+                if (canonicalQType === 'numerical') {
+                  return (
+                    <div className="space-y-2 pt-2">
+                      <label htmlFor={`num-${currentQ.id}`} className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {QUESTION_TYPE_LABELS.numerical} Response:
                       </label>
-                    );
-                  })}
-                </div>
-              </fieldset>
+                      <input
+                        id={`num-${currentQ.id}`}
+                        type="number"
+                        step="any"
+                        placeholder="Enter exact numerical or decimal value..."
+                        value={answers[currentQ.id] ?? ''}
+                        onChange={(e) => handleTextAnswerChange(currentQ.id, e.target.value)}
+                        className="w-full sm:w-80 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 rounded-2xl px-4 py-3 text-sm font-mono text-slate-900 dark:text-slate-100 outline-none select-text"
+                      />
+                    </div>
+                  );
+                }
+
+                if (canonicalQType === 'subjective') {
+                  return (
+                    <div className="space-y-2 pt-2">
+                      <label htmlFor={`subj-${currentQ.id}`} className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {QUESTION_TYPE_LABELS.subjective} — Written Response:
+                      </label>
+                      <textarea
+                        id={`subj-${currentQ.id}`}
+                        rows={5}
+                        placeholder="Write your detailed answer here (graded manually by faculty)..."
+                        value={answers[currentQ.id] ?? ''}
+                        onChange={(e) => handleTextAnswerChange(currentQ.id, e.target.value)}
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 rounded-2xl p-4 text-sm text-slate-900 dark:text-slate-100 outline-none resize-y select-text"
+                      />
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="space-y-2 pt-2">
+                    <label htmlFor={`txt-${currentQ.id}`} className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      {canonicalQType === 'fill_blank' ? QUESTION_TYPE_LABELS.fill_blank : QUESTION_TYPE_LABELS.short} Response:
+                    </label>
+                    <input
+                      id={`txt-${currentQ.id}`}
+                      type="text"
+                      placeholder={canonicalQType === 'fill_blank' ? 'Type word or phrase for the blank...' : 'Enter concise short answer...'}
+                      value={answers[currentQ.id] ?? ''}
+                      onChange={(e) => handleTextAnswerChange(currentQ.id, e.target.value)}
+                      className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 focus:border-amber-500 rounded-2xl px-4 py-3 text-sm text-slate-900 dark:text-slate-100 outline-none select-text"
+                    />
+                  </div>
+                );
+              })()}
 
               {/* Navigation Arrows */}
               <div className="flex items-center justify-between pt-6 border-t border-slate-200 dark:border-slate-800 gap-3">
@@ -749,7 +951,7 @@ export const ExamTestingEngine: React.FC<ExamTestingEngineProps> = ({
 
             <div className="grid grid-cols-5 gap-2 max-h-[380px] overflow-y-auto pr-1" role="tablist" aria-label="Question Navigator">
               {questions.map((q, idx) => {
-                const isAnswered = answers[q.id] !== undefined;
+                const isAnswered = isQuestionAnswered(answers[q.id]);
                 const isCurrent = idx === currentIndex;
                 const isFlagged = !!flaggedQuestions[q.id];
 

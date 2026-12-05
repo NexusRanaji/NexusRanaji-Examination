@@ -311,7 +311,7 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         'Full Name': u.name,
         'Institutional Role': u.role.toUpperCase(),
         'Username': u.username,
-        'Assigned Password': u.password,
+        'Assigned Password': u.temporaryPassword || u.password || '',
         'Roll Number': u.rollNo || 'N/A',
         'Employee ID': u.employeeId || 'N/A',
         'Class': className,

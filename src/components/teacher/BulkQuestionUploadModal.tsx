@@ -18,6 +18,8 @@ import {
   ArrowRight
 } from 'lucide-react';
 import { SchoolClass, Division, Subject } from '../../types';
+import { toLocalDateTimeInputValue, localDateTimeInputToIso } from '../../lib/dateTime';
+import { CanonicalQuestionType, normalizeQuestionType } from '../../lib/questionTypes';
 
 interface BulkQuestionUploadModalProps {
   isOpen: boolean;
@@ -32,7 +34,7 @@ interface BulkQuestionUploadModalProps {
 interface ParsedQuestion {
   id?: string;
   text: string;
-  type: 'single' | 'multiple' | 'true_false' | 'integer';
+  type: CanonicalQuestionType;
   options: { id: string; text: string }[];
   correctAnswer: string | string[];
   explanation: string;
@@ -73,9 +75,9 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
   const [durationMinutes, setDurationMinutes] = useState(45);
   const [passingScore, setPassingScore] = useState(40);
   const [publishNow, setPublishNow] = useState(true);
-  const [startTime, setStartTime] = useState(new Date().toISOString().slice(0, 16));
+  const [startTime, setStartTime] = useState(toLocalDateTimeInputValue(new Date()));
   const [endTime, setEndTime] = useState(
-    new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString().slice(0, 16)
+    toLocalDateTimeInputValue(new Date(Date.now() + 2 * 60 * 60 * 1000))
   );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -221,15 +223,14 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
         }
 
         // 2. Normalize Question Type
-        let type: 'single' | 'multiple' | 'true_false' | 'integer' = 'single';
-        if (rawType.includes('multi')) type = 'multiple';
-        else if (rawType.includes('true') || rawType.includes('tf')) type = 'true_false';
-        else if (rawType.includes('int') || rawType.includes('num')) type = 'integer';
-        else if (rawType && !rawType.includes('single') && !rawType.includes('mcq')) {
+        const type: CanonicalQuestionType | null = rawType
+          ? normalizeQuestionType(rawType)
+          : 'single';
+        if (!type) {
           errorList.push({
             rowNumber: rowNum,
             originalData: row,
-            reason: `Invalid Question Type "${rawType}". Expected "single", "multiple", "true_false", or "integer".`,
+            reason: `Unsupported Question Type "${rawType}". Expected single, multi/multiple, true_false, short, numerical/integer, fill_blank, or subjective.`,
           });
           return;
         }
@@ -239,9 +240,7 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
         if (type === 'true_false') {
           options.push({ id: 'opt-a', text: optA || 'True' });
           options.push({ id: 'opt-b', text: optB || 'False' });
-        } else if (type === 'integer') {
-          // No specific options needed for integer type
-        } else {
+        } else if (type === 'single' || type === 'multi') {
           // single / multiple choice requires at least 2 options
           if (optA) options.push({ id: 'opt-a', text: optA });
           if (optB) options.push({ id: 'opt-b', text: optB });
@@ -259,7 +258,7 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
         }
 
         // 4. Correct Answer Validation
-        if (!rawAns) {
+        if (!rawAns && type !== 'subjective') {
           errorList.push({
             rowNumber: rowNum,
             originalData: row,
@@ -289,7 +288,7 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
               return;
             }
           }
-        } else if (type === 'multiple') {
+        } else if (type === 'multi') {
           const parts = rawAns.split(/[,;\s]+/).map((p) => p.trim().toUpperCase());
           const mapped: string[] = [];
           for (const p of parts) {
@@ -399,12 +398,12 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
           title: examTitle.trim() || `Auto Scheduled Exam (${new Date().toLocaleDateString()})`,
           subjectId: selectedSubjectId,
           classId: selectedClassId,
-          divisionId: selectedDivisionId,
+          divisionId: selectedDivisionId || 'all',
           durationMinutes: Number(durationMinutes) || 45,
-          passingScore: Number(passingScore) || 40,
+          passingScore: Number.isFinite(Number(passingScore)) ? Number(passingScore) : 40,
           publishNow,
-          startTime: new Date(startTime).toISOString(),
-          endTime: new Date(endTime).toISOString(),
+          startTime: localDateTimeInputToIso(startTime),
+          endTime: localDateTimeInputToIso(endTime),
         };
       }
 
@@ -661,7 +660,12 @@ export const BulkQuestionUploadModal: React.FC<BulkQuestionUploadModalProps> = (
                         <label className="font-semibold text-slate-700 dark:text-slate-300">Class &amp; Division</label>
                         <select
                           value={selectedClassId}
-                          onChange={(e) => setSelectedClassId(e.target.value)}
+                          onChange={(e) => {
+                            const nextCls = e.target.value;
+                            setSelectedClassId(nextCls);
+                            const validDiv = divisions.some((d) => d.id === selectedDivisionId && d.classId === nextCls);
+                            if (!validDiv) setSelectedDivisionId('all');
+                          }}
                           className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 rounded-xl px-3 py-2 text-slate-900 dark:text-slate-100 outline-none focus:border-emerald-500"
                         >
                           {classes.map((c) => (

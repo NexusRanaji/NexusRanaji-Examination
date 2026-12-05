@@ -21,7 +21,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2025!' }),
+      body: JSON.stringify({ identifier: 'admin', password: 'Admin@Nexus2026', expectedRole: 'superadmin' }),
     });
 
     assert.equal(res.status, 200);
@@ -36,7 +36,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'student.aarav', password: 'StudentPass#101' }),
+      body: JSON.stringify({ identifier: 'student.demo', password: 'Student@Nexus2026', expectedRole: 'student' }),
     });
 
     assert.equal(res.status, 200);
@@ -48,7 +48,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'teacher.sharma', password: 'NexusTeacher#2025' }),
+      body: JSON.stringify({ identifier: 'teacher.demo', password: 'Teacher@Nexus2026', expectedRole: 'teacher' }),
     });
 
     assert.equal(res.status, 200);
@@ -60,7 +60,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'parent.sharma', password: 'ParentPass#2025' }),
+      body: JSON.stringify({ identifier: 'parent.demo', password: 'Parent@Nexus2026', expectedRole: 'parent' }),
     });
 
     assert.equal(res.status, 200);
@@ -72,7 +72,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin', password: 'CompletelyWrongPassword123!' }),
+      body: JSON.stringify({ identifier: 'admin', password: 'CompletelyWrongPassword123!', expectedRole: 'superadmin' }),
     });
 
     assert.equal(res.status, 401);
@@ -83,28 +83,28 @@ describe('Authentication & Security Suite', () => {
     // Read state file before failed login
     const beforeRaw = fs.readFileSync(server.dbPath, 'utf-8');
     const beforeDb = JSON.parse(beforeRaw);
-    const targetUserBefore = beforeDb.users.find((u: any) => u.username === 'student.rohan');
-    assert.ok(targetUserBefore, 'student.rohan must exist');
+    const targetUserBefore = beforeDb.users.find((u: any) => u.username === 'student.demo');
+    assert.ok(targetUserBefore, 'student.demo must exist');
     const hashBefore = targetUserBefore.password;
 
     // Attempt failed login with arbitrary password
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'student.rohan', password: 'AttackerAttemptedPassword#999' }),
+      body: JSON.stringify({ identifier: 'student.demo', password: 'AttackerAttemptedPassword#999', expectedRole: 'student' }),
     });
     assert.equal(res.status, 401);
 
     // Read state file after failed login
     const afterRaw = fs.readFileSync(server.dbPath, 'utf-8');
     const afterDb = JSON.parse(afterRaw);
-    const targetUserAfter = afterDb.users.find((u: any) => u.username === 'student.rohan');
+    const targetUserAfter = afterDb.users.find((u: any) => u.username === 'student.demo');
 
     assert.equal(targetUserAfter.password, hashBefore, 'Password hash must remain exactly unchanged on failed login');
   });
 
   test('AUTH-6: Protected endpoint /api/auth/me returns current user with valid token', async () => {
-    const { token, user } = await server.login('admin', 'Admin@Nexus2025!');
+    const { token, user } = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     const res = await server.request('/api/auth/me', {
       headers: server.authHeaders(token),
     });
@@ -141,14 +141,14 @@ describe('Authentication & Security Suite', () => {
   });
 
   test('AUTH-10: Password change succeeds with valid credentials and minimum 8 chars', async () => {
-    const { token } = await server.login('student.aarav', 'StudentPass#101');
-    const newPass = 'AaravNewPassword2026!';
+    const { token } = await server.login('student.demo', 'Student@Nexus2026', 'student');
+    const newPass = 'DemoStudentNew2026!';
 
     const changeRes = await server.request('/api/auth/change-password', {
       method: 'POST',
       headers: server.authHeaders(token),
       body: JSON.stringify({
-        currentPassword: 'StudentPass#101',
+        currentPassword: 'Student@Nexus2026',
         newPassword: newPass,
       }),
     });
@@ -159,7 +159,7 @@ describe('Authentication & Security Suite', () => {
     const oldLogin = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'student.aarav', password: 'StudentPass#101' }),
+      body: JSON.stringify({ identifier: 'student.demo', password: 'Student@Nexus2026', expectedRole: 'student' }),
     });
     assert.equal(oldLogin.status, 401);
 
@@ -167,19 +167,19 @@ describe('Authentication & Security Suite', () => {
     const newLogin = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'student.aarav', password: newPass }),
+      body: JSON.stringify({ identifier: 'student.demo', password: newPass, expectedRole: 'student' }),
     });
     assert.equal(newLogin.status, 200);
   });
 
   test('AUTH-11: Password change rejected if new password is under 8 characters', async () => {
-    const { token } = await server.login('teacher.meera', 'NexusTeacher#2025');
+    const { token } = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
 
     const changeRes = await server.request('/api/auth/change-password', {
       method: 'POST',
       headers: server.authHeaders(token),
       body: JSON.stringify({
-        currentPassword: 'NexusTeacher#2025',
+        currentPassword: 'Teacher@Nexus2026',
         newPassword: 'short',
       }),
     });
@@ -191,7 +191,7 @@ describe('Authentication & Security Suite', () => {
     const res1 = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'matlavaishnavi123@', password: 'AnyPassword123!' }),
+      body: JSON.stringify({ identifier: 'matlavaishnavi123@', password: 'AnyPassword123!', expectedRole: 'student' }),
     });
     assert.equal(res1.status, 400);
     assert.match(res1.body.error, /invalid email format/i);
@@ -200,7 +200,7 @@ describe('Authentication & Security Suite', () => {
     const res2 = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: 'not-an-email', password: 'AnyPassword123!' }),
+      body: JSON.stringify({ email: 'not-an-email', password: 'AnyPassword123!', expectedRole: 'student' }),
     });
     assert.equal(res2.status, 400);
     assert.match(res2.body.error, /invalid email format/i);
@@ -211,7 +211,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'matlavaishnavi123', password: 'StudentPass#101' }),
+      body: JSON.stringify({ identifier: 'matlavaishnavi123', password: 'Student@Nexus2026', expectedRole: 'student' }),
     });
     assert.equal(res.status, 401);
     assert.match(res.body.error, /invalid institutional credentials/i);
@@ -222,7 +222,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'admin@nexusrana.edu', password: 'Admin@Nexus2025!' }),
+      body: JSON.stringify({ identifier: 'admin@nexusrana.edu', password: 'Admin@Nexus2026', expectedRole: 'superadmin' }),
     });
     assert.equal(res.status, 200);
     assert.ok(res.body.token);
@@ -233,7 +233,7 @@ describe('Authentication & Security Suite', () => {
     const res = await server.request('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: 'student.rohan', password: 'StudentPass#101' }),
+      body: JSON.stringify({ identifier: 'teacher.demo', password: 'Teacher@Nexus2026', expectedRole: 'teacher' }),
     });
     assert.equal(res.status, 200);
     assert.ok(res.body.token);

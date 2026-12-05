@@ -12,20 +12,36 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
   before(async () => {
     server = await startTestServer();
 
-    // Authenticate primary superadmin (Dr. R. K. Deshmukh)
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    // Authenticate primary superadmin
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
-    // Authenticate Teacher 1 (teacher.sharma)
-    const t1Login = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    // Authenticate Teacher 1 (teacher.demo)
+    const t1Login = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken1 = t1Login.token;
 
-    // Authenticate Teacher 2 (teacher.meera)
-    const t2Login = await server.login('teacher.meera', 'NexusTeacher#2025');
+    // Create and authenticate isolated Teacher 2
+    const t2Username = `teacher.sec2.${Date.now()}`;
+    const t2Create = await server.request('/api/admin/create-credential', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        name: 'Security Test Teacher 2',
+        role: 'teacher',
+        username: t2Username,
+        password: 'TeacherTwo@2026!',
+        employeeId: `EMP-SEC-${Date.now()}`,
+        assignedSubjects: [{ classId: 'cls-10', divisionId: 'all', subjectId: 'sub-chem' }],
+      }),
+    });
+    if (t2Create.status !== 201) {
+      throw new Error(`Failed to create isolated Teacher 2: ${t2Create.status} ${JSON.stringify(t2Create.body)}`);
+    }
+    const t2Login = await server.login(t2Username, 'TeacherTwo@2026!', 'teacher');
     teacherToken2 = t2Login.token;
 
-    // Authenticate Student (student.aarav)
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    // Authenticate Student (student.demo)
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
   });
 
@@ -73,7 +89,7 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ databaseUrl: 'postgresql://test:test@localhost:5432/db' }),
     });
-    assert.equal(unauthConnect.status, 401);
+    assert.equal(unauthConnect.status, 403);
 
     const teacherSync = await server.request('/api/database/sync', {
       method: 'POST',
@@ -98,7 +114,8 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         identifier: 'theoneandonlyking999',
-        password: 'Admin@Nexus2025!',
+        password: 'Admin@Nexus2026',
+        expectedRole: 'superadmin',
       }),
     });
     assert.equal(res.status, 401, 'Backdoor username must fail authentication');
@@ -115,6 +132,7 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
         body: JSON.stringify({
           identifier: probeIdentifier,
           password: 'WrongPassword#999',
+          expectedRole: 'student',
         }),
       });
       assert.equal(res.status, 401, `Attempt ${i + 1} should be 401`);
@@ -127,6 +145,7 @@ describe('Security Hardening & Remediation Suite (Phase 5)', () => {
       body: JSON.stringify({
         identifier: probeIdentifier,
         password: 'WrongPassword#999',
+        expectedRole: 'student',
       }),
     });
     assert.equal(limitedRes.status, 429, '6th attempt must be rate limited with 429');

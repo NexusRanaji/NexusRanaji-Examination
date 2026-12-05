@@ -10,13 +10,13 @@ describe('Admin Credentials & Roster Suite', () => {
 
   before(async () => {
     server = await startTestServer();
-    const adminLogin = await server.login('admin', 'Admin@Nexus2025!');
+    const adminLogin = await server.login('admin', 'Admin@Nexus2026', 'superadmin');
     adminToken = adminLogin.token;
 
-    const teacherLogin = await server.login('teacher.sharma', 'NexusTeacher#2025');
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
     teacherToken = teacherLogin.token;
 
-    const studentLogin = await server.login('student.aarav', 'StudentPass#101');
+    const studentLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
     studentToken = studentLogin.token;
   });
 
@@ -107,7 +107,7 @@ describe('Admin Credentials & Roster Suite', () => {
       body: JSON.stringify(duplicateUser),
     });
 
-    assert.equal(res.status, 400);
+    assert.equal(res.status, 409);
   });
 
   test('CRED-7: Superadmin can update an existing credential', async () => {
@@ -115,8 +115,8 @@ describe('Admin Credentials & Roster Suite', () => {
     const listRes = await server.request('/api/admin/credentials', {
       headers: server.authHeaders(adminToken),
     });
-    const target = listRes.body.users.find((u: any) => u.username === 'student.rohan');
-    assert.ok(target, 'student.rohan must exist');
+    const target = listRes.body.users.find((u: any) => u.username === 'student.demo');
+    assert.ok(target, 'student.demo must exist');
 
     const updateRes = await server.request(`/api/auth/users/${target.id}`, {
       method: 'PUT',

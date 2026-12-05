@@ -16,3 +16,5 @@ data/supabase_config.json
 staging/
 scratch/
 uploads/
+backups/
+*.dump
