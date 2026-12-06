@@ -47,5 +47,13 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
     assert.equal(health.livezStatus, 200);
     assert.equal(health.readyzStatus, 200);
     assert.equal(health.opsMetricsStatus, 200);
+
+    const opsRes = await server.request('/api/admin/ops/metrics', {
+      headers: server.authHeaders(adminToken),
+    });
+    assert.equal(opsRes.status, 200);
+    assert.ok(opsRes.body.submissions && typeof opsRes.body.submissions.attempted === 'number');
+    assert.ok(opsRes.body.uploadStorage && typeof opsRes.body.uploadStorage.fileCount === 'number');
+    assert.ok(opsRes.body.backupStatus && typeof opsRes.body.backupStatus.status === 'string');
   });
 });

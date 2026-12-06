@@ -28,6 +28,7 @@ import {
 import { RuntimeStorageManager, resolveStorageConfig, sendPgRouteError } from './server/storage/index.ts';
 import { AppDatabaseError } from './server/postgres/index.ts';
 import { opsLogger, sanitizeLogText } from './server/ops/logger.ts';
+import { comparePasswordAsync, hashPasswordAsync } from './server/ops/bcrypt-worker.ts';
 import { opsMetrics } from './server/ops/metrics.ts';
 
 declare global {
@@ -1054,6 +1055,9 @@ app.use((req, res, next) => {
     const durationMs = Date.now() - startTime;
     if (req.path.startsWith('/api')) {
       opsMetrics.recordRequest(res.statusCode, durationMs);
+      if (req.method === 'POST' && /^\/api\/exams\/[^/]+\/submit$/.test(req.path)) {
+        opsMetrics.recordSubmission(res.statusCode);
+      }
     }
     // Log API requests or any error responses as structured JSON (never passwords, bodies, or tokens)
     if (req.path.startsWith('/api') || res.statusCode >= 400) {
@@ -3701,16 +3705,19 @@ function clearLoginRateLimit(key: string) {
 }
 
 // Hardened Login Handler
-function checkUserPassword(u: any, plainPassword: string): boolean {
+async function checkUserPassword(u: any, plainPassword: string): Promise<boolean> {
   if (!u || !plainPassword || typeof plainPassword !== 'string') return false;
 
   const trimmed = plainPassword.trim();
 
-  // 1. Standard bcrypt hash comparison
+  // 1. Standard bcrypt hash comparison (non-blocking)
   if (u.password && typeof u.password === 'string') {
     if (u.password.startsWith('$2a$') || u.password.startsWith('$2b$') || u.password.startsWith('$2y$')) {
       try {
-        if (bcrypt.compareSync(plainPassword, u.password) || bcrypt.compareSync(trimmed, u.password)) {
+        if (await comparePasswordAsync(plainPassword, u.password)) {
+          return true;
+        }
+        if (trimmed !== plainPassword && (await comparePasswordAsync(trimmed, u.password))) {
           return true;
         }
       } catch {
@@ -3722,7 +3729,7 @@ function checkUserPassword(u: any, plainPassword: string): boolean {
 
   // 2. Direct plaintext match (legacy) — upgrade to bcrypt hash immediately
   if (u.password && (u.password === plainPassword || u.password === trimmed)) {
-    u.password = bcrypt.hashSync(trimmed, 12);
+    u.password = await bcrypt.hash(trimmed, 12);
     delete u.rawPassword;
     saveStateToDisk();
     return true;
@@ -3809,7 +3816,7 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
         });
         return res.status(429).json({ error: 'Too many failed login attempts. Please try again after 15 minutes.' });
       }
-      const passwordOk = creds ? bcrypt.compareSync(password, creds.passwordHash) : false;
+      const passwordOk = creds ? await comparePasswordAsync(password, creds.passwordHash) : false;
       if (!creds || !passwordOk) {
         recordFailedLoginAttempt(rateLimitKey);
         if (canonicalUserRateKey) recordFailedLoginAttempt(canonicalUserRateKey);
@@ -3919,7 +3926,13 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
   }
 
   // Verify password ONCE per candidate within the requested portal only
-  const matchedUser = candidateUsers.find((c) => checkUserPassword(c, password));
+  let matchedUser: any = undefined;
+  for (const c of candidateUsers) {
+    if (await checkUserPassword(c, password)) {
+      matchedUser = c;
+      break;
+    }
+  }
 
   if (!matchedUser) {
     recordFailedLoginAttempt(rateLimitKey);
@@ -4011,10 +4024,10 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
     try {
       const { userAuth } = runtimeStorage.getRepositories();
       const creds = await userAuth.findAuthCredentialsByIdentifier(req.user.username, req.user.role);
-      if (!creds || !effectiveCurrent || !bcrypt.compareSync(effectiveCurrent, creds.passwordHash)) {
+      if (!creds || !effectiveCurrent || !(await comparePasswordAsync(effectiveCurrent, creds.passwordHash))) {
         return res.status(401).json({ error: 'Current password is incorrect.' });
       }
-      const newHash = bcrypt.hashSync(newPassword, 12);
+      const newHash = await hashPasswordAsync(newPassword, 12);
       await userAuth.updatePasswordHash(req.user.id, newHash, false);
       const updated = await userAuth.findById(req.user.id);
       return res.json({ success: true, message: 'Password updated successfully.', user: updated });
@@ -4022,10 +4035,10 @@ app.post('/api/auth/change-password', requireAuth, async (req, res) => {
       return sendPgRouteError(res, err);
     }
   }
-  if (!effectiveCurrent || !checkUserPassword(req.user, effectiveCurrent)) {
+  if (!effectiveCurrent || !(await checkUserPassword(req.user, effectiveCurrent))) {
     return res.status(401).json({ error: 'Current password is incorrect.' });
   }
-  const newHash = bcrypt.hashSync(newPassword, 12);
+  const newHash = await bcrypt.hash(newPassword, 12);
   const now = new Date().toISOString();
   req.user.password = newHash;
   delete req.user.rawPassword;
@@ -4731,7 +4744,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
         }
         const hasCustomPass = rawCustomPassword.length >= 8;
         const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
-        const passwordHash = await bcrypt.hash(rawPass, 12);
+        const passwordHash = await hashPasswordAsync(rawPass, 12);
         const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
         seenBatchUsernames.add(lowerUsername);
@@ -5033,7 +5046,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
     const newId = generateUniqueUserId(prefix, batchUsers);
     const hasCustomPass = rawCustomPassword.length >= 8;
     const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
-    const defaultPassword = await bcrypt.hash(rawPass, 12);
+    const defaultPassword = await hashPasswordAsync(rawPass, 12);
 
     const newUser: any = {
       id: newId,
@@ -12305,13 +12318,61 @@ app.post('/api/database/run-migrations', requireAuth, requireRole('superadmin'),
 app.get('/api/admin/ops/metrics', requireAuth, requireRole('superadmin'), async (_req, res) => {
   try {
     const storageHealth = await runtimeStorage.healthCheck();
-    const snapshot = opsMetrics.getSnapshot({
-      mode: storageHealth.mode,
-      initialized: runtimeStorage.isInitialized(),
-      healthy: storageHealth.ok,
-      latencyMs: storageHealth.latencyMs,
-      pool: runtimeStorage.getPoolStats(),
-    });
+    let fileCount = 0;
+    let totalBytes = 0;
+    try {
+      if (fs.existsSync(UPLOAD_DIR)) {
+        for (const entry of fs.readdirSync(UPLOAD_DIR)) {
+          const full = path.join(UPLOAD_DIR, entry);
+          const st = fs.statSync(full);
+          if (st.isFile()) {
+            fileCount += 1;
+            totalBytes += st.size;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: omit partial count if directory unreadable
+    }
+    let backupStatus: {
+      configured: boolean;
+      lastBackupAt: string | null;
+      status: string;
+      sizeBytes?: number | null;
+      sha256Prefix?: string | null;
+    } = {
+      configured: false,
+      lastBackupAt: null,
+      status: 'not_recorded',
+    };
+    try {
+      const statusFile = path.resolve(process.cwd(), 'backups', 'last-backup-status.json');
+      if (fs.existsSync(statusFile)) {
+        const parsed = JSON.parse(fs.readFileSync(statusFile, 'utf-8'));
+        backupStatus = {
+          configured: true,
+          lastBackupAt: parsed.lastBackupAt ?? parsed.createdAt ?? null,
+          status: String(parsed.status || (parsed.ok ? 'ok' : 'failed')),
+          sizeBytes: typeof parsed.sizeBytes === 'number' ? parsed.sizeBytes : null,
+          sha256Prefix: typeof parsed.sha256 === 'string' ? parsed.sha256.slice(0, 12) : null,
+        };
+      }
+    } catch {
+      backupStatus = { configured: false, lastBackupAt: null, status: 'unreadable' };
+    }
+    const snapshot = opsMetrics.getSnapshot(
+      {
+        mode: storageHealth.mode,
+        initialized: runtimeStorage.isInitialized(),
+        healthy: storageHealth.ok,
+        latencyMs: storageHealth.latencyMs,
+        pool: runtimeStorage.getPoolStats(),
+      },
+      {
+        uploadStorage: { fileCount, totalBytes },
+        backupStatus,
+      }
+    );
     res.json(snapshot);
   } catch {
     res.status(500).json({ error: 'Failed to collect operational metrics' });

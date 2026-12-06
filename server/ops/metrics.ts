@@ -30,6 +30,22 @@ export interface OpsMetricsSnapshot {
     latencyMs: number;
     pool: PoolStatsSnapshot | null;
   };
+  submissions: {
+    attempted: number;
+    succeeded: number;
+    failed: number;
+  };
+  uploadStorage?: {
+    fileCount: number;
+    totalBytes: number;
+  };
+  backupStatus?: {
+    configured: boolean;
+    lastBackupAt: string | null;
+    status: string;
+    sizeBytes?: number | null;
+    sha256Prefix?: string | null;
+  };
 }
 
 class OpsMetricsCollector {
@@ -44,6 +60,9 @@ class OpsMetricsCollector {
   private forbidden403 = 0;
   private rateLimited429 = 0;
   private adminActions = 0;
+  private submissionsAttempted = 0;
+  private submissionsSucceeded = 0;
+  private submissionsFailed = 0;
 
   public recordRequest(statusCode: number, latencyMs: number): void {
     this.totalRequests += 1;
@@ -69,7 +88,22 @@ class OpsMetricsCollector {
     else if (kind === 'admin_action') this.adminActions += 1;
   }
 
-  public getSnapshot(storage: OpsMetricsSnapshot['storage']): OpsMetricsSnapshot {
+  public recordSubmission(statusCode: number): void {
+    this.submissionsAttempted += 1;
+    if (statusCode >= 200 && statusCode < 400) {
+      this.submissionsSucceeded += 1;
+    } else if (statusCode >= 500 || statusCode === 400 || statusCode === 403 || statusCode === 404 || statusCode === 409) {
+      this.submissionsFailed += 1;
+    }
+  }
+
+  public getSnapshot(
+    storage: OpsMetricsSnapshot['storage'],
+    extras?: {
+      uploadStorage?: OpsMetricsSnapshot['uploadStorage'];
+      backupStatus?: OpsMetricsSnapshot['backupStatus'];
+    }
+  ): OpsMetricsSnapshot {
     const avgLatencyMs =
       this.totalRequests > 0 ? Math.round((this.totalLatencyMs / this.totalRequests) * 100) / 100 : 0;
 
@@ -91,7 +125,14 @@ class OpsMetricsCollector {
         rateLimited429: this.rateLimited429,
         adminActions: this.adminActions,
       },
+      submissions: {
+        attempted: this.submissionsAttempted,
+        succeeded: this.submissionsSucceeded,
+        failed: this.submissionsFailed,
+      },
       storage,
+      ...(extras?.uploadStorage ? { uploadStorage: extras.uploadStorage } : {}),
+      ...(extras?.backupStatus ? { backupStatus: extras.backupStatus } : {}),
     };
   }
 }

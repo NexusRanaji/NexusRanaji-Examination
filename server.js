@@ -4,7 +4,7 @@ import cors from "cors";
 import path3 from "path";
 import fs3 from "fs";
 import crypto2 from "crypto";
-import bcrypt from "bcryptjs";
+import bcrypt2 from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { createServer as createViteServer, build as viteBuild } from "vite";
 import { GoogleGenAI } from "@google/genai";
@@ -1299,7 +1299,7 @@ function mapPostgresError(err) {
 }
 
 // server/postgres/transaction.ts
-async function withTransaction(pool2, fn, options = {}) {
+async function withTransaction(pool3, fn, options = {}) {
   const allowRetry = options.retryOnSerializationFailure === true;
   const maxRetries = allowRetry ? Math.min(3, Math.max(0, options.maxRetries ?? 2)) : 0;
   const beginSql = options.isolationLevel === "SERIALIZABLE" ? "BEGIN ISOLATION LEVEL SERIALIZABLE" : "BEGIN";
@@ -1308,7 +1308,7 @@ async function withTransaction(pool2, fn, options = {}) {
     let client = null;
     let commitAttempted = false;
     try {
-      client = await pool2.connect();
+      client = await pool3.connect();
       await client.query(beginSql);
       const result = await fn(client);
       commitAttempted = true;
@@ -1379,8 +1379,8 @@ function assertNonEmptyString(val, fieldName) {
   return s;
 }
 var PostgresAcademicStructureRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -1975,8 +1975,8 @@ function computeServerAttemptTiming(exam, attempt, nowMs) {
   };
 }
 var PostgresAttemptSubmissionRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -2849,8 +2849,8 @@ function sanitizeAuditPayload(payload) {
   return clone;
 }
 var PostgresAuditRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -3118,8 +3118,8 @@ function isNoticeVisibleToActor(actor, notice) {
   return false;
 }
 var PostgresSchoolNoticeRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -3311,8 +3311,8 @@ function mapMaterialRow(row) {
   };
 }
 var PostgresStudyMaterialRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -3556,8 +3556,8 @@ function mapTicketRow(row) {
   };
 }
 var PostgresSupportTicketRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -3859,10 +3859,10 @@ var PostgresSupportTicketRepository = class {
 
 // server/postgres/communication.repository.ts
 var PostgresCommunicationRepository = class {
-  constructor(pool2) {
-    this.notices = new PostgresSchoolNoticeRepository(pool2);
-    this.studyMaterials = new PostgresStudyMaterialRepository(pool2);
-    this.supportTickets = new PostgresSupportTicketRepository(pool2);
+  constructor(pool3) {
+    this.notices = new PostgresSchoolNoticeRepository(pool3);
+    this.studyMaterials = new PostgresStudyMaterialRepository(pool3);
+    this.supportTickets = new PostgresSupportTicketRepository(pool3);
   }
   async listNotices(audience, tx) {
     const res = await this.notices.listNotices(audience, tx);
@@ -3986,8 +3986,8 @@ function mapExamRow(row, questions) {
   };
 }
 var PostgresExamRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -4625,8 +4625,8 @@ var MigrationTracker = class {
    * Executes pending migrations inside an advisory-locked transaction.
    * Refuses checksum mismatches and unsafe downgrades.
    */
-  async applyPendingMigrations(pool2, available) {
-    return withTransaction(pool2, async (client) => {
+  async applyPendingMigrations(pool3, available) {
+    return withTransaction(pool3, async (client) => {
       await client.query("SELECT pg_advisory_xact_lock($1)", [MIGRATION_LOCK_ID]);
       const applied = await this.getAppliedMigrations(client);
       const plan = planMigrations(available, applied);
@@ -4706,8 +4706,8 @@ function isNotificationVisibleToActor(actor, n) {
   return false;
 }
 var PostgresNotificationRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -5125,8 +5125,8 @@ function mapQuestionBankRow(row) {
   };
 }
 var PostgresQuestionBankRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -5552,8 +5552,8 @@ function isPrivateFile(meta) {
   return meta.isPrivate || meta.filename.startsWith("private_") || meta.filename.startsWith("private-");
 }
 var PostgresStorageMetadataRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -5767,8 +5767,8 @@ function normalizePagination10(pagination) {
   return { page, limit, offset: (page - 1) * limit };
 }
 var PostgresUserAuthRepository = class {
-  constructor(pool2) {
-    this.pool = pool2;
+  constructor(pool3) {
+    this.pool = pool3;
   }
   query(tx, sql, params) {
     return tx ? tx.query(sql, params) : this.pool.query(sql, params);
@@ -6378,23 +6378,23 @@ var PostgresAdapter = class _PostgresAdapter {
   /**
    * Convenience factory for isolated testing with a pre-created PoolLike (e.g. stateful mock).
    */
-  static fromPool(pool2) {
-    const manager = new PostgresPoolManager(() => pool2);
+  static fromPool(pool3) {
+    const manager = new PostgresPoolManager(() => pool3);
     return new _PostgresAdapter(manager);
   }
   get repositories() {
     if (!this.bundle) {
-      const pool2 = this.poolManager.getPool();
+      const pool3 = this.poolManager.getPool();
       this.bundle = {
-        academicStructure: new PostgresAcademicStructureRepository(pool2),
-        userAuth: new PostgresUserAuthRepository(pool2),
-        questionBank: new PostgresQuestionBankRepository(pool2),
-        exams: new PostgresExamRepository(pool2),
-        attemptsAndSubmissions: new PostgresAttemptSubmissionRepository(pool2),
-        notifications: new PostgresNotificationRepository(pool2),
-        communications: new PostgresCommunicationRepository(pool2),
-        storageMetadata: new PostgresStorageMetadataRepository(pool2),
-        audits: new PostgresAuditRepository(pool2)
+        academicStructure: new PostgresAcademicStructureRepository(pool3),
+        userAuth: new PostgresUserAuthRepository(pool3),
+        questionBank: new PostgresQuestionBankRepository(pool3),
+        exams: new PostgresExamRepository(pool3),
+        attemptsAndSubmissions: new PostgresAttemptSubmissionRepository(pool3),
+        notifications: new PostgresNotificationRepository(pool3),
+        communications: new PostgresCommunicationRepository(pool3),
+        storageMetadata: new PostgresStorageMetadataRepository(pool3),
+        audits: new PostgresAuditRepository(pool3)
       };
     }
     return this.bundle;
@@ -6580,6 +6580,84 @@ var opsLogger = {
   }
 };
 
+// server/ops/bcrypt-worker.ts
+import os from "node:os";
+import { Worker } from "node:worker_threads";
+import { createRequire } from "node:module";
+import bcrypt from "bcryptjs";
+var MAX_WORKERS = Math.max(1, Math.min(4, os.cpus().length || 2));
+var WORKER_CODE = `
+const { parentPort } = require('node:worker_threads');
+const bcrypt = require('bcryptjs');
+
+parentPort.on('message', async (msg) => {
+  const { id, op, a, b } = msg;
+  try {
+    const result = op === 'compare'
+      ? await bcrypt.compare(a, b)
+      : await bcrypt.hash(a, b);
+    parentPort.postMessage({ id, ok: true, result });
+  } catch (err) {
+    parentPort.postMessage({ id, ok: false, error: err && err.message ? err.message : 'bcrypt error' });
+  }
+});
+`;
+var BcryptWorkerPool = class {
+  constructor() {
+    this.workers = [];
+    this.nextWorkerIdx = 0;
+    this.nextTaskId = 1;
+    this.pending = /* @__PURE__ */ new Map();
+    this.disabled = false;
+  }
+  ensureWorkers() {
+    if (this.disabled) return false;
+    if (this.workers.length > 0) return true;
+    try {
+      const req = createRequire(import.meta.url);
+      req.resolve("bcryptjs");
+      for (let i = 0; i < MAX_WORKERS; i++) {
+        const w = new Worker(WORKER_CODE, { eval: true });
+        w.unref();
+        w.on("message", (msg) => {
+          const task = this.pending.get(msg.id);
+          if (!task) return;
+          this.pending.delete(msg.id);
+          if (msg.ok) task.resolve(msg.result);
+          else task.reject(new Error(msg.error || "bcrypt worker error"));
+        });
+        w.on("error", () => {
+          this.disabled = true;
+        });
+        this.workers.push(w);
+      }
+      return true;
+    } catch {
+      this.disabled = true;
+      return false;
+    }
+  }
+  run(op, a, b) {
+    if (!this.ensureWorkers() || this.workers.length === 0) {
+      return op === "compare" ? bcrypt.compare(a, String(b)) : bcrypt.hash(a, Number(b));
+    }
+    const id = this.nextTaskId++;
+    const worker = this.workers[this.nextWorkerIdx % this.workers.length];
+    this.nextWorkerIdx = (this.nextWorkerIdx + 1) % this.workers.length;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      worker.postMessage({ id, op, a, b });
+    });
+  }
+};
+var pool2 = new BcryptWorkerPool();
+function comparePasswordAsync(plain, hash) {
+  return pool2.run("compare", plain, hash);
+}
+function hashPasswordAsync(plain, rounds = 12) {
+  return pool2.run("hash", plain, rounds);
+}
+
 // server/ops/metrics.ts
 var OpsMetricsCollector = class {
   constructor() {
@@ -6594,6 +6672,9 @@ var OpsMetricsCollector = class {
     this.forbidden403 = 0;
     this.rateLimited429 = 0;
     this.adminActions = 0;
+    this.submissionsAttempted = 0;
+    this.submissionsSucceeded = 0;
+    this.submissionsFailed = 0;
   }
   recordRequest(statusCode, latencyMs) {
     this.totalRequests += 1;
@@ -6616,7 +6697,15 @@ var OpsMetricsCollector = class {
     else if (kind === "rate_limit_429") this.rateLimited429 += 1;
     else if (kind === "admin_action") this.adminActions += 1;
   }
-  getSnapshot(storage) {
+  recordSubmission(statusCode) {
+    this.submissionsAttempted += 1;
+    if (statusCode >= 200 && statusCode < 400) {
+      this.submissionsSucceeded += 1;
+    } else if (statusCode >= 500 || statusCode === 400 || statusCode === 403 || statusCode === 404 || statusCode === 409) {
+      this.submissionsFailed += 1;
+    }
+  }
+  getSnapshot(storage, extras) {
     const avgLatencyMs = this.totalRequests > 0 ? Math.round(this.totalLatencyMs / this.totalRequests * 100) / 100 : 0;
     return {
       note: "In-memory aggregate metrics; counters reset on process restart.",
@@ -6636,7 +6725,14 @@ var OpsMetricsCollector = class {
         rateLimited429: this.rateLimited429,
         adminActions: this.adminActions
       },
-      storage
+      submissions: {
+        attempted: this.submissionsAttempted,
+        succeeded: this.submissionsSucceeded,
+        failed: this.submissionsFailed
+      },
+      storage,
+      ...extras?.uploadStorage ? { uploadStorage: extras.uploadStorage } : {},
+      ...extras?.backupStatus ? { backupStatus: extras.backupStatus } : {}
     };
   }
 };
@@ -7488,6 +7584,9 @@ app.use((req, res, next) => {
     const durationMs = Date.now() - startTime;
     if (req.path.startsWith("/api")) {
       opsMetrics.recordRequest(res.statusCode, durationMs);
+      if (req.method === "POST" && /^\/api\/exams\/[^/]+\/submit$/.test(req.path)) {
+        opsMetrics.recordSubmission(res.statusCode);
+      }
     }
     if (req.path.startsWith("/api") || res.statusCode >= 400) {
       const payload = {
@@ -9018,12 +9117,12 @@ function ensureHashedPasswords() {
   }
   for (const u of users) {
     if (!u.password || typeof u.password !== "string" || u.password.trim().length === 0) {
-      u.password = bcrypt.hashSync(generateSecureTemporaryPassword(), 12);
+      u.password = bcrypt2.hashSync(generateSecureTemporaryPassword(), 12);
       u.mustChangePassword = true;
       modified = true;
     } else if (!u.password.startsWith("$2a$") && !u.password.startsWith("$2b$") && !u.password.startsWith("$2y$")) {
       const plain = u.password.trim();
-      u.password = bcrypt.hashSync(plain, 12);
+      u.password = bcrypt2.hashSync(plain, 12);
       u.mustChangePassword = true;
       modified = true;
     }
@@ -9825,13 +9924,16 @@ function recordFailedLoginAttempt(key) {
 function clearLoginRateLimit(key) {
   loginRateLimits.delete(key);
 }
-function checkUserPassword(u, plainPassword) {
+async function checkUserPassword(u, plainPassword) {
   if (!u || !plainPassword || typeof plainPassword !== "string") return false;
   const trimmed = plainPassword.trim();
   if (u.password && typeof u.password === "string") {
     if (u.password.startsWith("$2a$") || u.password.startsWith("$2b$") || u.password.startsWith("$2y$")) {
       try {
-        if (bcrypt.compareSync(plainPassword, u.password) || bcrypt.compareSync(trimmed, u.password)) {
+        if (await comparePasswordAsync(plainPassword, u.password)) {
+          return true;
+        }
+        if (trimmed !== plainPassword && await comparePasswordAsync(trimmed, u.password)) {
           return true;
         }
       } catch {
@@ -9840,7 +9942,7 @@ function checkUserPassword(u, plainPassword) {
     }
   }
   if (u.password && (u.password === plainPassword || u.password === trimmed)) {
-    u.password = bcrypt.hashSync(trimmed, 12);
+    u.password = await bcrypt2.hash(trimmed, 12);
     delete u.rawPassword;
     saveStateToDisk();
     return true;
@@ -9912,7 +10014,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
         });
         return res.status(429).json({ error: "Too many failed login attempts. Please try again after 15 minutes." });
       }
-      const passwordOk = creds ? bcrypt.compareSync(password, creds.passwordHash) : false;
+      const passwordOk = creds ? await comparePasswordAsync(password, creds.passwordHash) : false;
       if (!creds || !passwordOk) {
         recordFailedLoginAttempt(rateLimitKey);
         if (canonicalUserRateKey2) recordFailedLoginAttempt(canonicalUserRateKey2);
@@ -10006,7 +10108,13 @@ var handleLoginCore = async (req, res, forcedRole) => {
     });
     return res.status(429).json({ error: "Too many failed login attempts. Please try again after 15 minutes." });
   }
-  const matchedUser = candidateUsers.find((c) => checkUserPassword(c, password));
+  let matchedUser = void 0;
+  for (const c of candidateUsers) {
+    if (await checkUserPassword(c, password)) {
+      matchedUser = c;
+      break;
+    }
+  }
   if (!matchedUser) {
     recordFailedLoginAttempt(rateLimitKey);
     if (canonicalUserRateKey) {
@@ -10086,10 +10194,10 @@ app.post("/api/auth/change-password", requireAuth, async (req, res) => {
     try {
       const { userAuth } = runtimeStorage.getRepositories();
       const creds = await userAuth.findAuthCredentialsByIdentifier(req.user.username, req.user.role);
-      if (!creds || !effectiveCurrent || !bcrypt.compareSync(effectiveCurrent, creds.passwordHash)) {
+      if (!creds || !effectiveCurrent || !await comparePasswordAsync(effectiveCurrent, creds.passwordHash)) {
         return res.status(401).json({ error: "Current password is incorrect." });
       }
-      const newHash2 = bcrypt.hashSync(newPassword, 12);
+      const newHash2 = await hashPasswordAsync(newPassword, 12);
       await userAuth.updatePasswordHash(req.user.id, newHash2, false);
       const updated = await userAuth.findById(req.user.id);
       return res.json({ success: true, message: "Password updated successfully.", user: updated });
@@ -10097,10 +10205,10 @@ app.post("/api/auth/change-password", requireAuth, async (req, res) => {
       return sendPgRouteError(res, err);
     }
   }
-  if (!effectiveCurrent || !checkUserPassword(req.user, effectiveCurrent)) {
+  if (!effectiveCurrent || !await checkUserPassword(req.user, effectiveCurrent)) {
     return res.status(401).json({ error: "Current password is incorrect." });
   }
-  const newHash = bcrypt.hashSync(newPassword, 12);
+  const newHash = await bcrypt2.hash(newPassword, 12);
   const now2 = (/* @__PURE__ */ new Date()).toISOString();
   req.user.password = newHash;
   delete req.user.rawPassword;
@@ -10328,7 +10436,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
       const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
       const hasCustomPassword2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const rawPassword2 = hasCustomPassword2 ? String(password2).trim() : generateSecureTemporaryPassword();
-      const hashedPassword2 = bcrypt.hashSync(rawPassword2, 12);
+      const hashedPassword2 = bcrypt2.hashSync(rawPassword2, 12);
       const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
       const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
@@ -10370,7 +10478,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
                   username: parentUsername,
                   phone: pNorm,
                   role: "parent",
-                  passwordHash: bcrypt.hashSync(parentTempPassword2, 12),
+                  passwordHash: bcrypt2.hashSync(parentTempPassword2, 12),
                   mustChangePassword: true,
                   bonusPoints: 0,
                   createdAt: nowIso
@@ -10463,7 +10571,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
   }
   const hasCustomPassword = Boolean(password && typeof password === "string" && password.trim().length > 0);
   const rawPassword = hasCustomPassword ? String(password).trim() : generateSecureTemporaryPassword();
-  const hashedPassword = bcrypt.hashSync(rawPassword, 12);
+  const hashedPassword = bcrypt2.hashSync(rawPassword, 12);
   if (role === "student") {
     if (!classId || !divisionId || !rollNo) {
       return res.status(400).json({ error: "Class, Division, and Roll Number are compulsory for students." });
@@ -10521,7 +10629,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
       } else {
         const parentUsername = generateUniqueUsername("parent", pName);
         parentTempPassword = generateSecureTemporaryPassword();
-        const parentHashed = bcrypt.hashSync(parentTempPassword, 12);
+        const parentHashed = bcrypt2.hashSync(parentTempPassword, 12);
         const parentNewId = generateUniqueUserId("parent");
         createdParent = {
           id: parentNewId,
@@ -10711,7 +10819,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
         }
         const hasCustomPass = rawCustomPassword.length >= 8;
         const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
-        const passwordHash = await bcrypt.hash(rawPass, 12);
+        const passwordHash = await hashPasswordAsync(rawPass, 12);
         const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
         seenBatchUsernames.add(lowerUsername);
         if (cleanEmail) seenBatchEmails.add(cleanEmail.toLowerCase());
@@ -10978,7 +11086,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
     const newId = generateUniqueUserId(prefix, batchUsers);
     const hasCustomPass = rawCustomPassword.length >= 8;
     const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
-    const defaultPassword = await bcrypt.hash(rawPass, 12);
+    const defaultPassword = await hashPasswordAsync(rawPass, 12);
     const newUser = {
       id: newId,
       name: cleanName,
@@ -11239,7 +11347,7 @@ app.post(["/api/admin/credentials/:id/reset-password", "/api/auth/users/:id/rese
       } else {
         clearPwd2 = generateSecureTemporaryPassword();
       }
-      await repos.userAuth.updatePasswordHash(id2, bcrypt.hashSync(clearPwd2, 12), true);
+      await repos.userAuth.updatePasswordHash(id2, bcrypt2.hashSync(clearPwd2, 12), true);
       const updated = await repos.userAuth.findById(id2);
       return res.json({
         message: "User password reset successfully",
@@ -11266,7 +11374,7 @@ app.post(["/api/admin/credentials/:id/reset-password", "/api/auth/users/:id/rese
     clearPwd = generateSecureTemporaryPassword();
   }
   const target = users[index];
-  target.password = bcrypt.hashSync(clearPwd, 12);
+  target.password = bcrypt2.hashSync(clearPwd, 12);
   delete target.rawPassword;
   target.mustChangePassword = true;
   target.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -15290,7 +15398,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
                 phone: pNorm,
                 email: (parentEmail2 || "").trim() || `${pUsername}@parent.nexusrana.edu`,
                 role: "parent",
-                passwordHash: bcrypt.hashSync(parentTempPassword2, 12),
+                passwordHash: bcrypt2.hashSync(parentTempPassword2, 12),
                 mustChangePassword: true,
                 bonusPoints: 0,
                 createdAt: nowIso
@@ -15307,7 +15415,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
             email: studEmail2,
             phone: String(phone2).trim(),
             role: "student",
-            passwordHash: bcrypt.hashSync(studPassword2, 12),
+            passwordHash: bcrypt2.hashSync(studPassword2, 12),
             mustChangePassword: !hasCustomStudPass2,
             rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto2.randomInt(100, 999)}`,
             classId: classId2,
@@ -15425,7 +15533,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
           email: resolvedParentEmail,
           role: "parent",
           username: parentUsername,
-          password: bcrypt.hashSync(parentTempPassword, 12),
+          password: bcrypt2.hashSync(parentTempPassword, 12),
           mustChangePassword: true,
           childrenIds: [],
           createdAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -15444,7 +15552,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
       linkedParentUser.childrenIds.push(studentId);
     }
   }
-  const hashedStudentPassword = bcrypt.hashSync(studPassword, 12);
+  const hashedStudentPassword = bcrypt2.hashSync(studPassword, 12);
   const newStudent = {
     id: studentId,
     name: name.trim(),
@@ -15530,7 +15638,7 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
             phone: pNorm,
             email: parentEmail2,
             role: "parent",
-            passwordHash: bcrypt.hashSync(parentPassword2, 12),
+            passwordHash: bcrypt2.hashSync(parentPassword2, 12),
             mustChangePassword: !hasCustomPass,
             bonusPoints: 0,
             createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -15598,7 +15706,7 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
     return res.status(409).json({ error: `A user with email ${parentEmail} already exists.` });
   }
   const parentId = generateUniqueUserId("parent");
-  const hashedParentPassword = bcrypt.hashSync(parentPassword, 12);
+  const hashedParentPassword = bcrypt2.hashSync(parentPassword, 12);
   const newParentUser = {
     id: parentId,
     name: name.trim(),
@@ -15672,7 +15780,7 @@ app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmi
           tx
         );
         if (password2 && typeof password2 === "string" && password2.trim().length >= 8) {
-          await repos.userAuth.updatePasswordHash(id2, bcrypt.hashSync(password2.trim(), 12), false, tx);
+          await repos.userAuth.updatePasswordHash(id2, bcrypt2.hashSync(password2.trim(), 12), false, tx);
         }
         if (current2.role === "student" && parentId2 !== void 0) {
           const prevParents = await repos.userAuth.getLinkedParentIds(id2, tx);
@@ -15761,7 +15869,7 @@ app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmi
     };
     if (password && typeof password === "string" && password.trim().length > 0) {
       const cleanPwd = password.trim();
-      updated.password = bcrypt.hashSync(cleanPwd, 12);
+      updated.password = bcrypt2.hashSync(cleanPwd, 12);
       delete updated.rawPassword;
       updated.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
       updated.mustChangePassword = true;
@@ -15850,7 +15958,7 @@ app.put("/api/teacher/users/:id", requireAuth, requireRole("teacher", "superadmi
     };
     if (password && typeof password === "string" && password.trim().length > 0) {
       const cleanPwd = password.trim();
-      updated.password = bcrypt.hashSync(cleanPwd, 12);
+      updated.password = bcrypt2.hashSync(cleanPwd, 12);
       delete updated.rawPassword;
       updated.passwordChangedAt = (/* @__PURE__ */ new Date()).toISOString();
       updated.mustChangePassword = true;
@@ -17345,13 +17453,54 @@ app.post("/api/database/run-migrations", requireAuth, requireRole("superadmin"),
 app.get("/api/admin/ops/metrics", requireAuth, requireRole("superadmin"), async (_req, res) => {
   try {
     const storageHealth = await runtimeStorage.healthCheck();
-    const snapshot = opsMetrics.getSnapshot({
-      mode: storageHealth.mode,
-      initialized: runtimeStorage.isInitialized(),
-      healthy: storageHealth.ok,
-      latencyMs: storageHealth.latencyMs,
-      pool: runtimeStorage.getPoolStats()
-    });
+    let fileCount = 0;
+    let totalBytes = 0;
+    try {
+      if (fs3.existsSync(UPLOAD_DIR)) {
+        for (const entry of fs3.readdirSync(UPLOAD_DIR)) {
+          const full = path3.join(UPLOAD_DIR, entry);
+          const st = fs3.statSync(full);
+          if (st.isFile()) {
+            fileCount += 1;
+            totalBytes += st.size;
+          }
+        }
+      }
+    } catch {
+    }
+    let backupStatus = {
+      configured: false,
+      lastBackupAt: null,
+      status: "not_recorded"
+    };
+    try {
+      const statusFile = path3.resolve(process.cwd(), "backups", "last-backup-status.json");
+      if (fs3.existsSync(statusFile)) {
+        const parsed = JSON.parse(fs3.readFileSync(statusFile, "utf-8"));
+        backupStatus = {
+          configured: true,
+          lastBackupAt: parsed.lastBackupAt ?? parsed.createdAt ?? null,
+          status: String(parsed.status || (parsed.ok ? "ok" : "failed")),
+          sizeBytes: typeof parsed.sizeBytes === "number" ? parsed.sizeBytes : null,
+          sha256Prefix: typeof parsed.sha256 === "string" ? parsed.sha256.slice(0, 12) : null
+        };
+      }
+    } catch {
+      backupStatus = { configured: false, lastBackupAt: null, status: "unreadable" };
+    }
+    const snapshot = opsMetrics.getSnapshot(
+      {
+        mode: storageHealth.mode,
+        initialized: runtimeStorage.isInitialized(),
+        healthy: storageHealth.ok,
+        latencyMs: storageHealth.latencyMs,
+        pool: runtimeStorage.getPoolStats()
+      },
+      {
+        uploadStorage: { fileCount, totalBytes },
+        backupStatus
+      }
+    );
     res.json(snapshot);
   } catch {
     res.status(500).json({ error: "Failed to collect operational metrics" });

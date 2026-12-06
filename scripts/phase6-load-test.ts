@@ -19,9 +19,17 @@ export interface TierResult {
     attempted: number;
     confirmed: number;
     lost: number;
+    idempotentReplaysOk: number;
+    duplicateBlocked409: number;
   };
   readyzBefore: number | null;
   readyzAfter: number | null;
+  opsPoolAfter?: {
+    totalCount: number;
+    idleCount: number;
+    waitingCount: number;
+    max: number | null;
+  } | null;
 }
 
 export const PHASE6_TIERS = [100, 200, 500, 1000] as const;
@@ -77,8 +85,9 @@ export async function runSyntheticConcurrencyTier(options: {
   examId: string;
   users: LoadUserCredential[];
   answersPayload: Record<string, any>;
+  adminToken?: string;
 }): Promise<TierResult> {
-  const { baseUrl, tier, examId, users, answersPayload } = options;
+  const { baseUrl, tier, examId, users, answersPayload, adminToken } = options;
   if (users.length < tier) {
     throw new Error(`Tier ${tier} requires at least ${tier} synthetic users (received ${users.length}).`);
   }
@@ -92,6 +101,8 @@ export async function runSyntheticConcurrencyTier(options: {
   let networkErrorCount = 0;
   let submissionsAttempted = 0;
   let submissionsConfirmed = 0;
+  let idempotentReplaysOk = 0;
+  let duplicateBlocked409 = 0;
 
   const record = (res: { status: number; durationMs: number; networkError: boolean }) => {
     totalRequests++;
@@ -104,7 +115,7 @@ export async function runSyntheticConcurrencyTier(options: {
 
   const tierStart = performance.now();
   await Promise.all(
-    users.slice(0, tier).map(async (cred) => {
+    users.slice(0, tier).map(async (cred, idx) => {
       const loginRes = await timedFetch(`${baseUrl}/api/auth/student/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -133,23 +144,70 @@ export async function runSyntheticConcurrencyTier(options: {
       record(saveRes);
 
       submissionsAttempted++;
+      const idemKey = `p6-${tier}-${cred.username}-${crypto.randomUUID()}`;
       const submitRes = await timedFetch(`${baseUrl}/api/exams/${examId}/submit`, {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
           answers: answersPayload,
-          idempotencyKey: `p6-${tier}-${cred.username}-${crypto.randomUUID()}`,
+          idempotencyKey: idemKey,
         }),
       });
       record(submitRes);
       if (submitRes.status >= 200 && submitRes.status < 300) {
         submissionsConfirmed++;
       }
+
+      // Result retrieval
+      const reviewRes = await timedFetch(`${baseUrl}/api/exams/${examId}/review`, { headers: authHeaders });
+      record(reviewRes);
+
+      // Sample idempotency replay & duplicate-submission protection on first 10% of users per tier
+      if (idx % 10 === 0) {
+        const replayRes = await timedFetch(`${baseUrl}/api/exams/${examId}/submit`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ answers: answersPayload, idempotencyKey: idemKey }),
+        });
+        record(replayRes);
+        if (replayRes.status === 200) idempotentReplaysOk++;
+
+        const dupRes = await timedFetch(`${baseUrl}/api/exams/${examId}/submit`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            answers: answersPayload,
+            idempotencyKey: `p6-dup-${tier}-${cred.username}-${crypto.randomUUID()}`,
+          }),
+        });
+        // 409 is the expected rejection for duplicate submission (not an application failure)
+        latencies.push(dupRes.durationMs);
+        totalRequests++;
+        if (dupRes.status === 409) {
+          duplicateBlocked409++;
+          successCount++;
+        } else if (dupRes.networkError || dupRes.status === 0) {
+          networkErrorCount++;
+        } else if (dupRes.status >= 500) {
+          serverErrorCount++;
+        } else {
+          clientErrorCount++;
+        }
+      }
     })
   );
 
   const durationMs = Number((performance.now() - tierStart).toFixed(2));
   const readyzAfter = (await timedFetch(`${baseUrl}/readyz`)).status;
+  let opsPoolAfter: TierResult['opsPoolAfter'] = null;
+  if (adminToken) {
+    const opsRes = await timedFetch(`${baseUrl}/api/admin/ops/metrics`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    if (opsRes.status === 200) {
+      opsPoolAfter = opsRes.body?.storage?.pool ?? null;
+    }
+  }
   const failures = serverErrorCount + networkErrorCount;
 
   return {
@@ -166,9 +224,12 @@ export async function runSyntheticConcurrencyTier(options: {
       attempted: submissionsAttempted,
       confirmed: submissionsConfirmed,
       lost: submissionsAttempted - submissionsConfirmed,
+      idempotentReplaysOk,
+      duplicateBlocked409,
     },
     readyzBefore,
     readyzAfter,
+    opsPoolAfter,
   };
 }
 
