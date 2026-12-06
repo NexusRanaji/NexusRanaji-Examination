@@ -46,6 +46,15 @@ export interface OpsMetricsSnapshot {
     sizeBytes?: number | null;
     sha256Prefix?: string | null;
   };
+  processMemory: {
+    rssMb: number;
+    heapUsedMb: number;
+  };
+  alerts: Array<{
+    code: string;
+    severity: 'SEV-1' | 'SEV-2';
+    message: string;
+  }>;
 }
 
 class OpsMetricsCollector {
@@ -106,6 +115,51 @@ class OpsMetricsCollector {
   ): OpsMetricsSnapshot {
     const avgLatencyMs =
       this.totalRequests > 0 ? Math.round((this.totalLatencyMs / this.totalRequests) * 100) / 100 : 0;
+    const mem = process.memoryUsage();
+    const alerts: OpsMetricsSnapshot['alerts'] = [];
+
+    if (!storage.healthy) {
+      alerts.push({
+        code: 'STORAGE_UNHEALTHY',
+        severity: 'SEV-1',
+        message: `Storage health check failed in ${storage.mode} mode.`,
+      });
+    }
+    if (storage.pool && storage.pool.waitingCount > 0) {
+      alerts.push({
+        code: 'PG_POOL_SATURATION',
+        severity: 'SEV-2',
+        message: `PostgreSQL pool has ${storage.pool.waitingCount} waiting request(s).`,
+      });
+    }
+    if (this.status5xx > 0) {
+      alerts.push({
+        code: 'HTTP_5XX_ERRORS',
+        severity: 'SEV-2',
+        message: `Recorded ${this.status5xx} HTTP 5xx server error(s) since process start.`,
+      });
+    }
+    if (this.submissionsFailed > 0) {
+      alerts.push({
+        code: 'SUBMISSION_FAILURES_DETECTED',
+        severity: 'SEV-2',
+        message: `Recorded ${this.submissionsFailed} failed exam submission request(s) since process start.`,
+      });
+    }
+    if (this.rateLimited429 >= 5) {
+      alerts.push({
+        code: 'LOGIN_RATE_LIMIT_SPIKE',
+        severity: 'SEV-2',
+        message: `Recorded ${this.rateLimited429} rate-limited login attempt(s).`,
+      });
+    }
+    if (extras?.backupStatus?.status === 'failed') {
+      alerts.push({
+        code: 'BACKUP_FAILED',
+        severity: 'SEV-2',
+        message: 'Latest recorded database backup verification failed.',
+      });
+    }
 
     return {
       note: 'In-memory aggregate metrics; counters reset on process restart.',
@@ -133,6 +187,11 @@ class OpsMetricsCollector {
       storage,
       ...(extras?.uploadStorage ? { uploadStorage: extras.uploadStorage } : {}),
       ...(extras?.backupStatus ? { backupStatus: extras.backupStatus } : {}),
+      processMemory: {
+        rssMb: Math.round((mem.rss / (1024 * 1024)) * 100) / 100,
+        heapUsedMb: Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100,
+      },
+      alerts,
     };
   }
 }

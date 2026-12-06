@@ -10,6 +10,7 @@ export interface OpsHealthCheckResult {
   readyzBody: any;
   opsMetricsStatus: number | null;
   poolWaitingCount: number | null;
+  alerts: Array<{ code: string; severity: string; message: string }>;
   ok: boolean;
   warnings: string[];
 }
@@ -24,6 +25,7 @@ export async function checkOpsHealth(
   let readyzBody: any = null;
   let opsMetricsStatus: number | null = null;
   let poolWaitingCount: number | null = null;
+  let alerts: Array<{ code: string; severity: string; message: string }> = [];
 
   try {
     const liveRes = await fetch(`${targetUrl}/livez`);
@@ -52,13 +54,20 @@ export async function checkOpsHealth(
         if (typeof poolWaitingCount === 'number' && poolWaitingCount > 0) {
           warnings.push(`PostgreSQL pool waitingCount is ${poolWaitingCount} (> 0).`);
         }
+        if (Array.isArray(opsBody?.alerts)) {
+          alerts = opsBody.alerts;
+          for (const al of alerts) {
+            warnings.push(`[${al.severity}] ${al.code}: ${al.message}`);
+          }
+        }
       }
     } catch (err: any) {
       warnings.push(`Failed to reach /api/admin/ops/metrics: ${err?.message || err}`);
     }
   }
 
-  const ok = livezStatus === 200 && readyzStatus === 200 && (adminToken ? opsMetricsStatus === 200 : true);
+  const hasSev1 = alerts.some((a) => a.severity === 'SEV-1');
+  const ok = livezStatus === 200 && readyzStatus === 200 && !hasSev1 && (adminToken ? opsMetricsStatus === 200 : true);
   return {
     targetUrl,
     checkedAt: new Date().toISOString(),
@@ -67,6 +76,7 @@ export async function checkOpsHealth(
     readyzBody,
     opsMetricsStatus,
     poolWaitingCount,
+    alerts,
     ok,
     warnings,
   };

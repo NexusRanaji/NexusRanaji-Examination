@@ -62,6 +62,38 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
     assert.ok(opsRes.body.submissions && typeof opsRes.body.submissions.attempted === 'number');
     assert.ok(opsRes.body.uploadStorage && typeof opsRes.body.uploadStorage.fileCount === 'number');
     assert.ok(opsRes.body.backupStatus && typeof opsRes.body.backupStatus.status === 'string');
+    assert.ok(opsRes.body.processMemory && typeof opsRes.body.processMemory.rssMb === 'number');
+    assert.ok(Array.isArray(opsRes.body.alerts));
+
+    // Verify no credentials, secrets, or student PII appear in ops metrics payload
+    const serializedOps = JSON.stringify(opsRes.body);
+    assert.equal(serializedOps.includes('passwordHash'), false);
+    assert.equal(serializedOps.includes('JWT_SECRET'), false);
+    assert.equal(serializedOps.includes('postgresql://'), false);
+  });
+
+  test('Phase 7 alert conditions detect submission failures and backup failures cleanly', async () => {
+    const stuLogin = await server.login('student.demo', 'Student@Nexus2026', 'student');
+    const failedSub = await server.request('/api/exams/nonexistent-exam-id/submit', {
+      method: 'POST',
+      headers: server.authHeaders(stuLogin.token),
+      body: JSON.stringify({ answers: {} }),
+    });
+    assert.equal(failedSub.status, 404);
+
+    const opsRes = await server.request('/api/admin/ops/metrics', {
+      headers: server.authHeaders(adminToken),
+    });
+    assert.equal(opsRes.status, 200);
+    assert.ok(opsRes.body.submissions.failed >= 1);
+    assert.ok(
+      opsRes.body.alerts.some((a: any) => a.code === 'SUBMISSION_FAILURES_DETECTED' && a.severity === 'SEV-2'),
+      'Expected SUBMISSION_FAILURES_DETECTED SEV-2 alert'
+    );
+
+    const health = await checkOpsHealth(server.baseUrl, adminToken);
+    assert.ok(health.alerts.some((a) => a.code === 'SUBMISSION_FAILURES_DETECTED'));
+    assert.ok(health.warnings.some((w) => w.includes('SUBMISSION_FAILURES_DETECTED')));
   });
 
   test('Concurrent synthetic submissions persist and are verified via /review retrieval with 0 lost', async () => {

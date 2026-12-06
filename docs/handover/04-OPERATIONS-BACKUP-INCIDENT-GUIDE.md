@@ -12,6 +12,8 @@
   - `storage.pool`: `totalCount`, `idleCount`, `waitingCount`, `max`
   - `uploadStorage`: `fileCount`, `totalBytes` in `UPLOAD_DIR`
   - `backupStatus`: last recorded backup status (`backups/last-backup-status.json` if configured)
+  - `processMemory`: `rssMb`, `heapUsedMb`
+  - `alerts`: active `SEV-1`/`SEV-2` alert conditions (`STORAGE_UNHEALTHY`, `PG_POOL_SATURATION`, `HTTP_5XX_ERRORS`, `SUBMISSION_FAILURES_DETECTED`, `LOGIN_RATE_LIMIT_SPIKE`, `BACKUP_FAILED`)
 - **Automated Ops Check CLI:**
   ```bash
   NEXUS_ADMIN_TOKEN=<jwt> node --import tsx scripts/phase7-ops-check.ts --execute --target <url>
