@@ -16,6 +16,12 @@ export function resolveStorageConfig(
   env: Record<string, string | undefined> = process.env
 ): StorageConfigResult {
   const rawMode = (env.STORAGE_MODE ?? env.PERSISTENCE_MODE ?? '').trim().toLowerCase();
+  if (env.NODE_ENV === 'production' && env.DATABASE_URL?.trim() && (!rawMode || rawMode === 'json')) {
+    return {
+      ok: false,
+      error: 'STORAGE_MODE=postgres is required in production when DATABASE_URL is configured; refusing silent JSON fallback.',
+    };
+  }
   if (!rawMode || rawMode === 'json') {
     return { ok: true, mode: 'json' };
   }

@@ -11,6 +11,7 @@ import {
   buildPhase7DryRunChecklist,
   checkOpsHealth,
 } from '../scripts/phase7-ops-check.ts';
+import { resolveStorageConfig } from '../server/storage/config.ts';
 
 describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
   let server: TestServer;
@@ -173,5 +174,28 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
 
     const login101 = await server.login('p6.stu.101', 'ColPassOne#2026', 'student');
     assert.equal(login101.user.username, 'p6.stu.101');
+  });
+
+  test('Production with DATABASE_URL refuses silent JSON fallback when STORAGE_MODE is unset or json', () => {
+    const unsetMode = resolveStorageConfig({
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgresql://user:pw@localhost:5432/school_prod',
+    });
+    assert.equal(unsetMode.ok, false);
+
+    const jsonMode = resolveStorageConfig({
+      NODE_ENV: 'production',
+      STORAGE_MODE: 'json',
+      DATABASE_URL: 'postgresql://user:pw@localhost:5432/school_prod',
+    });
+    assert.equal(jsonMode.ok, false);
+
+    const pgMode = resolveStorageConfig({
+      NODE_ENV: 'production',
+      STORAGE_MODE: 'postgres',
+      DATABASE_URL: 'postgresql://user:pw@localhost:5432/school_prod',
+    });
+    assert.equal(pgMode.ok, true);
+    if (pgMode.ok) assert.equal(pgMode.mode, 'postgres');
   });
 });
