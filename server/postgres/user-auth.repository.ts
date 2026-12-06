@@ -73,7 +73,7 @@ function assertNonEmpty(val: unknown, field: string): string {
 
 function normalizePagination(pagination?: PaginationParams): { page: number; limit: number; offset: number } {
   const page = Math.max(1, Math.floor(Number(pagination?.page ?? 1) || 1));
-  const limit = Math.min(200, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
+  const limit = Math.min(5000, Math.max(1, Math.floor(Number(pagination?.limit ?? 50) || 50)));
   return { page, limit, offset: (page - 1) * limit };
 }
 

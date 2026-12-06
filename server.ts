@@ -4600,8 +4600,16 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
         }
         if (rawClassName) {
           const n = String(rawClassName).toLowerCase().trim();
-          const found = pgClasses.find((c) => c.name.toLowerCase() === n || c.id === n || c.name.toLowerCase().includes(n));
-          if (found) return found.id;
+          const exact = pgClasses.find(
+            (c) => c.name.toLowerCase() === n || c.id.toLowerCase() === n || c.name.toLowerCase().replace(/\s*\(.*\)\s*/g, '').trim() === n
+          );
+          if (exact) return exact.id;
+          const numMatch = n.match(/^(?:class|std|standard)?\s*(\d{1,2})$/i);
+          if (numMatch) {
+            const tokenRx = new RegExp(`\\b${numMatch[1]}\\b`);
+            const byNum = pgClasses.find((c) => tokenRx.test(c.name.toLowerCase()) || Number(c.level) === Number(numMatch[1]));
+            if (byNum) return byNum.id;
+          }
         }
         return null;
       };
@@ -4613,15 +4621,38 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
         if (rawDivName) {
           const n = String(rawDivName).toLowerCase().trim();
           const candidates = cId ? pgDivisions.filter((d) => d.classId === cId) : pgDivisions;
-          const found = candidates.find((d) => d.name.toLowerCase() === n || d.id === n || d.name.toLowerCase().includes(n));
-          if (found) return found.id;
+          const exact = candidates.find((d) => d.name.toLowerCase() === n || d.id.toLowerCase() === n);
+          if (exact) return exact.id;
+          const stripped = n.replace(/^(?:division|div|section|sec)\s+/i, '').trim();
+          const byToken = candidates.find((d) => d.name.toLowerCase().replace(/^(?:division|div|section|sec)\s+/i, '').trim() === stripped);
+          if (byToken) return byToken.id;
         }
         return null;
       };
 
-      const createdList: Array<{ user: any; temporaryPassword: string }> = [];
       const skippedDuplicates: any[] = [];
+      const seenBatchUsernames = new Set<string>();
+      const seenBatchEmails = new Set<string>();
+      const stagedUsers: Array<{
+        u: any;
+        newId: string;
+        role: 'superadmin' | 'teacher' | 'student' | 'parent';
+        cleanName: string;
+        cleanEmail: string;
+        cleanUsername: string;
+        passwordHash: string;
+        hasCustomPass: boolean;
+        rawPass: string;
+        rollNo?: string;
+        employeeId?: string;
+        classId?: string;
+        divisionId?: string;
+        validatedParentId: string | null;
+        createdAt: string;
+      }> = [];
 
+      // Phase A: Validate rows and compute cost-12 hashes asynchronously outside the DB transaction
+      // so the event loop stays responsive and no DB transaction is held open during bcrypt work.
       for (const u of rawUsers) {
         const role = (u.role || 'student').toLowerCase();
         const validRoles = ['superadmin', 'teacher', 'student', 'parent'];
@@ -4634,54 +4665,201 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
           skippedDuplicates.push({ name: cleanName, username: u.username || '', reason: `Invalid role: ${role}` });
           continue;
         }
-        const classId = role === 'student' ? resolvePgClassId(u.classId, u.className || u.class) : null;
-        const divisionId = role === 'student' ? resolvePgDivId(u.divisionId, u.divisionName || u.division, classId) : null;
-        const rollNo = (u.rollNo || '').toString().trim();
+        const classId = role === 'student' ? resolvePgClassId(u.classId, u.className || u['Class Name'] || u.class) : null;
+        const divisionId = role === 'student' ? resolvePgDivId(u.divisionId, u.divisionName || u['Division Name'] || u.division, classId) : null;
+        const rollNo = (u.rollNo || u['Roll Number'] || '').toString().trim();
         if (role === 'student' && (!classId || !rollNo)) {
           skippedDuplicates.push({ name: cleanName, username: u.username || '', reason: 'Students require a valid class and rollNo' });
           continue;
         }
-        const employeeId = (role === 'superadmin' || role === 'teacher') ? (u.employeeId || '').toString().trim() : undefined;
-        if ((role === 'superadmin' || role === 'teacher') && !employeeId) {
-          skippedDuplicates.push({ name: cleanName, username: u.username || '', reason: 'Staff require an employeeId' });
-          continue;
+        let validatedParentId: string | null = null;
+        if (role === 'student') {
+          const rawParentRef = (u.parentId || u.parentUsername || '').toString().trim();
+          if (rawParentRef) {
+            const foundParent =
+              (await repos.userAuth.findById(rawParentRef)) ||
+              (await repos.userAuth.findByIdentifier(rawParentRef));
+            const stagedParent = stagedUsers.find(
+              (s) =>
+                s.role === 'parent' &&
+                (s.newId === rawParentRef || s.cleanUsername.toLowerCase() === rawParentRef.toLowerCase())
+            );
+            if (foundParent && foundParent.role === 'parent') {
+              validatedParentId = foundParent.id;
+            } else if (stagedParent) {
+              validatedParentId = stagedParent.newId;
+            } else {
+              skippedDuplicates.push({
+                name: cleanName,
+                username: u.username || '',
+                reason: `Referenced parent "${rawParentRef}" was not found or is not a parent account`,
+              });
+              continue;
+            }
+          }
         }
+        const employeeId =
+          role === 'superadmin' || role === 'teacher'
+            ? (u.employeeId || u['Employee ID'] || '').toString().trim() ||
+              `NRES-${role === 'superadmin' ? 'ADM' : 'FAC'}-${crypto.randomInt(100, 1000)}`
+            : undefined;
         const cleanEmail = (u.email || '').trim();
         if (cleanEmail) {
-          const dupEmail = await repos.userAuth.findByIdentifier(cleanEmail);
-          if (dupEmail && dupEmail.email?.toLowerCase() === cleanEmail.toLowerCase()) {
+          const lowerEmail = cleanEmail.toLowerCase();
+          const dupEmail = seenBatchEmails.has(lowerEmail) ? { email: cleanEmail } : await repos.userAuth.findByIdentifier(cleanEmail);
+          if (dupEmail && dupEmail.email?.toLowerCase() === lowerEmail) {
             skippedDuplicates.push({ name: cleanName, username: u.username || '', reason: 'Duplicate email' });
             continue;
           }
         }
         const preferredU = (u.username || '').trim();
         const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}.${crypto.randomBytes(2).toString('hex')}`;
-        const dupUser = await repos.userAuth.findByIdentifier(cleanUsername);
-        if (dupUser && dupUser.username.toLowerCase() === cleanUsername.toLowerCase()) {
+        const lowerUsername = cleanUsername.toLowerCase();
+        const dupUser = seenBatchUsernames.has(lowerUsername) ? { username: cleanUsername } : await repos.userAuth.findByIdentifier(cleanUsername);
+        if (dupUser && dupUser.username.toLowerCase() === lowerUsername) {
           skippedDuplicates.push({ name: cleanName, username: cleanUsername, reason: 'Duplicate username' });
           continue;
         }
-        const hasCustomPass = Boolean(u.password && typeof u.password === 'string' && u.password.trim().length >= 8);
-        const rawPass = hasCustomPass ? String(u.password).trim() : generateSecureTemporaryPassword();
+        const rawCustomPassword = u.password !== undefined && u.password !== null ? String(u.password).trim() : '';
+        if (rawCustomPassword.length > 0 && rawCustomPassword.length < 8) {
+          skippedDuplicates.push({
+            name: cleanName,
+            username: cleanUsername,
+            reason: 'Custom password must be at least 8 characters long',
+          });
+          continue;
+        }
+        const hasCustomPass = rawCustomPassword.length >= 8;
+        const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
+        const passwordHash = await bcrypt.hash(rawPass, 12);
         const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-        const created = await repos.userAuth.createUser({
-          id: newId,
-          name: cleanName,
-          email: cleanEmail || undefined,
+
+        seenBatchUsernames.add(lowerUsername);
+        if (cleanEmail) seenBatchEmails.add(cleanEmail.toLowerCase());
+
+        stagedUsers.push({
+          u,
+          newId,
           role: role as any,
-          phone: (u.phone || u['Phone Number'] || '').trim() || undefined,
-          username: cleanUsername,
-          passwordHash: bcrypt.hashSync(rawPass, 12),
-          mustChangePassword: !hasCustomPass,
+          cleanName,
+          cleanEmail,
+          cleanUsername,
+          passwordHash,
+          hasCustomPass,
+          rawPass,
           rollNo: role === 'student' ? rollNo : undefined,
           employeeId,
           classId: role === 'student' ? classId || undefined : undefined,
           divisionId: role === 'student' ? divisionId || undefined : undefined,
-          bonusPoints: role === 'student' ? 100 : 0,
+          validatedParentId,
           createdAt: new Date().toISOString(),
         });
-        createdList.push({ user: await hydratePgUserForAuth(created), temporaryPassword: rawPass });
       }
+
+      // Phase B: Persist all staged accounts & links inside a single atomic PostgreSQL transaction.
+      const createdRecords = await runtimeStorage.withTransaction(async (tx) => {
+        const txCreated: Array<{ record: any; temporaryPassword: string }> = [];
+        let cachedPgStudents: any[] | null = null;
+
+        for (const item of stagedUsers) {
+          const created = await repos.userAuth.createUser(
+            {
+              id: item.newId,
+              name: item.cleanName,
+              email: item.cleanEmail || undefined,
+              role: item.role,
+              phone: (item.u.phone || item.u['Phone Number'] || '').trim() || undefined,
+              username: item.cleanUsername,
+              passwordHash: item.passwordHash,
+              mustChangePassword: !item.hasCustomPass,
+              rollNo: item.rollNo,
+              employeeId: item.employeeId,
+              classId: item.classId,
+              divisionId: item.divisionId,
+              bonusPoints: item.role === 'student' ? 100 : 0,
+              createdAt: item.createdAt,
+            },
+            tx
+          );
+
+          if (item.role === 'student' && item.validatedParentId) {
+            await repos.userAuth.linkParentChild(item.validatedParentId, created.id, tx);
+          }
+
+          if (item.role === 'parent') {
+            const refs: string[] = [];
+            if (Array.isArray(item.u.childrenIds)) {
+              refs.push(...item.u.childrenIds.map((x: any) => String(x).trim()).filter(Boolean));
+            }
+            for (const rawList of [
+              item.u.linkedStudentId,
+              item.u.linkedStudentUsername,
+              item.u.linkedStudentRollNo,
+              item.u['Linked Student Username'],
+              item.u['Linked Student Roll No'],
+            ]) {
+              if (typeof rawList === 'string' && rawList.trim()) {
+                refs.push(...rawList.split(',').map((s) => s.trim()).filter(Boolean));
+              }
+            }
+            if (refs.length > 0) {
+              const resolvedStudentIds: string[] = [];
+              for (const ref of refs) {
+                const byId = await repos.userAuth.findById(ref, tx);
+                if (byId && byId.role === 'student') {
+                  resolvedStudentIds.push(byId.id);
+                  continue;
+                }
+                const byIdent = await repos.userAuth.findByIdentifier(ref, tx);
+                if (byIdent && byIdent.role === 'student') {
+                  resolvedStudentIds.push(byIdent.id);
+                  continue;
+                }
+                if (!cachedPgStudents) {
+                  const pgStudents = await repos.userAuth.listUsers({ role: 'student' }, { page: 1, limit: 5000 }, tx);
+                  cachedPgStudents = pgStudents.items;
+                }
+                const byRoll = cachedPgStudents.find(
+                  (s) => s.rollNo && s.rollNo.toLowerCase() === ref.toLowerCase()
+                );
+                if (byRoll) {
+                  resolvedStudentIds.push(byRoll.id);
+                }
+              }
+              const uniqueChildIds = Array.from(new Set(resolvedStudentIds));
+              if (uniqueChildIds.length > 0) {
+                await repos.userAuth.replaceParentChildren(created.id, uniqueChildIds, tx);
+              }
+            }
+          }
+
+          if (item.role === 'teacher' && Array.isArray(item.u.assignedSubjects) && item.u.assignedSubjects.length > 0) {
+            await repos.userAuth.replaceTeacherAssignments(
+              created.id,
+              item.u.assignedSubjects
+                .filter((asg: any) => asg && asg.classId && asg.subjectId)
+                .map((asg: any) => ({
+                  teacherId: created.id,
+                  classId: String(asg.classId),
+                  divisionId: asg.divisionId ? String(asg.divisionId) : null,
+                  subjectId: String(asg.subjectId),
+                })),
+              tx
+            );
+          }
+
+          txCreated.push({ record: created, temporaryPassword: item.rawPass });
+        }
+
+        return txCreated;
+      });
+
+      const createdList = await Promise.all(
+        createdRecords.map(async (entry) => ({
+          user: await hydratePgUserForAuth(entry.record),
+          temporaryPassword: entry.temporaryPassword,
+        }))
+      );
 
       return res.status(201).json({
         message: `Processed bulk credentials: ${createdList.length} created, ${skippedDuplicates.length} skipped`,
@@ -4704,7 +4882,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
   const createdList: any[] = [];
   const skippedDuplicates: any[] = [];
 
-  // Helper: fuzzy class name match (handles "Standard 10" vs "Standard 10 (SSC)")
+  // Helper: safe class name match (handles "Standard 10" vs "Standard 10 (SSC)" without matching "1" to "10")
   const resolveClassId = (rawClassId?: string, rawClassName?: string): string | null => {
     if (rawClassId) {
       const byId = classes.find((c) => c.id === rawClassId);
@@ -4713,14 +4891,16 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
     if (rawClassName) {
       const name = String(rawClassName).toLowerCase().trim();
       // Exact match first
-      let found = classes.find((c) => c.name.toLowerCase() === name || c.id === name);
+      let found = classes.find(
+        (c) => c.name.toLowerCase() === name || c.id.toLowerCase() === name || c.name.toLowerCase().replace(/\s*\(.*\)\s*/g, '').trim() === name
+      );
       if (found) return found.id;
-      // Fuzzy: "standard 10" matches "Standard 10 (SSC)"
-      found = classes.find((c) => {
-        const cn = c.name.toLowerCase();
-        return cn.includes(name) || name.includes(cn.replace(/\s*\(.*\)\s*/g, '').trim());
-      });
-      if (found) return found.id;
+      const numMatch = name.match(/^(?:class|std|standard)?\s*(\d{1,2})$/i);
+      if (numMatch) {
+        const tokenRx = new RegExp(`\\b${numMatch[1]}\\b`);
+        found = classes.find((c) => tokenRx.test(c.name.toLowerCase()));
+        if (found) return found.id;
+      }
     }
     return null;
   };
@@ -4754,30 +4934,34 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
     return generateUniqueUsername(role, cleanName, batchUsers);
   };
 
-  rawUsers.forEach((u: any) => {
+  const stagedNewUsers: any[] = [];
+  const stagedParentLinkPairs: Array<{ parent: any; childId: string }> = [];
+  const stagedStudentParentPairs: Array<{ student: any; parentId: string }> = [];
+
+  for (const u of rawUsers) {
     const role = (u.role || 'student').toLowerCase();
     const validRoles = ['superadmin', 'teacher', 'student', 'parent'];
     const cleanName = (u.name || '').trim();
 
     if (!cleanName) {
       skippedDuplicates.push({ name: u.name || '(empty)', username: u.username || '', reason: 'Full Name is required' });
-      return;
+      continue;
     }
     if (!validRoles.includes(role)) {
       skippedDuplicates.push({ name: cleanName, username: u.username || '', reason: `Invalid role: ${role}` });
-      return;
+      continue;
     }
 
     const batchUsers = createdList.map((e) => e.user);
     const explicitUsername = (u.username || '').trim();
     if (explicitUsername && isUsernameTaken(explicitUsername, undefined, batchUsers)) {
       skippedDuplicates.push({ name: cleanName, username: explicitUsername, reason: `Username "${explicitUsername}" already exists` });
-      return;
+      continue;
     }
     const cleanEmail = (u.email || '').trim();
     if (cleanEmail && isEmailTaken(cleanEmail, undefined, batchUsers)) {
       skippedDuplicates.push({ name: cleanName, username: explicitUsername || '', reason: `Email "${cleanEmail}" already exists` });
-      return;
+      continue;
     }
 
     const rawCustomPassword = u.password !== undefined && u.password !== null ? String(u.password).trim() : '';
@@ -4787,7 +4971,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
         username: explicitUsername || '',
         reason: 'Custom password must be at least 8 characters long',
       });
-      return;
+      continue;
     }
 
     const cleanUsername = resolveUniqueBulkUsername(role, cleanName, u.username);
@@ -4806,27 +4990,29 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
 
       if (!classId) {
         skippedDuplicates.push({ name: cleanName, username: cleanUsername, reason: 'Class could not be resolved (provide Class Name or classId matching existing classes)' });
-        return;
+        continue;
       }
       if (!divisionId) {
         skippedDuplicates.push({ name: cleanName, username: cleanUsername, reason: 'Division could not be resolved (provide Division Name or divisionId matching existing divisions)' });
-        return;
+        continue;
       }
       if (!rollNo) {
         skippedDuplicates.push({ name: cleanName, username: cleanUsername, reason: 'Roll Number is compulsory for students' });
-        return;
+        continue;
       }
 
       const suppliedParentId = u.parentId !== undefined && u.parentId !== null ? String(u.parentId).trim() : '';
       if (suppliedParentId) {
-        validatedParent = users.find((existing) => existing.id === suppliedParentId);
+        validatedParent =
+          users.find((existing) => existing.id === suppliedParentId) ||
+          stagedNewUsers.find((staged) => staged.id === suppliedParentId);
         if (!validatedParent) {
           skippedDuplicates.push({
             name: cleanName,
             username: cleanUsername,
             reason: `Selected parent account "${suppliedParentId}" was not found`,
           });
-          return;
+          continue;
         }
         if (validatedParent.role !== 'parent') {
           skippedDuplicates.push({
@@ -4834,7 +5020,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
             username: cleanUsername,
             reason: `Referenced user "${suppliedParentId}" is not a parent account`,
           });
-          return;
+          continue;
         }
       }
     }
@@ -4847,7 +5033,7 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
     const newId = generateUniqueUserId(prefix, batchUsers);
     const hasCustomPass = rawCustomPassword.length >= 8;
     const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
-    const defaultPassword = bcrypt.hashSync(rawPass, 12);
+    const defaultPassword = await bcrypt.hash(rawPass, 12);
 
     const newUser: any = {
       id: newId,
@@ -4871,19 +5057,47 @@ app.post('/api/admin/credentials/bulk', requireAuth, requireRole('superadmin'), 
       newUser.rollNo = rollNo;
       if (validatedParent) {
         newUser.parentId = validatedParent.id;
-        validatedParent.childrenIds = Array.isArray(validatedParent.childrenIds) ? validatedParent.childrenIds : [];
-        if (!validatedParent.childrenIds.includes(newId)) {
-          validatedParent.childrenIds.push(newId);
-        }
+        stagedParentLinkPairs.push({ parent: validatedParent, childId: newId });
       }
     } else if (role === 'parent') {
-      newUser.childrenIds = Array.isArray(u.childrenIds) ? u.childrenIds : [];
+      const resolvedChildIds: string[] = Array.isArray(u.childrenIds) ? [...u.childrenIds] : [];
+      const refs: string[] = [];
+      for (const rawList of [u.linkedStudentId, u.linkedStudentUsername, u.linkedStudentRollNo, u['Linked Student Username'], u['Linked Student Roll No']]) {
+        if (typeof rawList === 'string' && rawList.trim()) {
+          refs.push(...rawList.split(',').map((s) => s.trim()).filter(Boolean));
+        }
+      }
+      const allCandidateStudents = [...users, ...stagedNewUsers];
+      for (const ref of refs) {
+        const match = allCandidateStudents.find(
+          (existing) =>
+            existing.role === 'student' &&
+            (existing.id === ref ||
+              existing.username?.toLowerCase() === ref.toLowerCase() ||
+              existing.rollNo?.toLowerCase() === ref.toLowerCase())
+        );
+        if (match && !resolvedChildIds.includes(match.id)) {
+          resolvedChildIds.push(match.id);
+          stagedStudentParentPairs.push({ student: match, parentId: newId });
+        }
+      }
+      newUser.childrenIds = resolvedChildIds;
     }
 
-    users.push(newUser);
+    stagedNewUsers.push(newUser);
     createdList.push({ user: newUser, temporaryPassword: rawPass });
-  });
+  }
 
+  for (const { parent, childId } of stagedParentLinkPairs) {
+    parent.childrenIds = Array.isArray(parent.childrenIds) ? parent.childrenIds : [];
+    if (!parent.childrenIds.includes(childId)) {
+      parent.childrenIds.push(childId);
+    }
+  }
+  for (const { student, parentId } of stagedStudentParentPairs) {
+    student.parentId = parentId;
+  }
+  users.push(...stagedNewUsers);
   saveStateToDisk();
 
   res.status(201).json({
@@ -5841,8 +6055,8 @@ app.get('/api/teacher/exams', requireAuth, requireRole('teacher', 'superadmin'),
     try {
       const filters: any = {};
       if (req.user.role === 'teacher') filters.teacherId = req.user.id;
-      const page = Number(req.query.page || 1) || 1;
-      const limit = Number(req.query.limit || 50) || 50;
+      const page = Math.max(1, Number(req.query.page || 1) || 1);
+      const limit = Math.min(200, Math.max(1, Number(req.query.limit || 50) || 50));
       const result = await runtimeStorage.getRepositories().exams.listExams(filters, { page, limit });
       const hydratedExams = await hydratePgExams(result.items);
       return res.json({
@@ -6283,7 +6497,10 @@ app.get('/api/teacher/question-bank', requireAuth, requireRole('teacher', 'super
           teacherId: req.user.role === 'teacher' ? req.user.id : undefined,
           type: type ? String(type) : undefined,
         },
-        { page: Number(req.query.page || 1) || 1, limit: Number(req.query.limit || 50) || 50 }
+        {
+          page: Math.max(1, Number(req.query.page || 1) || 1),
+          limit: Math.min(200, Math.max(1, Number(req.query.limit || 50) || 50)),
+        }
       );
       return res.json({
         questions: result.items,
@@ -9527,7 +9744,7 @@ app.get('/api/teacher/roster', requireAuth, requireRole('teacher', 'superadmin')
 
       const teacherClassesList = pgClasses.filter((c) => !filterByClass || assignedClassIds.has(c.id));
       const teacherDivisionsList = pgDivisions.filter((d) => !filterByClass || assignedClassIds.has(d.classId));
-      const { limit, offset } = parsePagination(req, 100, 100);
+      const { limit, offset } = parsePagination(req, 500, 2000);
       return res.json({
         teacher: {
           id: teacher.id,
@@ -9630,7 +9847,7 @@ app.get('/api/teacher/roster', requireAuth, requireRole('teacher', 'superadmin')
   const teacherClassesList = classes.filter((c) => !filterByClass || assignedClassIds.has(c.id));
   const teacherDivisionsList = divisions.filter((d) => !filterByClass || assignedClassIds.has(d.classId));
 
-  const { limit, offset } = parsePagination(req, 100, 100);
+  const { limit, offset } = parsePagination(req, 500, 2000);
   const totalStudents = enrichedStudents.length;
   const paginatedStudents = enrichedStudents.slice(offset, offset + limit);
   const totalParents = enrichedParents.length;

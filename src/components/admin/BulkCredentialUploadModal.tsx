@@ -41,6 +41,8 @@ interface ParsedUserRow {
   divisionName?: string;
   phone?: string;
   parentId?: string;
+  linkedStudentUsername?: string;
+  linkedStudentRollNo?: string;
   originalRowNumber: number;
 }
 
@@ -91,6 +93,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         'Class Name': sampleClassName,
         'Division Name': sampleDivName,
         'Phone Number': '+91 98201 11223',
+        'Linked Student Username': '',
+        'Linked Student Roll No': '',
       },
       {
         'Full Name': 'Kabir Varma',
@@ -103,6 +107,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         'Class Name': sampleClassName,
         'Division Name': sampleDivName,
         'Phone Number': '',
+        'Linked Student Username': '',
+        'Linked Student Roll No': '',
       },
       {
         'Full Name': 'Dr. Sunita Kulkarni',
@@ -115,6 +121,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         'Class Name': '',
         'Division Name': '',
         'Phone Number': '+91 98199 44332',
+        'Linked Student Username': '',
+        'Linked Student Roll No': '',
       },
       {
         'Full Name': 'Mr. Rakesh Varma',
@@ -127,6 +135,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         'Class Name': '',
         'Division Name': '',
         'Phone Number': '+91 98201 55667',
+        'Linked Student Username': 'student.kabir',
+        'Linked Student Roll No': 'NRES-10A-16',
       }
     ];
 
@@ -198,6 +208,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
         const className = getVal(row, ['Class Name', 'Class', 'Standard', 'Grade']);
         const divisionName = getVal(row, ['Division Name', 'Division', 'Section']);
         const phone = getVal(row, ['Phone Number', 'Phone', 'Mobile', 'Contact']);
+        const linkedStudentUsername = getVal(row, ['Linked Student Username', 'Student Username', 'Child Username']);
+        const linkedStudentRollNo = getVal(row, ['Linked Student Roll No', 'Linked Student Roll Number', 'Student Roll No']);
 
         // Validation Rules:
         // 1. Name presence
@@ -267,6 +279,8 @@ export const BulkCredentialUploadModal: React.FC<BulkCredentialUploadModalProps>
           className: className || undefined,
           divisionName: divisionName || undefined,
           phone: phone || undefined,
+          linkedStudentUsername: linkedStudentUsername || undefined,
+          linkedStudentRollNo: linkedStudentRollNo || undefined,
           originalRowNumber: rowNum,
         });
       });
