@@ -134,4 +134,44 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
     assert.equal(tierRes.submissionDurability.persistedVerified, 10);
     assert.equal(tierRes.submissionDurability.lost, 0);
   });
+
+  test('Student username containing digits does not collide with another student rollNo digits', async () => {
+    const clsRes = await server.request('/api/classes', {
+      headers: server.authHeaders(adminToken),
+    });
+    const classesList = Array.isArray(clsRes.body) ? clsRes.body : clsRes.body.classes || [];
+    const cls = classesList[0];
+    const divName = cls.divisions?.[0]?.name || 'Division A';
+
+    const bulkRes = await server.request('/api/admin/credentials/bulk', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({
+        users: [
+          {
+            name: 'Collision Student One',
+            role: 'student',
+            username: 'col.stu.1',
+            rollNo: 'P6-10A-1',
+            className: cls.name,
+            divisionName: divName,
+            password: 'ColPassOne#2026',
+          },
+          {
+            name: 'Collision Student 101',
+            role: 'student',
+            username: 'p6.stu.101',
+            rollNo: 'P6-10A-101',
+            className: cls.name,
+            divisionName: divName,
+            password: 'ColPassOne#2026',
+          },
+        ],
+      }),
+    });
+    assert.equal(bulkRes.status, 201);
+
+    const login101 = await server.login('p6.stu.101', 'ColPassOne#2026', 'student');
+    assert.equal(login101.user.username, 'p6.stu.101');
+  });
 });

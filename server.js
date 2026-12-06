@@ -10084,7 +10084,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
     if (u.rollNo) {
       const rLower = u.rollNo.toLowerCase();
       if (rLower === lookup) return true;
-      if (cleanDigits.length >= 1 && rLower.replace(/\D/g, "") === cleanDigits && !normalizedPhone) return true;
+      if (/^\d+$/.test(lookup) && rLower.replace(/\D/g, "") === lookup && !normalizedPhone) return true;
       if (rLower.replace(/[^a-z0-9]/g, "") === cleanAlphanum && cleanAlphanum.length > 0) return true;
     }
     if (u.employeeId) {

@@ -3889,11 +3889,11 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
     }
     // 2. Email exact match
     if (u.email && u.email.toLowerCase() === lookup) return true;
-    // 3. Roll number exact/alphanumeric match
+    // 3. Roll number exact/alphanumeric match (digits-only fallback only when lookup itself is purely numeric)
     if (u.rollNo) {
       const rLower = u.rollNo.toLowerCase();
       if (rLower === lookup) return true;
-      if (cleanDigits.length >= 1 && rLower.replace(/\D/g, '') === cleanDigits && !normalizedPhone) return true;
+      if (/^\d+$/.test(lookup) && rLower.replace(/\D/g, '') === lookup && !normalizedPhone) return true;
       if (rLower.replace(/[^a-z0-9]/g, '') === cleanAlphanum && cleanAlphanum.length > 0) return true;
     }
     // 4. Employee ID exact/alphanumeric match
