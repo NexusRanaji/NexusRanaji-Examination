@@ -162,10 +162,18 @@ export async function runSyntheticConcurrencyTier(options: {
         submissionsConfirmed++;
       }
 
-      // Result retrieval — verify submitted data actually persisted and can be retrieved
-      const reviewRes = await timedFetch(`${baseUrl}/api/exams/${examId}/review`, { headers: authHeaders });
-      record(reviewRes);
-      if (reviewRes.status === 200 && reviewRes.body && (reviewRes.body.submission || reviewRes.body.score !== undefined || reviewRes.body.examId)) {
+      // Result / submission retrieval — verify submitted data actually persisted in DB and is visible via /api/student/exams
+      const verifyFeedRes = await timedFetch(`${baseUrl}/api/student/exams`, { headers: authHeaders });
+      record(verifyFeedRes);
+      const examsArr = Array.isArray(verifyFeedRes.body)
+        ? verifyFeedRes.body
+        : verifyFeedRes.body?.exams || [];
+      const matchingExam = examsArr.find((ex: any) => ex && ex.id === examId);
+      if (
+        verifyFeedRes.status === 200 &&
+        matchingExam &&
+        (matchingExam.submitted === true || matchingExam.hasSubmitted === true || matchingExam.submission || matchingExam.status === 'submitted' || matchingExam.attemptStatus === 'completed')
+      ) {
         persistedVerified++;
       }
 

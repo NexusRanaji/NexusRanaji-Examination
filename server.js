@@ -6592,16 +6592,18 @@ import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
 import bcrypt from "bcryptjs";
 var MAX_WORKERS = Math.max(2, Math.min(8, os.cpus().length || 4));
+var MAX_PENDING_TASKS = 2e3;
+var TASK_TIMEOUT_MS = 6e4;
 var WORKER_CODE = `
 const { parentPort } = require('node:worker_threads');
 const bcrypt = require('bcryptjs');
 
-parentPort.on('message', async (msg) => {
+parentPort.on('message', (msg) => {
   const { id, op, a, b } = msg;
   try {
     const result = op === 'compare'
-      ? await bcrypt.compare(a, b)
-      : await bcrypt.hash(a, b);
+      ? bcrypt.compareSync(a, b)
+      : bcrypt.hashSync(a, b);
     parentPort.postMessage({ id, ok: true, result });
   } catch (err) {
     parentPort.postMessage({ id, ok: false, error: err && err.message ? err.message : 'bcrypt error' });
@@ -6616,6 +6618,15 @@ var BcryptWorkerPool = class {
     this.pending = /* @__PURE__ */ new Map();
     this.disabled = false;
   }
+  failWorkerTasks(workerIdx, reason) {
+    for (const [id, task] of this.pending.entries()) {
+      if (task.workerIdx === workerIdx) {
+        clearTimeout(task.timer);
+        this.pending.delete(id);
+        task.reject(new Error(reason));
+      }
+    }
+  }
   ensureWorkers() {
     if (this.disabled) return false;
     if (this.workers.length > 0) return true;
@@ -6623,17 +6634,26 @@ var BcryptWorkerPool = class {
       const req = createRequire(import.meta.url);
       req.resolve("bcryptjs");
       for (let i = 0; i < MAX_WORKERS; i++) {
+        const workerIdx = i;
         const w = new Worker(WORKER_CODE, { eval: true });
         w.unref();
         w.on("message", (msg) => {
           const task = this.pending.get(msg.id);
           if (!task) return;
+          clearTimeout(task.timer);
           this.pending.delete(msg.id);
           if (msg.ok) task.resolve(msg.result);
           else task.reject(new Error(msg.error || "bcrypt worker error"));
         });
-        w.on("error", () => {
+        w.on("error", (err) => {
           this.disabled = true;
+          this.failWorkerTasks(workerIdx, err?.message || "bcrypt worker error");
+        });
+        w.on("exit", (code) => {
+          if (code !== 0) {
+            this.disabled = true;
+            this.failWorkerTasks(workerIdx, `bcrypt worker exited with code ${code}`);
+          }
         });
         this.workers.push(w);
       }
@@ -6644,14 +6664,24 @@ var BcryptWorkerPool = class {
     }
   }
   run(op, a, b) {
+    if (this.pending.size >= MAX_PENDING_TASKS) {
+      return Promise.reject(new Error("Password verification queue is busy; please retry."));
+    }
     if (!this.ensureWorkers() || this.workers.length === 0) {
       return op === "compare" ? bcrypt.compare(a, String(b)) : bcrypt.hash(a, Number(b));
     }
     const id = this.nextTaskId++;
-    const worker = this.workers[this.nextWorkerIdx % this.workers.length];
+    const workerIdx = this.nextWorkerIdx % this.workers.length;
+    const worker = this.workers[workerIdx];
     this.nextWorkerIdx = (this.nextWorkerIdx + 1) % this.workers.length;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error("Password verification timed out."));
+        }
+      }, TASK_TIMEOUT_MS);
+      timer.unref();
+      this.pending.set(id, { workerIdx, timer, resolve, reject });
       worker.postMessage({ id, op, a, b });
     });
   }
