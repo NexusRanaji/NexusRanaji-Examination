@@ -2646,7 +2646,7 @@ function saveStateToDisk() {
     return;
   }
   const payload = getSystemStatePayload();
-  const serialized = JSON.stringify(payload, null, 2);
+  const serialized = JSON.stringify(payload);
   try {
     const targetDir = path.dirname(STATE_FILE);
     if (!fs.existsSync(targetDir)) {
@@ -12555,8 +12555,8 @@ async function startServer() {
       storageMode: runtimeStorage.isInitialized() ? runtimeStorage.getMode() : 'uninitialized',
     });
   });
-  server.requestTimeout = 30000;
-  server.headersTimeout = 15000;
+  server.requestTimeout = 60000;
+  server.headersTimeout = 30000;
   server.keepAliveTimeout = 5000;
 
   // Graceful SIGTERM & SIGINT Termination

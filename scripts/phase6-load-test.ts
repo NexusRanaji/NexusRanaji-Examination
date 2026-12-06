@@ -18,6 +18,7 @@ export interface TierResult {
   submissionDurability: {
     attempted: number;
     confirmed: number;
+    persistedVerified: number;
     lost: number;
     idempotentReplaysOk: number;
     duplicateBlocked409: number;
@@ -101,6 +102,7 @@ export async function runSyntheticConcurrencyTier(options: {
   let networkErrorCount = 0;
   let submissionsAttempted = 0;
   let submissionsConfirmed = 0;
+  let persistedVerified = 0;
   let idempotentReplaysOk = 0;
   let duplicateBlocked409 = 0;
 
@@ -158,9 +160,12 @@ export async function runSyntheticConcurrencyTier(options: {
         submissionsConfirmed++;
       }
 
-      // Result retrieval
+      // Result retrieval — verify submitted data actually persisted and can be retrieved
       const reviewRes = await timedFetch(`${baseUrl}/api/exams/${examId}/review`, { headers: authHeaders });
       record(reviewRes);
+      if (reviewRes.status === 200 && reviewRes.body && (reviewRes.body.submission || reviewRes.body.score !== undefined || reviewRes.body.examId)) {
+        persistedVerified++;
+      }
 
       // Sample idempotency replay & duplicate-submission protection on first 10% of users per tier
       if (idx % 10 === 0) {
@@ -223,7 +228,8 @@ export async function runSyntheticConcurrencyTier(options: {
     submissionDurability: {
       attempted: submissionsAttempted,
       confirmed: submissionsConfirmed,
-      lost: submissionsAttempted - submissionsConfirmed,
+      persistedVerified,
+      lost: submissionsAttempted - Math.min(submissionsConfirmed, persistedVerified),
       idempotentReplaysOk,
       duplicateBlocked409,
     },

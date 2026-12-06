@@ -1062,7 +1062,7 @@ function validatePostgresConfig(env = process.env) {
   } catch {
     return { ok: false, error: "DATABASE_URL is not a valid PostgreSQL connection URI." };
   }
-  const maxRes = parseBoundedInt(env.PG_POOL_MAX, 10, 1, 100, "PG_POOL_MAX");
+  const maxRes = parseBoundedInt(env.PG_POOL_MAX, 20, 1, 100, "PG_POOL_MAX");
   if (!maxRes.ok) return { ok: false, error: maxRes.error };
   const connTimeoutRes = parseBoundedInt(env.PG_CONNECTION_TIMEOUT_MS, 12e3, 500, 6e4, "PG_CONNECTION_TIMEOUT_MS");
   if (!connTimeoutRes.ok) return { ok: false, error: connTimeoutRes.error };
@@ -6585,7 +6585,7 @@ import os from "node:os";
 import { Worker } from "node:worker_threads";
 import { createRequire } from "node:module";
 import bcrypt from "bcryptjs";
-var MAX_WORKERS = Math.max(1, Math.min(4, os.cpus().length || 2));
+var MAX_WORKERS = Math.max(2, Math.min(8, os.cpus().length || 4));
 var WORKER_CODE = `
 const { parentPort } = require('node:worker_threads');
 const bcrypt = require('bcryptjs');
@@ -9060,7 +9060,7 @@ function saveStateToDisk() {
     return;
   }
   const payload = getSystemStatePayload();
-  const serialized = JSON.stringify(payload, null, 2);
+  const serialized = JSON.stringify(payload);
   try {
     const targetDir = path3.dirname(STATE_FILE);
     if (!fs3.existsSync(targetDir)) {
@@ -17653,8 +17653,8 @@ async function startServer() {
       storageMode: runtimeStorage.isInitialized() ? runtimeStorage.getMode() : "uninitialized"
     });
   });
-  server.requestTimeout = 3e4;
-  server.headersTimeout = 15e3;
+  server.requestTimeout = 6e4;
+  server.headersTimeout = 3e4;
   server.keepAliveTimeout = 5e3;
   const gracefulShutdown = (signal) => {
     if (isShuttingDown) return;

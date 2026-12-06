@@ -4,6 +4,7 @@ import { startTestServer, TestServer } from './helpers/harness.ts';
 import {
   buildPhase6DryRunPlan,
   PHASE6_TIERS,
+  runSyntheticConcurrencyTier,
   summarizeLatencies,
 } from '../scripts/phase6-load-test.ts';
 import {
@@ -55,5 +56,82 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
     assert.ok(opsRes.body.submissions && typeof opsRes.body.submissions.attempted === 'number');
     assert.ok(opsRes.body.uploadStorage && typeof opsRes.body.uploadStorage.fileCount === 'number');
     assert.ok(opsRes.body.backupStatus && typeof opsRes.body.backupStatus.status === 'string');
+  });
+
+  test('Concurrent synthetic submissions persist and are verified via /review retrieval with 0 lost', async () => {
+    const clsRes = await server.request('/api/classes', {
+      headers: server.authHeaders(adminToken),
+    });
+    const classesList = Array.isArray(clsRes.body) ? clsRes.body : clsRes.body.classes || [];
+    const cls = classesList[0];
+    const divName = cls.divisions?.[0]?.name || 'Division A';
+    const subjId = cls.subjects?.[0]?.id || 'sub-phy';
+
+    const bulkUsers = Array.from({ length: 10 }, (_, i) => ({
+      name: `P6 Reg Student ${i + 1}`,
+      role: 'student',
+      username: `p6.reg.stu.${i + 1}`,
+      rollNo: `P6-REG-${i + 1}`,
+      className: cls.name,
+      divisionName: divName,
+      password: 'RegPass#2026',
+    }));
+    const bulkRes = await server.request('/api/admin/credentials/bulk', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({ users: bulkUsers }),
+    });
+    assert.equal(bulkRes.status, 201);
+
+    const teacherLogin = await server.login('teacher.demo', 'Teacher@Nexus2026', 'teacher');
+    await server.request('/api/admin/teachers/assign', {
+      method: 'POST',
+      headers: server.authHeaders(adminToken),
+      body: JSON.stringify({ teacherId: teacherLogin.user.id, classId: cls.id, subjectId: subjId }),
+    });
+
+    const nowMs = Date.now();
+    const examRes = await server.request('/api/teacher/exams', {
+      method: 'POST',
+      headers: server.authHeaders(teacherLogin.token),
+      body: JSON.stringify({
+        title: 'Phase 6 Durability Regression Exam',
+        subjectId: subjId,
+        classId: cls.id,
+        durationMinutes: 30,
+        totalMarks: 10,
+        startTime: new Date(nowMs - 600_000).toISOString(),
+        endTime: new Date(nowMs + 3600_000).toISOString(),
+        status: 'published',
+        resultPublished: true,
+        allowReview: true,
+        questions: [
+          {
+            id: 'p6-reg-q1',
+            text: '1 + 1 = ?',
+            type: 'mcq',
+            options: [{ id: 'a', text: '2' }, { id: 'b', text: '3' }],
+            correctAnswer: 'a',
+            marks: 10,
+          },
+        ],
+      }),
+    });
+    assert.equal(examRes.status, 201, JSON.stringify(examRes.body));
+    const examId = examRes.body.exam?.id || examRes.body.id;
+
+    const tierRes = await runSyntheticConcurrencyTier({
+      baseUrl: server.baseUrl,
+      tier: 10,
+      examId,
+      users: bulkUsers.map((u) => ({ username: u.username, password: u.password })),
+      answersPayload: { 'p6-reg-q1': 'a' },
+      adminToken,
+    });
+    assert.equal(tierRes.errorRatePct, 0);
+    assert.equal(tierRes.submissionDurability.attempted, 10);
+    assert.equal(tierRes.submissionDurability.confirmed, 10);
+    assert.equal(tierRes.submissionDurability.persistedVerified, 10);
+    assert.equal(tierRes.submissionDurability.lost, 0);
   });
 });

@@ -66,7 +66,7 @@ export function validatePostgresConfig(
     return { ok: false, error: 'DATABASE_URL is not a valid PostgreSQL connection URI.' };
   }
 
-  const maxRes = parseBoundedInt(env.PG_POOL_MAX, 10, 1, 100, 'PG_POOL_MAX');
+  const maxRes = parseBoundedInt(env.PG_POOL_MAX, 20, 1, 100, 'PG_POOL_MAX');
   if (!maxRes.ok) return { ok: false, error: (maxRes as { ok: false; error: string }).error };
 
   const connTimeoutRes = parseBoundedInt(env.PG_CONNECTION_TIMEOUT_MS, 12000, 500, 60000, 'PG_CONNECTION_TIMEOUT_MS');

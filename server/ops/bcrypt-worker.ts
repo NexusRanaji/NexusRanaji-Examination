@@ -3,7 +3,7 @@ import { Worker } from 'node:worker_threads';
 import { createRequire } from 'node:module';
 import bcrypt from 'bcryptjs';
 
-const MAX_WORKERS = Math.max(1, Math.min(4, os.cpus().length || 2));
+const MAX_WORKERS = Math.max(2, Math.min(8, os.cpus().length || 4));
 
 const WORKER_CODE = `
 const { parentPort } = require('node:worker_threads');
