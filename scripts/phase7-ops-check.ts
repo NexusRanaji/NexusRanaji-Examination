@@ -94,9 +94,33 @@ export function buildPhase7DryRunChecklist(targetUrl: string) {
   };
 }
 
+export interface SanitizedBackupStatus {
+  ok: boolean;
+  status: 'ok' | 'failed';
+  lastBackupAt: string;
+  sizeBytes: number | null;
+  sha256: string | null;
+}
+
+export function recordBackupStatus(
+  statusInput: SanitizedBackupStatus,
+  statusFilePath = path.resolve(process.cwd(), 'backups', 'last-backup-status.json')
+): void {
+  fs.mkdirSync(path.dirname(statusFilePath), { recursive: true });
+  const sanitized: SanitizedBackupStatus = {
+    ok: Boolean(statusInput.ok),
+    status: statusInput.ok ? 'ok' : 'failed',
+    lastBackupAt: statusInput.lastBackupAt,
+    sizeBytes: typeof statusInput.sizeBytes === 'number' ? statusInput.sizeBytes : null,
+    sha256: typeof statusInput.sha256 === 'string' ? statusInput.sha256 : null,
+  };
+  fs.writeFileSync(statusFilePath, JSON.stringify(sanitized, null, 2), 'utf-8');
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const execute = args.includes('--execute');
+  const recordStatus = args.includes('--record-status');
   const targetIdx = args.indexOf('--target');
   const targetUrl = targetIdx >= 0 && args[targetIdx + 1] ? args[targetIdx + 1] : 'http://127.0.0.1:3000';
   const backupIdx = args.indexOf('--backup');
@@ -113,10 +137,29 @@ async function main() {
   }
   if (backupPath) {
     if (!fs.existsSync(backupPath)) {
+      if (recordStatus) {
+        recordBackupStatus({
+          ok: false,
+          status: 'failed',
+          lastBackupAt: new Date().toISOString(),
+          sizeBytes: null,
+          sha256: null,
+        });
+      }
       console.error(`Backup file not found: ${backupPath}`);
       process.exit(1);
     }
-    report.backupVerification = await verifyPgBackupArchive(backupPath);
+    const ver = await verifyPgBackupArchive(backupPath);
+    report.backupVerification = ver;
+    if (recordStatus) {
+      recordBackupStatus({
+        ok: Boolean(ver.ok),
+        status: ver.ok ? 'ok' : 'failed',
+        lastBackupAt: new Date().toISOString(),
+        sizeBytes: typeof ver.sizeBytes === 'number' ? ver.sizeBytes : null,
+        sha256: typeof ver.sha256 === 'string' ? ver.sha256 : null,
+      });
+    }
   }
 
   console.log(JSON.stringify(report, null, 2));

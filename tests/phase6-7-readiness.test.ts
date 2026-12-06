@@ -1,15 +1,20 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestServer, TestServer } from './helpers/harness.ts';
 import {
   buildPhase6DryRunPlan,
   PHASE6_TIERS,
+  runProgressiveRamp,
   runSyntheticConcurrencyTier,
   summarizeLatencies,
 } from '../scripts/phase6-load-test.ts';
 import {
   buildPhase7DryRunChecklist,
   checkOpsHealth,
+  recordBackupStatus,
 } from '../scripts/phase7-ops-check.ts';
 import { resolveStorageConfig } from '../server/storage/config.ts';
 
@@ -197,5 +202,40 @@ describe('Phase 6 & Phase 7 — Load-Test & Ops Readiness Tooling', () => {
     });
     assert.equal(pgMode.ok, true);
     if (pgMode.ok) assert.equal(pgMode.mode, 'postgres');
+  });
+
+  test('Phase 6 runProgressiveRamp and Phase 7 recordBackupStatus work end-to-end', async () => {
+    // Verify recordBackupStatus writes sanitized status without exposing secrets
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p7-status-'));
+    const statusPath = path.join(tmpDir, 'last-backup-status.json');
+    try {
+      recordBackupStatus(
+        {
+          ok: true,
+          status: 'ok',
+          lastBackupAt: '2026-12-06T17:15:00.000Z',
+          sizeBytes: 12345,
+          sha256: 'abcdef1234567890abcdef1234567890',
+        },
+        statusPath
+      );
+      const written = JSON.parse(fs.readFileSync(statusPath, 'utf-8'));
+      assert.equal(written.ok, true);
+      assert.equal(written.sizeBytes, 12345);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Verify runProgressiveRamp halts cleanly when users < tier (error) or completes when satisfied
+    const ramp = await runProgressiveRamp({
+      baseUrl: server.baseUrl,
+      tiers: [1],
+      examId: 'nonexistent-exam',
+      users: [{ username: 'student.demo', password: 'Student@Nexus2026' }],
+      answersPayload: {},
+      adminToken,
+    });
+    assert.equal(ramp.results.length, 1);
+    assert.equal(ramp.haltedAtTier, 1);
   });
 });

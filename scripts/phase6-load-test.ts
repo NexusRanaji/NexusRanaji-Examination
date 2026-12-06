@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
 export interface TierResult {
   tier: number;
@@ -266,17 +268,50 @@ export function buildPhase6DryRunPlan(targetUrl: string, tiers: number[] = [...P
   };
 }
 
+export async function runProgressiveRamp(options: {
+  baseUrl: string;
+  tiers: number[];
+  examId: string;
+  users: LoadUserCredential[];
+  answersPayload: Record<string, any>;
+  adminToken?: string;
+  maxErrorRatePct?: number;
+}): Promise<{ haltedAtTier: number | null; results: TierResult[] }> {
+  const maxErrorRatePct = options.maxErrorRatePct ?? 0.5;
+  const results: TierResult[] = [];
+  let haltedAtTier: number | null = null;
+
+  for (const tier of options.tiers) {
+    const res = await runSyntheticConcurrencyTier({
+      baseUrl: options.baseUrl,
+      tier,
+      examId: options.examId,
+      users: options.users,
+      answersPayload: options.answersPayload,
+      adminToken: options.adminToken,
+    });
+    results.push(res);
+    if (res.readyzAfter !== 200 || res.submissionDurability.lost > 0 || res.errorRatePct > maxErrorRatePct) {
+      haltedAtTier = tier;
+      break;
+    }
+  }
+  return { haltedAtTier, results };
+}
+
 if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || process.argv[1]?.endsWith('phase6-load-test.ts')) {
   const args = process.argv.slice(2);
   const execute = args.includes('--execute');
   const syntheticOnly = args.includes('--synthetic-only');
-  const targetIdx = args.indexOf('--target');
-  const targetUrl = targetIdx >= 0 && args[targetIdx + 1] ? args[targetIdx + 1] : 'http://127.0.0.1:3000';
-  const tiersIdx = args.indexOf('--tiers');
-  const tiers =
-    tiersIdx >= 0 && args[tiersIdx + 1]
-      ? args[tiersIdx + 1].split(',').map((n) => Number(n.trim())).filter((n) => n > 0)
-      : [...PHASE6_TIERS];
+  const getArg = (flag: string) => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && args[idx + 1] ? args[idx + 1] : '';
+  };
+  const targetUrl = getArg('--target') || 'http://127.0.0.1:3000';
+  const tiersRaw = getArg('--tiers');
+  const tiers = tiersRaw
+    ? tiersRaw.split(',').map((n) => Number(n.trim())).filter((n) => n > 0)
+    : [...PHASE6_TIERS];
 
   if (!execute) {
     console.log(JSON.stringify(buildPhase6DryRunPlan(targetUrl, tiers), null, 2));
@@ -288,6 +323,36 @@ if (import.meta.url === `file://${process.argv[1]?.replace(/\\/g, '/')}` || proc
     process.exit(1);
   }
 
-  console.error('Live execution requires --credentials-file <synthetic-users.json> and --exam-id <synthetic-exam-id>.');
-  process.exit(1);
+  const credsFile = getArg('--credentials-file');
+  const examId = getArg('--exam-id');
+  if (!credsFile || !examId) {
+    console.error('Live execution requires --credentials-file <synthetic-users.json> and --exam-id <synthetic-exam-id>.');
+    process.exit(1);
+  }
+
+  const absCreds = path.resolve(credsFile);
+  if (!fs.existsSync(absCreds)) {
+    console.error(`Credentials file not found: ${absCreds}`);
+    process.exit(1);
+  }
+  const users: LoadUserCredential[] = JSON.parse(fs.readFileSync(absCreds, 'utf-8'));
+  const answersRaw = getArg('--answers-json');
+  const answersPayload = answersRaw ? JSON.parse(answersRaw) : {};
+
+  runProgressiveRamp({
+    baseUrl: targetUrl,
+    tiers,
+    examId,
+    users,
+    answersPayload,
+    adminToken: process.env.NEXUS_ADMIN_TOKEN || undefined,
+  })
+    .then((report) => {
+      console.log(JSON.stringify(report, null, 2));
+      process.exit(report.haltedAtTier === null ? 0 : 1);
+    })
+    .catch((err) => {
+      console.error(err?.message || err);
+      process.exit(1);
+    });
 }

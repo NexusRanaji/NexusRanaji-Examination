@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import * as XLSX from 'xlsx';
 
 export interface RosterEntry {
   name: string;
@@ -191,6 +192,45 @@ function parseCliArgs(argv: string[]) {
   return args;
 }
 
+function pickField(row: Record<string, any>, aliases: string[]): string {
+  const keys = Object.keys(row);
+  for (const alias of aliases) {
+    const found = keys.find((k) => k.trim().toLowerCase() === alias.toLowerCase());
+    if (found && row[found] !== undefined && row[found] !== null && String(row[found]).trim() !== '') {
+      return String(row[found]).trim();
+    }
+  }
+  return '';
+}
+
+export function loadRosterFile(absPath: string): RosterEntry[] {
+  const ext = path.extname(absPath).toLowerCase();
+  if (ext === '.json') {
+    const parsed = JSON.parse(fs.readFileSync(absPath, 'utf-8'));
+    return Array.isArray(parsed) ? parsed : [];
+  }
+  if (ext === '.csv' || ext === '.xlsx' || ext === '.xls') {
+    const xlsxLib = (XLSX as any).default || XLSX;
+    const wb = xlsxLib.readFile(absPath);
+    const firstSheet = wb.SheetNames[0];
+    if (!firstSheet) return [];
+    const rawRows = xlsxLib.utils.sheet_to_json(wb.Sheets[firstSheet], { defval: '' }) as Record<string, any>[];
+    return rawRows.map((row) => ({
+      name: pickField(row, ['Full Name', 'Name', 'Student Name', 'Teacher Name', 'FullName']),
+      role: (pickField(row, ['Role', 'User Role', 'Account Type']).toLowerCase() || 'student') as RosterEntry['role'],
+      username: pickField(row, ['Username', 'User ID', 'Login ID']),
+      email: pickField(row, ['Email', 'Email Address', 'Institutional Email']) || undefined,
+      rollNo: pickField(row, ['Roll Number', 'Roll No', 'Roll', 'RollNo']) || undefined,
+      employeeId: pickField(row, ['Employee ID', 'Emp ID', 'Staff ID', 'EmpID']) || undefined,
+      className: pickField(row, ['Class Name', 'Class', 'Standard', 'Grade']) || undefined,
+      divisionName: pickField(row, ['Division Name', 'Division', 'Section']) || undefined,
+      linkedStudentUsername: pickField(row, ['Linked Student Username', 'Student Username', 'Child Username']) || undefined,
+      linkedStudentRollNo: pickField(row, ['Linked Student Roll No', 'Linked Student Roll Number', 'Student Roll No']) || undefined,
+    }));
+  }
+  throw new Error(`Unsupported roster format "${ext}". Expected .json, .csv, .xlsx, or .xls.`);
+}
+
 export function runCli(argv: string[]): { exitCode: number; summary: string } {
   const args = parseCliArgs(argv);
   const apply = Boolean(args.get('--apply'));
@@ -211,13 +251,13 @@ export function runCli(argv: string[]): { exitCode: number; summary: string } {
     if (!fs.existsSync(abs)) {
       return { exitCode: 1, summary: `Roster file not found: ${abs}` };
     }
-    roster = JSON.parse(fs.readFileSync(abs, 'utf-8'));
+    roster = loadRosterFile(abs);
   } else if (args.get('--sample-dry-run')) {
     roster = buildSyntheticDryRunRoster(sampleCount);
   } else {
     return {
       exitCode: 1,
-      summary: 'Specify --roster <file.json> or --sample-dry-run [--sample-count 60|210].',
+      summary: 'Specify --roster <file.json|csv|xlsx> or --sample-dry-run [--sample-count 60|210].',
     };
   }
 

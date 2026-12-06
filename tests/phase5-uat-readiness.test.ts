@@ -1,8 +1,12 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startTestServer, TestServer } from './helpers/harness.ts';
 import {
   buildSyntheticDryRunRoster,
+  loadRosterFile,
   runCli,
   validatePhase5Roster,
 } from '../scripts/phase5-uat-workflow.ts';
@@ -66,6 +70,30 @@ describe('Phase 5 — School UAT Readiness & 200+ Account Capacity', () => {
     const parsed210 = JSON.parse(dry210.summary);
     assert.equal(parsed210.counts.students, 210);
     assert.equal(parsed210.valid, true);
+  });
+
+  test('Phase 5 roster loader parses CSV rosters with BulkCredentialUploadModal headers', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'p5-csv-'));
+    const csvPath = path.join(tmpDir, 'roster.csv');
+    try {
+      fs.writeFileSync(
+        csvPath,
+        [
+          'Full Name,Role,Username,Roll Number,Class Name,Division Name,Linked Student Username,Linked Student Roll No',
+          'Csv Teacher,teacher,csv.tch1,,,,,',
+          'Csv Student,student,csv.stu1,CSV-4-01,Class 4,Division A,,',
+          'Csv Parent,parent,csv.par1,,,,csv.stu1,CSV-4-01',
+        ].join('\n'),
+        'utf-8'
+      );
+      const entries = loadRosterFile(csvPath);
+      assert.equal(entries.length, 3);
+      const validation = validatePhase5Roster(entries);
+      assert.equal(validation.valid, true);
+      assert.deepEqual(validation.classesCovered, [4]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('Phase 5 roster validator rejects unlinked parents and duplicate usernames', () => {
