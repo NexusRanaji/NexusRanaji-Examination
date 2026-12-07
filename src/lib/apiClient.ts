@@ -16,6 +16,8 @@ export interface ApiResponse<T = any> {
   headers: Headers;
 }
 
+const API_BASE_URL = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
+
 async function request<T = any>(endpoint: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
   const headers = new Headers(options.headers || {});
 
@@ -38,7 +40,7 @@ async function request<T = any>(endpoint: string, options: RequestOptions = {}):
     }
   }
 
-  let url = endpoint;
+  let url = endpoint.startsWith('/') && API_BASE_URL ? `${API_BASE_URL}${endpoint}` : endpoint;
   if (options.params) {
     const searchParams = new URLSearchParams();
     Object.entries(options.params).forEach(([k, v]) => {
