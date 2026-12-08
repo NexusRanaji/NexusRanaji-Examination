@@ -1149,7 +1149,8 @@ function deleteStorageFileIfLocal(imageUrl?: string) {
 
 // Initial Seed Data for Nexus Ranaji English School
 let academicYears = [
-  { id: 'ay-2025-26', name: '2025-2026', isCurrent: true },
+  { id: 'ay-2026-27', name: '2026-2027', isCurrent: true },
+  { id: 'ay-2025-26', name: '2025-2026', isCurrent: false },
   { id: 'ay-2024-25', name: '2024-2025', isCurrent: false },
 ];
 
@@ -11463,7 +11464,7 @@ app.get('/api/admin/reports/school-analytics', requireAuth, requireRole('superad
     boardAffiliation: 'Central Board of Secondary Education (CBSE)',
     affiliationCode: '41029',
     schoolCode: '10482',
-    academicYear: academicYears?.find((ay: any) => ay.isCurrent)?.name || '2025-2026',
+    academicYear: academicYears?.find((ay: any) => ay.isCurrent)?.name || '2026-2027',
   };
 
   res.json({

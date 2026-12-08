@@ -86,7 +86,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               {activeTabTitle || 'Examination System'}
             </h1>
             <p className="text-[10px] text-slate-400 dark:text-slate-500 hidden md:block truncate flex-shrink-0">
-              Nexus Ranaji English School • Academic Session 2025-26
+              Nexus Ranaji English School • Academic Session 2026-27
             </p>
           </div>
         </div>

@@ -61,7 +61,7 @@ export const AcademicBadgesSection: React.FC<AcademicBadgesSectionProps> = ({
       criteria: 'Achieve 90%+ aggregate across official Board or Terminal Examinations.',
       pointsRequired: 500,
       earned: points >= 500 || overallBadges.some((b) => b.name?.includes('Diamond') || b.name?.includes('90%')),
-      earnedDate: 'Academic Term 2025-26',
+      earnedDate: 'Academic Term 2026-27',
       badgeAccent: 'from-cyan-500/20 to-blue-600/20 border-cyan-500/40 text-cyan-600 dark:text-cyan-400',
     },
     {
@@ -73,7 +73,7 @@ export const AcademicBadgesSection: React.FC<AcademicBadgesSectionProps> = ({
       criteria: 'Maintain continuous first-class standing with 75%+ score performance.',
       pointsRequired: 300,
       earned: points >= 300 || overallBadges.some((b) => b.name?.includes('Gold') || b.name?.includes('75%')),
-      earnedDate: 'Academic Term 2025-26',
+      earnedDate: 'Academic Term 2026-27',
       badgeAccent: 'from-amber-500/20 to-yellow-600/20 border-amber-500/40 text-amber-600 dark:text-amber-400',
     },
     {
@@ -432,7 +432,7 @@ export const AcademicBadgesSection: React.FC<AcademicBadgesSectionProps> = ({
                       { align: 'center' }
                     );
                     doc.text(
-                      'and practical assessments for the Academic Session 2025-2026.',
+                      'and practical assessments for the Academic Session 2026-2027.',
                       148.5,
                       121,
                       { align: 'center' }
@@ -511,7 +511,7 @@ export const AcademicBadgesSection: React.FC<AcademicBadgesSectionProps> = ({
                   {currentUser?.name || studentProfile?.name || 'Aarav Sharma'}
                 </h1>
                 <p className="text-xs text-slate-600 max-w-lg mx-auto leading-relaxed pt-2">
-                  Institutional Roll Number <span className="font-bold text-slate-900 font-mono">{currentUser?.rollNo || studentProfile?.rollNo || 'NRES-10A-01'}</span>, enrolled in <span className="font-bold text-slate-900">{currentUser?.className || studentProfile?.className || 'Standard 10 (SSC)'} ({currentUser?.divisionName || studentProfile?.divisionName || 'Division A'})</span>, has successfully fulfilled all syllabus examinations, practical assessments, and evaluation metrics for the Academic Term 2025-2026.
+                  Institutional Roll Number <span className="font-bold text-slate-900 font-mono">{currentUser?.rollNo || studentProfile?.rollNo || 'NRES-10A-01'}</span>, enrolled in <span className="font-bold text-slate-900">{currentUser?.className || studentProfile?.className || 'Standard 10 (SSC)'} ({currentUser?.divisionName || studentProfile?.divisionName || 'Division A'})</span>, has successfully fulfilled all syllabus examinations, practical assessments, and evaluation metrics for the Academic Term 2026-2027.
                 </p>
               </div>
 

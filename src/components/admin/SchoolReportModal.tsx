@@ -65,8 +65,8 @@ export const SchoolReportModal: React.FC<SchoolReportModalProps> = ({
     if (!data) return;
     const rows = [
       ['NEXUS RANAJI ENGLISH MEDIUM HIGH SCHOOL - OFFICIAL EXAMINATION REPORT'],
-      ['Affiliation: CBSE #41029', 'School Code: 10482', 'Academic Year: 2025-2026'],
-      ['Report Ref:', data.reportReferenceNumber || 'NRES/EXAM/2025-26/REP-0492', 'Date:', new Date().toLocaleDateString()],
+      ['Affiliation: CBSE #41029', 'School Code: 10482', 'Academic Year: 2026-2027'],
+      ['Report Ref:', data.reportReferenceNumber || 'NRES/EXAM/2026-27/REP-0492', 'Date:', new Date().toLocaleDateString()],
       [],
       ['--- CLASS & DIVISION PERFORMANCE ---'],
       ['Class', 'Division', 'Enrolled Students', 'Tests Conducted', 'Average Score %', 'Pass Rate %'],
@@ -148,7 +148,7 @@ export const SchoolReportModal: React.FC<SchoolReportModalProps> = ({
 
       doc.setTextColor(148, 163, 184); // Slate-400
       doc.setFontSize(7.5);
-      doc.text(`Ref: ${data.reportReferenceNumber || 'NRES/EXAM/2025-26/REP-0492'} | Academic Year: 2025-2026 | Verified by: ${adminName} | Date: ${generatedDate}`, 14, 30);
+      doc.text(`Ref: ${data.reportReferenceNumber || 'NRES/EXAM/2026-27/REP-0492'} | Academic Year: 2026-2027 | Verified by: ${adminName} | Date: ${generatedDate}`, 14, 30);
 
       // Section 1: Executive Summary KPIs
       let y = 44;
@@ -399,14 +399,14 @@ export const SchoolReportModal: React.FC<SchoolReportModalProps> = ({
                   CBSE Affiliation #41029 &bull; School #10482
                 </span>
                 <span className="text-[11px] font-mono text-slate-400">
-                  Ref: {data?.reportReferenceNumber || 'NRES/EXAM/2025-26/REP-0492'}
+                  Ref: {data?.reportReferenceNumber || 'NRES/EXAM/2026-27/REP-0492'}
                 </span>
               </div>
               <h3 className="font-serif font-bold text-slate-900 dark:text-slate-100 text-lg sm:text-xl mt-0.5">
                 Official Examination &amp; Academic Assessment Report
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Nexus Ranaji English Medium High School &bull; Uniform System of Assessment 2025–2026
+                Nexus Ranaji English Medium High School &bull; Uniform System of Assessment 2026–2027
               </p>
             </div>
           </div>
