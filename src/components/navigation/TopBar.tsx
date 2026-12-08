@@ -17,6 +17,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { UserAvatar } from '../common/UserAvatar';
 import { NotificationCenter } from '../common/NotificationCenter';
 import { AccountDetailsModal } from '../common/AccountDetailsModal';
+import { InstallAppButton } from '../common/InstallAppButton';
 
 interface TopBarProps {
   currentUser: UserCredential;
@@ -93,7 +94,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         {/* Right Section: AI Assistant, Notifications, Theme Switcher & User Avatar (Mobile Screen Friendly) */}
         <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0 shrink-0 ml-1 sm:ml-2">
-          
+          <InstallAppButton />
+
           {/* AI Tutor Button */}
           {onOpenGeminiChat && (
             <button

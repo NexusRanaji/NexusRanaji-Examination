@@ -23,6 +23,7 @@ import { UserCredential } from '../../types';
 import { useTheme } from '../../context/ThemeContext';
 import { setAuthSession } from '../../services/auth';
 import { apiClient } from '../../lib/apiClient';
+import { InstallAppButton } from '../common/InstallAppButton';
 
 interface LoginPageProps {
   onLoginSuccess: (user: UserCredential, token?: string) => void;
@@ -136,6 +137,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+          <InstallAppButton />
           <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/30">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
             Portal Active 2026-27
