@@ -1,19 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Sparkles, 
-  X, 
-  CheckCircle2, 
-  HelpCircle, 
-  AlertCircle, 
-  Save, 
-  BookOpen, 
-  Layers, 
-  Globe, 
-  Award,
+import {
+  Sparkles,
+  X,
+  CheckCircle2,
+  HelpCircle,
+  AlertCircle,
+  Save,
   RefreshCw,
-  Plus,
   Trash2,
-  Edit3
+  Upload,
+  FileText,
+  Clock,
+  Calendar,
 } from 'lucide-react';
 import { Subject, SchoolClass } from '../../types';
 import { apiClient } from '../../lib/apiClient';
@@ -29,10 +27,26 @@ interface AIQuizGeneratorModalProps {
     description: string;
     subjectId: string;
     targetClassId: string;
+    chapterNumber?: string;
+    chapterName?: string;
+    durationMinutes: number;
+    startTime: string;
+    endTime: string;
+    allowedAttempts: number;
+    totalMarks: number;
     questions: any[];
     asDraft: boolean;
   }) => Promise<void>;
 }
+
+const QUESTION_TYPE_OPTIONS = [
+  { id: 'single', label: 'MCQ (4 Options)' },
+  { id: 'true_false', label: 'True / False' },
+  { id: 'short', label: 'Short Answer' },
+  { id: 'fill_blank', label: 'Fill in the Blank' },
+];
+
+const DURATION_OPTIONS = [10, 20, 30, 45, 60];
 
 export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
   isOpen,
@@ -41,6 +55,7 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
   classes,
   onSaveQuestions,
 }) => {
+  const [chapterNumber, setChapterNumber] = useState('1');
   const [chapterName, setChapterName] = useState('');
   const [subjectId, setSubjectId] = useState(subjects[0]?.id || '');
   const [classId, setClassId] = useState(classes[0]?.id || '');
@@ -48,13 +63,30 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
   const [educationalBoard, setEducationalBoard] = useState('CBSE');
   const [difficultyLevel, setDifficultyLevel] = useState<'Easy' | 'Medium' | 'Hard'>('Medium');
   const [totalQuestions, setTotalQuestions] = useState(5);
+  const [totalMarks, setTotalMarks] = useState(20);
+  const [selectedTypes, setSelectedTypes] = useState<string[]>(['single', 'true_false']);
+  const [durationMinutes, setDurationMinutes] = useState<number>(30);
+  const [allowedAttempts, setAllowedAttempts] = useState<number>(1);
+
+  const nowLocal = new Date(Date.now() + 5 * 60 * 1000);
+  const defaultDate = nowLocal.toISOString().slice(0, 10);
+  const defaultStart = nowLocal.toTimeString().slice(0, 5);
+  const defaultEndDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+
+  const [scheduledDate, setScheduledDate] = useState(defaultDate);
+  const [startTimeStr, setStartTimeStr] = useState(defaultStart);
+  const [windowEndDate, setWindowEndDate] = useState(defaultEndDate);
+  const [windowEndTimeStr, setWindowEndTimeStr] = useState('23:59');
+
+  const [pdfFileName, setPdfFileName] = useState<string>('');
+  const [pdfBase64, setPdfBase64] = useState<string>('');
+  const [studyMaterialText, setStudyMaterialText] = useState<string>('');
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [generatedQuiz, setGeneratedQuiz] = useState<any | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
 
-  // Synchronize with classes and subjects as they load asynchronously
   useEffect(() => {
     if (subjects.length > 0 && (!subjectId || !subjects.some((s) => s.id === subjectId))) {
       setSubjectId(subjects[0].id);
@@ -72,10 +104,39 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
   const selectedSubject = subjects.find((s) => s.id === subjectId) || subjects[0];
   const selectedClass = classes.find((c) => c.id === classId) || classes[0];
 
-  const handleGenerate = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleToggleType = (typeId: string) => {
+    setSelectedTypes((prev) => {
+      if (prev.includes(typeId)) {
+        return prev.length > 1 ? prev.filter((t) => t !== typeId) : prev;
+      }
+      return [...prev, typeId];
+    });
+  };
+
+  const handlePdfUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setError('Please select a valid PDF file (.pdf).');
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      setError('PDF file size must be 8 MB or smaller.');
+      return;
+    }
+    setError(null);
+    setPdfFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      setPdfBase64(typeof reader.result === 'string' ? reader.result : '');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleGenerate = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
     if (!chapterName.trim()) {
-      setError('Please provide a chapter or topic name.');
+      setError('Please provide a chapter or lesson name.');
       return;
     }
 
@@ -83,71 +144,141 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
     setIsGenerating(true);
 
     try {
-      const res = await apiClient.post('/api/ai/generate-quiz', {
-        chapterName: chapterName.trim(),
-        subject: selectedSubject?.name || 'General Science',
-        classGrade: selectedClass?.name || 'Standard 10',
-        language,
-        educationalBoard,
-        difficultyLevel,
-        totalQuestions,
-      }, { timeoutMs: 90000 });
+      const res = await apiClient.post(
+        '/api/ai/generate-quiz',
+        {
+          chapterNumber: chapterNumber.trim(),
+          chapterName: chapterName.trim(),
+          subject: selectedSubject?.name || 'General Science',
+          classGrade: selectedClass?.name || 'Standard 10',
+          language,
+          educationalBoard,
+          difficultyLevel,
+          totalQuestions,
+          totalMarks,
+          questionTypes: selectedTypes,
+          pdfBase64: pdfBase64 || undefined,
+          studyMaterialText: studyMaterialText.trim() || undefined,
+        },
+        { timeoutMs: 90000 }
+      );
 
       if (!res.ok) {
-        throw new Error(res.data?.error || 'Failed to generate quiz');
+        throw new Error(res.data?.error || 'AI quiz generation failed.');
       }
 
       setGeneratedQuiz(res.data.quiz);
     } catch (err: any) {
       console.error('Quiz Generation Error:', err);
-      setError(err?.message || 'Failed to automatically generate quiz. Please check API key availability.');
+      setError(
+        err?.message ||
+          'AI provider is currently unavailable. Please verify GEMINI_API_KEY or create questions manually.'
+      );
     } finally {
       setIsGenerating(false);
     }
   };
 
+  const handleEditQuestion = (idx: number, patch: Record<string, any>) => {
+    setGeneratedQuiz((prev: any) => {
+      if (!prev) return prev;
+      const nextQ = [...prev.questions];
+      nextQ[idx] = { ...nextQ[idx], ...patch };
+      return { ...prev, questions: nextQ };
+    });
+  };
+
+  const handleDeleteQuestion = (idx: number) => {
+    setGeneratedQuiz((prev: any) => {
+      if (!prev || prev.questions.length <= 1) return prev;
+      return {
+        ...prev,
+        questions: prev.questions.filter((_: any, i: number) => i !== idx),
+      };
+    });
+  };
+
   const handleSaveToDraft = async (asDraft: boolean) => {
-    if (!generatedQuiz || !generatedQuiz.questions) return;
+    if (!generatedQuiz || !Array.isArray(generatedQuiz.questions)) return;
     setIsSaving(true);
     setError(null);
     try {
       const resolvedSubjectId = subjectId || selectedSubject?.id || subjects[0]?.id || 'sub-phy';
       const resolvedClassId = classId || selectedClass?.id || classes[0]?.id || 'cls-10';
-      const resolvedTitle = (generatedQuiz.title || (chapterName.trim() ? `${chapterName.trim()} Quiz` : 'AI Generated Quiz')).trim();
+      const resolvedTitle = (
+        generatedQuiz.title ||
+        (chapterName.trim() ? `Chapter ${chapterNumber}: ${chapterName.trim()}` : 'AI Chapter Exam')
+      ).trim();
+
+      const startIso = new Date(`${scheduledDate}T${startTimeStr || '09:00'}:00`).toISOString();
+      const endIso = new Date(`${windowEndDate}T${windowEndTimeStr || '23:59'}:00`).toISOString();
+      if (new Date(endIso) <= new Date(startIso)) {
+        throw new Error('Availability window end time must be after the scheduled start time.');
+      }
+
+      const formattedQuestions = generatedQuiz.questions.map((q: any, idx: number) => {
+        const qType = q.type || 'single';
+        if (qType === 'short' || qType === 'fill_blank') {
+          return {
+            id: q.id || `q-gen-${Date.now()}-${idx}`,
+            text: q.questionText || q.text,
+            type: qType,
+            options: [],
+            correctAnswer: String(q.correctAnswer ?? ''),
+            explanation: q.explanation || '',
+            marks: Number(q.marks || q.points || 4),
+            points: Number(q.marks || q.points || 4),
+            difficulty: q.difficulty || difficultyLevel,
+          };
+        }
+
+        const rawOpts = Array.isArray(q.options)
+          ? q.options
+          : qType === 'true_false'
+          ? ['True', 'False']
+          : ['Option A', 'Option B', 'Option C', 'Option D'];
+        const formattedOptions = rawOpts.map((opt: any, oIdx: number) =>
+          typeof opt === 'string' ? { id: `opt-${oIdx + 1}`, text: opt } : opt
+        );
+        const correctIdx =
+          typeof q.correctAnswer === 'number'
+            ? q.correctAnswer
+            : Number(q.correctAnswerIndex ?? 0) || 0;
+
+        return {
+          id: q.id || `q-gen-${Date.now()}-${idx}`,
+          text: q.questionText || q.text,
+          type: qType,
+          options: formattedOptions,
+          correctAnswer: `opt-${correctIdx + 1}`,
+          correctAnswerIndex: correctIdx,
+          explanation: q.explanation || '',
+          marks: Number(q.marks || q.points || 4),
+          points: Number(q.marks || q.points || 4),
+          difficulty: q.difficulty || difficultyLevel,
+        };
+      });
+
+      const computedTotalMarks = formattedQuestions.reduce(
+        (acc: number, q: any) => acc + (Number(q.marks) || 0),
+        0
+      );
 
       await onSaveQuestions({
         title: resolvedTitle,
-        description: generatedQuiz.description || `AI-generated assessment for ${chapterName || 'Standard 10'}`,
+        description:
+          generatedQuiz.description ||
+          `Chapter ${chapterNumber}: ${chapterName} (${selectedSubject?.name || ''})`,
         subjectId: resolvedSubjectId,
         targetClassId: resolvedClassId,
-        questions: generatedQuiz.questions.map((q: any, idx: number) => {
-          const formattedOptions = Array.isArray(q.options)
-            ? q.options.map((opt: any, oIdx: number) => {
-                if (typeof opt === 'string') {
-                  return { id: `opt-${oIdx + 1}`, text: opt };
-                }
-                return opt;
-              })
-            : [];
-          const correctIdx = q.correctAnswerIndex !== undefined ? q.correctAnswerIndex : (q.correctAnswer ?? 0);
-          const correctAnswer = typeof q.correctAnswer === 'string' && q.correctAnswer.startsWith('opt-')
-            ? q.correctAnswer
-            : `opt-${(Number(correctIdx) || 0) + 1}`;
-
-          return {
-            id: `q-gen-${Date.now()}-${idx}`,
-            text: q.questionText || q.text,
-            type: 'single',
-            options: formattedOptions,
-            correctAnswer: correctAnswer,
-            correctAnswerIndex: Number(correctIdx) || 0,
-            explanation: q.explanation || '',
-            marks: q.marks || q.points || 4,
-            points: q.marks || q.points || 4,
-            difficulty: q.difficulty || difficultyLevel,
-            category: 'Multiple Choice',
-          };
-        }),
+        chapterNumber: chapterNumber.trim(),
+        chapterName: chapterName.trim(),
+        durationMinutes,
+        startTime: startIso,
+        endTime: endIso,
+        allowedAttempts,
+        totalMarks: computedTotalMarks,
+        questions: formattedQuestions,
         asDraft,
       });
       onClose();
@@ -161,8 +292,7 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm overflow-y-auto">
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-3xl w-full p-6 sm:p-7 space-y-6 shadow-2xl animate-in zoom-in-95 duration-100 my-8 max-h-[90vh] flex flex-col">
-        {/* Header */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-4xl w-full p-6 sm:p-7 space-y-5 shadow-2xl my-6 max-h-[92vh] flex flex-col">
         <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800 shrink-0">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-2xl bg-amber-500/20 border border-amber-500/30 text-amber-600 dark:text-amber-400 flex items-center justify-center">
@@ -170,72 +300,40 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
             </div>
             <div>
               <h3 className="font-serif font-bold text-slate-900 dark:text-slate-100 text-lg">
-                AI Automatic Quiz Generator
+                AI Chapter-Wise Quiz Generator
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Provide chapter or unit name, and Gemini generates syllabus-aligned questions with answer keys &amp; explanations.
+                Upload PDF study material, configure schedule &amp; duration, preview/edit questions, and publish.
               </p>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+            className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Scrollable Body */}
-        <div className="overflow-y-auto flex-1 space-y-6 pr-1">
+        <div className="overflow-y-auto flex-1 space-y-5 pr-1">
           {error && (
-            <div className="p-3.5 bg-rose-500/10 border border-rose-500/20 rounded-xl text-xs text-rose-600 dark:text-rose-400 flex items-center gap-2">
+            <div className="p-3.5 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{error}</span>
             </div>
           )}
 
-          {/* Form */}
           <form onSubmit={handleGenerate} className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Chapter or Topic Name *
-                </label>
-                <input
-                  type="text"
-                  placeholder="e.g., Chemical Reactions and Equations"
-                  value={chapterName}
-                  onChange={(e) => setChapterName(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Target Subject *
-                </label>
-                <select
-                  value={subjectId}
-                  onChange={(e) => setSubjectId(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                >
-                  {subjects.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.name} ({s.code})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Target Class Grade *
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Class / Standard
                 </label>
                 <select
                   value={classId}
                   onChange={(e) => setClassId(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
                 >
                   {classes.map((c) => (
                     <option key={c.id} value={c.id}>
@@ -244,160 +342,336 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
                   ))}
                 </select>
               </div>
-
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Educational Board
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Subject
                 </label>
                 <select
-                  value={educationalBoard}
-                  onChange={(e) => setEducationalBoard(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
+                  value={subjectId}
+                  onChange={(e) => setSubjectId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
                 >
-                  <option value="CBSE">CBSE (Central Board)</option>
-                  <option value="ICSE">ICSE</option>
-                  <option value="State Board">State Board</option>
-                  <option value="International Baccalaureate">IB / Cambridge</option>
+                  {subjects.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
                 </select>
               </div>
-
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Language Medium
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Chapter / Lesson No.
                 </label>
-                <select
-                  value={language}
-                  onChange={(e) => setLanguage(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                >
-                  <option value="English">English</option>
-                  <option value="Hindi">Hindi</option>
-                  <option value="Marathi">Marathi</option>
-                </select>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Difficulty
-                  </label>
-                  <select
-                    value={difficultyLevel}
-                    onChange={(e) => setDifficultyLevel(e.target.value as any)}
-                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                  >
-                    <option value="Easy">Easy</option>
-                    <option value="Medium">Medium</option>
-                    <option value="Hard">Hard</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Questions Count
-                  </label>
-                  <select
-                    value={totalQuestions}
-                    onChange={(e) => setTotalQuestions(parseInt(e.target.value, 10))}
-                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2.5 text-xs text-slate-800 dark:text-slate-200 outline-none focus:border-amber-500"
-                  >
-                    <option value={3}>3 Questions (Quick Test)</option>
-                    <option value={5}>5 Questions (Standard)</option>
-                    <option value={10}>10 Questions (Comprehensive)</option>
-                  </select>
-                </div>
+                <input
+                  type="text"
+                  value={chapterNumber}
+                  onChange={(e) => setChapterNumber(e.target.value)}
+                  placeholder="e.g. 4"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
               </div>
             </div>
 
-            <button
-              type="submit"
-              disabled={isGenerating}
-              className="w-full py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl transition-colors disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer shadow-sm shadow-amber-500/20"
-            >
-              {isGenerating ? (
-                <>
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                  <span>Synthesizing syllabus questions &amp; answer keys with Gemini AI...</span>
-                </>
-              ) : (
-                <>
-                  <Sparkles className="w-4 h-4" />
-                  <span>Generate Quiz with AI</span>
-                </>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Chapter Name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={chapterName}
+                  onChange={(e) => setChapterName(e.target.value)}
+                  placeholder="e.g. Quadratic Equations / Light Reflection"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Upload Chapter PDF (Study Material)
+                </label>
+                <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-dashed border-amber-500/50 bg-amber-500/5 hover:bg-amber-500/10 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
+                  <Upload className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="truncate">
+                    {pdfFileName ? pdfFileName : 'Choose PDF file (.pdf)...'}
+                  </span>
+                  <input type="file" accept=".pdf,application/pdf" onChange={handlePdfUpload} className="hidden" />
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Optional Pasted Chapter Notes / Excerpt
+              </label>
+              <textarea
+                rows={2}
+                value={studyMaterialText}
+                onChange={(e) => setStudyMaterialText(e.target.value)}
+                placeholder="Paste chapter notes if not uploading a PDF (questions will stay strictly grounded in uploaded material)..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Questions
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={totalQuestions}
+                  onChange={(e) => setTotalQuestions(Math.max(1, Number(e.target.value) || 5))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Total Marks
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={totalMarks}
+                  onChange={(e) => setTotalMarks(Math.max(1, Number(e.target.value) || 20))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Difficulty
+                </label>
+                <select
+                  value={difficultyLevel}
+                  onChange={(e) => setDifficultyLevel(e.target.value as any)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                >
+                  <option value="Easy">Easy</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Hard">Hard</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Duration (Minutes)
+                </label>
+                <select
+                  value={durationMinutes}
+                  onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                >
+                  {DURATION_OPTIONS.map((d) => (
+                    <option key={d} value={d}>
+                      {d} Minutes
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-5 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Scheduled Date
+                </label>
+                <input
+                  type="date"
+                  value={scheduledDate}
+                  onChange={(e) => setScheduledDate(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Start Time
+                </label>
+                <input
+                  type="time"
+                  value={startTimeStr}
+                  onChange={(e) => setStartTimeStr(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Window End Date
+                </label>
+                <input
+                  type="date"
+                  value={windowEndDate}
+                  onChange={(e) => setWindowEndDate(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Window End Time
+                </label>
+                <input
+                  type="time"
+                  value={windowEndTimeStr}
+                  onChange={(e) => setWindowEndTimeStr(e.target.value)}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Allowed Attempts
+                </label>
+                <select
+                  value={allowedAttempts}
+                  onChange={(e) => setAllowedAttempts(Number(e.target.value))}
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+                >
+                  <option value={1}>1 Attempt</option>
+                  <option value={2}>2 Attempts</option>
+                  <option value={3}>3 Attempts</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                Question Types
+              </label>
+              <div className="flex flex-wrap gap-2">
+                {QUESTION_TYPE_OPTIONS.map((qt) => {
+                  const active = selectedTypes.includes(qt.id);
+                  return (
+                    <button
+                      key={qt.id}
+                      type="button"
+                      onClick={() => handleToggleType(qt.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-amber-500 text-slate-950 border-amber-500'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      {qt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3 pt-1">
+              <button
+                type="submit"
+                disabled={isGenerating}
+                className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 hover:from-amber-400 hover:to-amber-500 text-slate-950 font-bold text-xs flex items-center gap-2 shadow-md cursor-pointer disabled:opacity-60"
+              >
+                {isGenerating ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    Generating Questions...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" />
+                    {generatedQuiz ? 'Regenerate Questions' : 'Generate Chapter Quiz'}
+                  </>
+                )}
+              </button>
+              {pdfFileName && (
+                <span className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1 font-medium">
+                  <FileText className="w-3.5 h-3.5" /> Grounded in: {pdfFileName}
+                </span>
               )}
-            </button>
+            </div>
           </form>
 
-          {/* Generated Quiz Preview */}
-          {generatedQuiz && (
+          {generatedQuiz && Array.isArray(generatedQuiz.questions) && (
             <div className="space-y-4 pt-4 border-t border-slate-200 dark:border-slate-800">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
-                  <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 uppercase tracking-wider">
-                    Generation Successful
-                  </span>
-                  <h4 className="font-serif font-bold text-slate-900 dark:text-slate-100 text-base">
-                    {generatedQuiz.title}
+                  <h4 className="font-bold text-sm text-slate-900 dark:text-slate-100">
+                    Preview &amp; Edit Questions ({generatedQuiz.questions.length})
                   </h4>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {generatedQuiz.description} ({generatedQuiz.questions?.length || 0} Questions)
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-3">
+                    <span className="flex items-center gap-1"><Clock className="w-3 h-3" /> {durationMinutes} mins</span>
+                    <span className="flex items-center gap-1"><Calendar className="w-3 h-3" /> {scheduledDate} {startTimeStr}</span>
                   </p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <span className="text-xs px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-400 border border-amber-500/30 font-semibold">
-                    {generatedQuiz.difficulty}
-                  </span>
                 </div>
               </div>
 
-              {/* Questions List */}
               <div className="space-y-3">
-                {generatedQuiz.questions?.map((q: any, qIdx: number) => (
+                {generatedQuiz.questions.map((q: any, idx: number) => (
                   <div
-                    key={qIdx}
-                    className="p-4 bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 rounded-2xl space-y-3"
+                    key={q.id || idx}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5"
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <div className="font-bold text-xs text-slate-900 dark:text-slate-100 flex-1">
-                        <span className="mr-1.5 text-amber-600 dark:text-amber-400">Q{qIdx + 1}.</span>
-                        <MathRenderer content={q.questionText || q.text} inline />
-                      </div>
-                      <span className="text-[10px] font-semibold text-slate-400 shrink-0">
-                        {q.marks || q.points || 1} Mark
+                      <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
+                        Q{idx + 1} ({q.type || 'single'})
                       </span>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min={1}
+                          value={q.marks || q.points || 4}
+                          onChange={(e) =>
+                            handleEditQuestion(idx, {
+                              marks: Math.max(1, Number(e.target.value) || 1),
+                              points: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-16 px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-center"
+                          title="Marks"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteQuestion(idx)}
+                          className="p-1 text-rose-500 hover:bg-rose-500/10 rounded-lg cursor-pointer"
+                          title="Remove question"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                      {q.options?.map((opt: string, optIdx: number) => {
-                        const isCorrect = optIdx === (q.correctAnswerIndex !== undefined ? q.correctAnswerIndex : q.correctAnswer);
-                        return (
-                          <div
-                            key={optIdx}
-                            className={`p-2.5 rounded-xl border flex items-center gap-2 ${
-                              isCorrect
-                                ? 'bg-emerald-500/10 border-emerald-500/40 text-emerald-800 dark:text-emerald-300 font-medium'
-                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-                            }`}
-                          >
-                            <span className="w-5 h-5 rounded-full bg-slate-200 dark:bg-slate-800 text-[10px] flex items-center justify-center font-bold shrink-0">
-                              {String.fromCharCode(65 + optIdx)}
-                            </span>
-                            <div className="flex-1 min-w-0">
-                              <MathRenderer content={opt} inline />
-                            </div>
-                            {isCorrect && (
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 ml-auto shrink-0" />
-                            )}
+                    <textarea
+                      rows={2}
+                      value={q.text || q.questionText || ''}
+                      onChange={(e) =>
+                        handleEditQuestion(idx, { text: e.target.value, questionText: e.target.value })
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                    />
+                    <div className="text-xs text-slate-600 dark:text-slate-400">
+                      <MathRenderer content={q.text || q.questionText || ''} />
+                    </div>
+
+                    {Array.isArray(q.options) && q.options.length > 0 && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {q.options.map((opt: any, oIdx: number) => (
+                          <div key={oIdx} className="flex items-center gap-2">
+                            <input
+                              type="radio"
+                              name={`correct-${idx}`}
+                              checked={Number(q.correctAnswer ?? 0) === oIdx}
+                              onChange={() =>
+                                handleEditQuestion(idx, {
+                                  correctAnswer: oIdx,
+                                  correctAnswerIndex: oIdx,
+                                })
+                              }
+                            />
+                            <input
+                              type="text"
+                              value={typeof opt === 'string' ? opt : opt?.text || ''}
+                              onChange={(e) => {
+                                const nextOpts = [...q.options];
+                                nextOpts[oIdx] = e.target.value;
+                                handleEditQuestion(idx, { options: nextOpts });
+                              }}
+                              className="flex-1 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                            />
                           </div>
-                        );
-                      })}
-                    </div>
-
-                    {q.explanation && (
-                      <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-amber-500/5 dark:bg-amber-500/10 p-3 rounded-xl border border-amber-500/20">
-                        <strong className="text-amber-700 dark:text-amber-400 font-semibold block mb-1">Teacher Explanation: </strong>
-                        <MathRenderer content={q.explanation} />
+                        ))}
                       </div>
                     )}
                   </div>
@@ -407,25 +681,25 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
           )}
         </div>
 
-        {/* Footer Actions */}
         {generatedQuiz && (
-          <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-end gap-3 shrink-0">
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200 dark:border-slate-800 shrink-0">
             <button
+              type="button"
+              disabled={isSaving}
               onClick={() => handleSaveToDraft(true)}
-              disabled={isSaving}
-              className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-200 text-xs font-semibold rounded-xl transition-colors cursor-pointer flex items-center gap-1.5"
+              className="px-4 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
             >
-              <Save className="w-4 h-4 text-amber-500" />
-              <span>Save as Draft Exam</span>
+              <Save className="w-3.5 h-3.5" />
+              Save as Draft
             </button>
-
             <button
-              onClick={() => handleSaveToDraft(false)}
+              type="button"
               disabled={isSaving}
-              className="px-5 py-2.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs rounded-xl transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm shadow-amber-500/20"
+              onClick={() => handleSaveToDraft(false)}
+              className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-md cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Publish as Active Exam</span>
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              Publish Chapter Exam
             </button>
           </div>
         )}

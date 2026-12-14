@@ -38,6 +38,7 @@ import { NoticeBoardWidget } from '../common/NoticeBoardWidget';
 import { StudentProgressChart } from '../analytics/StudentProgressChart';
 import { MathRenderer } from '../common/MathRenderer';
 import { ExamReviewModal } from '../student/ExamReviewModal';
+import { AcademicBadgesSection, HonorsPayload } from '../student/AcademicBadgesSection';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
@@ -88,6 +89,7 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
 
   // Review modal state for examining student answer sheets
   const [reviewExamId, setReviewExamId] = useState<string | null>(null);
+  const [childHonors, setChildHonors] = useState<HonorsPayload | null>(null);
 
   // Material filters
   const [materialSearch, setMaterialSearch] = useState('');
@@ -155,6 +157,9 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
           setSelectedChildId(targetId);
           fetchChildDetails(targetId);
           fetchRecipients(targetId);
+          apiClient.get(`/api/parent/children/${targetId}/honors`).then((hRes) => {
+            if (hRes.ok && hRes.data) setChildHonors(hRes.data);
+          }).catch(() => undefined);
         }
       } else {
         setLoadError(cRes.data?.error || 'Failed to load linked student records.');
@@ -707,6 +712,20 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
             title={`${selectedChild?.name || 'Student'}'s Academic Progress & Test Score Trend`}
             subtitle="Longitudinal performance metrics, test score trajectories, and proficiency trends over time"
           />
+
+          {/* Read-Only Honors, Badges & Official Certificates for Linked Child */}
+          <div className="space-y-3">
+            <h3 className="font-serif font-bold text-slate-900 dark:text-slate-100 text-base">
+              {selectedChild?.name ? `${selectedChild.name}'s` : "Child's"} Badges, Subject Completion &amp; Certificates
+            </h3>
+            <AcademicBadgesSection
+              studentProfile={selectedChild}
+              currentUser={selectedChild}
+              scholarTier={{ title: 'Verified Record', badge: 'Academic Record', points: 0 }}
+              honors={childHonors}
+              readOnly
+            />
+          </div>
         </div>
       )}
 

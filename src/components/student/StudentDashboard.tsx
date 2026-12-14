@@ -40,7 +40,7 @@ import { MathRenderer } from '../common/MathRenderer';
 import { ExamTestingEngine } from './ExamTestingEngine';
 import { ExamReviewModal } from './ExamReviewModal';
 import { StudentAIChatbot } from './StudentAIChatbot';
-import { AcademicBadgesSection } from './AcademicBadgesSection';
+import { AcademicBadgesSection, HonorsPayload } from './AcademicBadgesSection';
 import { NoticeBoardWidget } from '../common/NoticeBoardWidget';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
@@ -87,6 +87,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [exams, setExams] = useState<any[]>([]);
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [studentProfile, setStudentProfile] = useState<any | null>(null);
+  const [honors, setHonors] = useState<HonorsPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -116,10 +117,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     try {
       setLoading(true);
       setLoadError(null);
-      const [exRes, matRes, profRes] = await Promise.all([
+      const [exRes, matRes, profRes, honorsRes] = await Promise.all([
         apiClient.get('/api/student/exams'),
         apiClient.get('/api/materials'),
         apiClient.get('/api/student/profile'),
+        apiClient.get('/api/student/honors'),
       ]);
 
       if (exRes.ok && exRes.data) {
@@ -132,6 +134,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
       }
       if (profRes.ok && profRes.data) {
         setStudentProfile(profRes.data);
+      }
+      if (honorsRes.ok && honorsRes.data) {
+        setHonors(honorsRes.data);
       }
     } catch (err: any) {
       console.error('Failed to load student data:', err);
@@ -919,6 +924,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           scholarTier={scholarTier}
           testBadges={testBadges}
           overallBadges={overallBadges}
+          honors={honors}
         />
       )}
 

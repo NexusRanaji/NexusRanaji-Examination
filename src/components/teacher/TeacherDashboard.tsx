@@ -450,6 +450,13 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
     description: string;
     subjectId: string;
     targetClassId: string;
+    chapterNumber?: string;
+    chapterName?: string;
+    durationMinutes: number;
+    startTime: string;
+    endTime: string;
+    allowedAttempts: number;
+    totalMarks: number;
     questions: any[];
     asDraft: boolean;
   }) => {
@@ -459,19 +466,23 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
     const newExamPayload = {
       title: resolvedTitle,
-      description: quizData.description || 'AI-generated assessment',
+      description: quizData.description || 'AI-generated chapter assessment',
       subjectId: resolvedSubject,
       classId: resolvedClass,
       targetClassId: resolvedClass,
       divisionId: 'all',
       targetDivisionId: 'all',
       teacherId: currentUser.id,
-      durationMinutes: 30,
-      startTime: new Date().toISOString(),
-      endTime: new Date(Date.now() + 86400000 * 7).toISOString(),
+      chapterNumber: quizData.chapterNumber,
+      chapterName: quizData.chapterName,
+      durationMinutes: quizData.durationMinutes || 30,
+      startTime: quizData.startTime || new Date().toISOString(),
+      endTime: quizData.endTime || new Date(Date.now() + 86400000 * 7).toISOString(),
+      allowedAttempts: quizData.allowedAttempts || 1,
+      aiGenerated: true,
       status: quizData.asDraft ? 'draft' : 'published',
       questions: quizData.questions,
-      totalMarks: quizData.questions.reduce((acc, q) => acc + (Number(q.points ?? q.marks ?? 4)), 0),
+      totalMarks: quizData.totalMarks || quizData.questions.reduce((acc, q) => acc + (Number(q.points ?? q.marks ?? 4)), 0),
       passingScore: 40,
       createdBy: currentUser.id,
       authorName: currentUser.name,

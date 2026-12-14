@@ -30,6 +30,13 @@ import { AppDatabaseError } from './server/postgres/index.ts';
 import { opsLogger, sanitizeLogText } from './server/ops/logger.ts';
 import { comparePasswordAsync, hashPasswordAsync } from './server/ops/bcrypt-worker.ts';
 import { opsMetrics } from './server/ops/metrics.ts';
+import { extractTextFromPdfBuffer } from './server/services/pdf-extractor.ts';
+import {
+  DEFAULT_COURSE_COMPLETION_CRITERIA,
+  evaluateStudentHonors,
+  IssuedCertificateRecord,
+  normalizeCourseCriteria,
+} from './server/services/honors.ts';
 
 declare global {
   namespace Express {
@@ -467,188 +474,188 @@ MATHEMATICAL EQUATIONS & DATA REPRESENTATION:
    */
   public async generateQuiz(params: {
     chapterName: string;
+    chapterNumber?: string;
     subject: string;
     classGrade: string;
     language?: string;
     educationalBoard: string;
     difficultyLevel: 'Easy' | 'Medium' | 'Hard' | 'Mixed';
     totalQuestions: number;
+    questionTypes?: string[];
+    totalMarks?: number;
+    studyMaterialText?: string;
   }): Promise<{
     title: string;
     description: string;
     board: string;
     difficulty: string;
+    groundedInMaterial: boolean;
     questions: Array<{
       id: string;
       text: string;
+      questionText?: string;
+      type: string;
       options: string[];
-      correctAnswer: number;
+      correctAnswer: any;
+      correctAnswerIndex?: number;
       explanation: string;
       points: number;
+      marks?: number;
       difficulty: string;
     }>;
   }> {
     const {
       chapterName,
+      chapterNumber,
       subject,
       classGrade,
       language = 'English',
       educationalBoard,
       difficultyLevel,
       totalQuestions = 5,
+      questionTypes = ['single'],
+      totalMarks,
+      studyMaterialText,
     } = params;
 
-    const systemPrompt = `You are an expert curriculum test designer and academician for ${educationalBoard}, preparing high-standard examination papers for ${classGrade} students in ${language}.
-Your task is to generate exactly ${totalQuestions} multiple-choice questions for the chapter "${chapterName}" in the subject "${subject}".
+    const cleanMaterial = (studyMaterialText || '').trim();
+    const allowedTypes = Array.isArray(questionTypes) && questionTypes.length > 0
+      ? questionTypes.map((t) => normalizeQuestionType(t))
+      : ['single'];
+    const targetTotalMarks = totalMarks && totalMarks > 0 ? totalMarks : totalQuestions * 4;
+    const baseMarksPerQ = Math.max(1, Math.floor(targetTotalMarks / Math.max(1, totalQuestions)));
+    const chapterHeading = chapterNumber ? `Chapter ${chapterNumber}: ${chapterName}` : chapterName;
+
+    const groundingInstruction = cleanMaterial
+      ? `\n\nSTRICT MATERIAL GROUNDING REQUIREMENT:\nYou MUST base every question, option, answer, and explanation ONLY on the uploaded study material excerpt below. Do NOT invent facts outside this excerpt.\n--- UPLOADED STUDY MATERIAL ---\n${cleanMaterial.slice(0, 18000)}\n--- END MATERIAL ---`
+      : '';
+
+    const systemPrompt = `You are an expert curriculum test designer for ${educationalBoard}, preparing examination questions for ${classGrade} students in ${language}.
+Generate exactly ${totalQuestions} questions for "${chapterHeading}" in "${subject}".
 Difficulty: ${difficultyLevel}.
+Requested question types (distribute across these): ${allowedTypes.join(', ')}.
+Target total marks: ${targetTotalMarks} (approx ${baseMarksPerQ} marks per question).${groundingInstruction}
 
 OUTPUT FORMAT REQUIREMENT:
-You MUST respond with pure JSON only (no markdown backticks, no wrapping text).
-The JSON schema must be:
+Respond with pure JSON only (no markdown backticks).
+Schema:
 {
-  "title": "Unit Examination: ${chapterName}",
-  "description": "Comprehensive evaluation of ${chapterName} (${subject}) aligned with ${educationalBoard} standards.",
+  "title": "Chapter Examination: ${chapterHeading}",
+  "description": "Evaluation of ${chapterHeading} (${subject}) aligned with ${educationalBoard} standards.",
   "questions": [
     {
       "id": "q1",
-      "text": "The full question text here",
-      "options": [
-        "Option A text",
-        "Option B text",
-        "Option C text",
-        "Option D text"
-      ],
+      "type": "single",
+      "text": "Question text",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctAnswer": 0,
-      "explanation": "Detailed pedagogical explanation of why option A is correct and why other options are incorrect.",
-      "points": 4,
+      "explanation": "Explanation referencing the chapter/material.",
+      "points": ${baseMarksPerQ},
       "difficulty": "${difficultyLevel === 'Mixed' ? 'Medium' : difficultyLevel}"
     }
   ]
 }
 
-RULES:
-- 'correctAnswer' must be the 0-based index of the correct option (0, 1, 2, or 3).
-- Exactly 4 options per question.
-- Questions must be conceptually sound, factually accurate according to ${educationalBoard} textbook syllabus, and unambiguous.
-- MATHEMATICAL & SCIENTIFIC FORMULA REPRESENTATION:
-  * Whenever questions, options, or explanations involve math, physics, chemistry, or scientific formulas, format them in standard LaTeX wrapped in $...$ (e.g. $x^2 - 4x + 3 = 0$, $\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$, $\\text{H}_2\\text{O}$, $9.8\\text{ m/s}^2$).
-  * This guarantees formulas render cleanly and beautifully for students and teachers.
-- Include clear explanation for each question so teachers can evaluate and students can learn from mistakes.`;
+TYPE RULES:
+- For "single" (MCQ): 4 options, correctAnswer is 0-based index (0..3).
+- For "true_false": options MUST be ["True", "False"], correctAnswer is 0 (True) or 1 (False).
+- For "short" or "fill_blank": options can be [], correctAnswer is a concise expected answer string.
+- Format math/science formulas in LaTeX $...$.`;
 
+    const jsonText = await this.generateWithModelFallback({
+      systemInstruction: systemPrompt,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Generate exactly ${totalQuestions} questions (${allowedTypes.join(', ')}) for ${chapterHeading}, Subject: "${subject}", Class: "${classGrade}", Board: "${educationalBoard}", Language: "${language}", Difficulty: "${difficultyLevel}".`,
+            },
+          ],
+        },
+      ],
+      responseMimeType: 'application/json',
+      temperature: 0.2,
+    });
+
+    const cleaned = (jsonText || '')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let parsed: any = null;
     try {
-      const jsonText = await this.generateWithModelFallback({
-        systemInstruction: systemPrompt,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: `Generate exactly ${totalQuestions} curriculum exam questions for Chapter: "${chapterName}", Subject: "${subject}", Class: "${classGrade}", Board: "${educationalBoard}", Language: "${language}", Level: "${difficultyLevel}".`,
-              },
-            ],
-          },
-        ],
-        responseMimeType: 'application/json',
-        temperature: 0.25,
-      });
+      parsed = JSON.parse(cleaned);
+    } catch {
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (match) {
+        parsed = JSON.parse(match[0]);
+      } else {
+        throw new Error('AI provider returned invalid JSON output.');
+      }
+    }
 
-      // Strip potential markdown code fences: ```json ... ```
-      const cleaned = (jsonText || '')
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
+    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+      throw new Error('AI provider returned an empty question list.');
+    }
 
-      let parsed: any = null;
-      try {
-        parsed = JSON.parse(cleaned);
-      } catch (parseErr) {
-        const match = cleaned.match(/\{[\s\S]*\}/);
-        if (match) {
-          parsed = JSON.parse(match[0]);
-        } else {
-          throw new Error('Could not parse JSON from model output');
-        }
+    const questions = parsed.questions.slice(0, totalQuestions).map((q: any, idx: number) => {
+      const qType = normalizeQuestionType(q.type || allowedTypes[idx % allowedTypes.length] || 'single');
+      const qText = String(q.questionText || q.text || `Question ${idx + 1}`).trim();
+      let options: string[] = [];
+      let correctAnswer: any = 0;
+
+      if (qType === 'true_false') {
+        options = ['True', 'False'];
+        const rawAns = String(q.correctAnswer ?? q.correctAnswerIndex ?? '0').toLowerCase();
+        correctAnswer = rawAns === '1' || rawAns === 'false' ? 1 : 0;
+      } else if (qType === 'short' || qType === 'fill_blank' || qType === 'numerical' || qType === 'subjective') {
+        options = [];
+        correctAnswer = String(q.correctAnswer ?? q.expectedAnswer ?? '').trim();
+      } else {
+        options =
+          Array.isArray(q.options) && q.options.length >= 2
+            ? q.options.slice(0, 4).map((opt: any) => String(opt))
+            : ['Option A', 'Option B', 'Option C', 'Option D'];
+        while (options.length < 4) options.push(`Option ${String.fromCharCode(65 + options.length)}`);
+        const rawIdx = typeof q.correctAnswer === 'number' ? q.correctAnswer : Number(q.correctAnswerIndex ?? 0);
+        correctAnswer = Number.isFinite(rawIdx) && rawIdx >= 0 && rawIdx < options.length ? rawIdx : 0;
       }
 
-      if (!parsed || !Array.isArray(parsed.questions)) {
-        throw new Error('Invalid JSON structure returned by model');
-      }
-
-      // Format and ensure consistency with both property name conventions
-      const questions = parsed.questions.map((q: any, idx: number) => {
-        const qText = q.questionText || q.text || `Question ${idx + 1}`;
-        const options = Array.isArray(q.options) && q.options.length === 4
-          ? q.options.map((opt: any) => String(opt))
-          : ['Option A', 'Option B', 'Option C', 'Option D'];
-
-        const correctIdx =
-          typeof q.correctAnswer === 'number' && q.correctAnswer >= 0 && q.correctAnswer <= 3
-            ? q.correctAnswer
-            : typeof q.correctAnswerIndex === 'number' && q.correctAnswerIndex >= 0 && q.correctAnswerIndex <= 3
-            ? q.correctAnswerIndex
-            : 0;
-
-        const explanation = q.explanation || 'Refer to the textbook concept notes.';
-        const marks = typeof q.marks === 'number' ? q.marks : typeof q.points === 'number' ? q.points : 5;
-        const diff =
-          q.difficulty ||
-          (difficultyLevel === 'Mixed' ? (idx % 3 === 0 ? 'Easy' : idx % 3 === 1 ? 'Medium' : 'Hard') : difficultyLevel);
-
-        return {
-          id: `ai-q-${Date.now()}-${idx + 1}`,
-          text: qText,
-          questionText: qText,
-          options,
-          correctAnswer: correctIdx,
-          correctAnswerIndex: correctIdx,
-          explanation,
-          points: marks,
-          marks,
-          difficulty: diff,
-        };
-      });
-
-      // Enforce strict uniqueness validation on AI-generated questions
-      let validatedQuestions = questions;
-      try {
-        if (questions.length < totalQuestions) {
-          throw new Error(`AI generated ${questions.length} questions, expected ${totalQuestions}`);
-        }
-        validateQuizUniqueness(questions.slice(0, totalQuestions));
-        validatedQuestions = questions.slice(0, totalQuestions);
-      } catch (validationErr: any) {
-        console.warn('[Gemini AI Service] AI generated questions failed uniqueness validation, falling back to curriculum question bank:', validationErr.message);
-        return getCurriculumQuiz({
-          chapterName,
-          subject,
-          classGrade,
-          language,
-          educationalBoard,
-          difficultyLevel,
-          totalQuestions,
-        });
-      }
+      const explanation = String(q.explanation || 'Refer to the uploaded chapter material.').trim();
+      const marks = idx === totalQuestions - 1
+        ? Math.max(1, targetTotalMarks - baseMarksPerQ * (totalQuestions - 1))
+        : baseMarksPerQ;
+      const diff =
+        q.difficulty ||
+        (difficultyLevel === 'Mixed' ? (idx % 3 === 0 ? 'Easy' : idx % 3 === 1 ? 'Medium' : 'Hard') : difficultyLevel);
 
       return {
-        title: parsed.title || `${subject}: ${chapterName} Assessment`,
-        description: parsed.description || `Assessment paper for ${classGrade} aligned with ${educationalBoard}.`,
-        board: educationalBoard,
-        difficulty: difficultyLevel,
-        questions: validatedQuestions,
+        id: `ai-q-${Date.now()}-${idx + 1}`,
+        text: qText,
+        questionText: qText,
+        type: qType,
+        options,
+        correctAnswer,
+        correctAnswerIndex: typeof correctAnswer === 'number' ? correctAnswer : 0,
+        explanation,
+        points: marks,
+        marks,
+        difficulty: diff,
       };
-    } catch (err: any) {
-      console.warn('[Gemini AI Service] Quiz generation falling back to curriculum syllabus:', err?.message || err);
-      return getCurriculumQuiz({
-        chapterName,
-        subject,
-        classGrade,
-        language,
-        educationalBoard,
-        difficultyLevel,
-        totalQuestions,
-      });
-    }
+    });
+
+    return {
+      title: parsed.title || `Chapter Examination: ${chapterHeading}`,
+      description:
+        parsed.description ||
+        `Evaluation of ${chapterHeading} (${subject}) aligned with ${educationalBoard} standards.`,
+      board: educationalBoard,
+      difficulty: difficultyLevel,
+      groundedInMaterial: Boolean(cleanMaterial),
+      questions,
+    };
   }
 
   /**
@@ -1614,7 +1621,11 @@ let schoolNotices: any[] = [
 ];
 
 // Academic Standing & Badge Threshold Configurations
-let academicConfig = {
+let academicConfig: any = {
+  bronzeMinPercentage: 60,
+  silverMinPercentage: 75,
+  goldMinPercentage: 90,
+  courseCompletionCriteria: { ...DEFAULT_COURSE_COMPLETION_CRITERIA },
   testBadges: [
     { id: 'tb-1', name: 'Centurion (100%)', minPercentage: 100, description: 'Flawless 100% score on unit or term assessment', iconName: 'Crown' },
     { id: 'tb-2', name: 'Prodigy (90%+)', minPercentage: 90, description: 'Achieved 90% or higher in subject test', iconName: 'Star' },
@@ -1633,6 +1644,292 @@ let academicConfig = {
     { id: 'st-4', tierName: 'Second Class / Pass', minAveragePercentage: 40, color: 'slate', badgeLabel: 'Tier IV: Satisfactory Pass' },
   ]
 };
+
+let issuedCertificatesStore: IssuedCertificateRecord[] = [];
+let studentBadgesStore: any[] = [];
+let platformAuditLogsStore: any[] = [];
+let examChapterMetaStore: Record<string, { chapterNumber?: string; chapterName?: string; allowedAttempts?: number; aiGenerated?: boolean }> = {};
+let phase8SchemaEnsured = false;
+
+async function ensurePhase8Schema(): Promise<void> {
+  if (!isPostgresMode() || phase8SchemaEnsured) return;
+  try {
+    await pool.query(`
+      ALTER TABLE exams
+        ADD COLUMN IF NOT EXISTS chapter_number TEXT,
+        ADD COLUMN IF NOT EXISTS chapter_name TEXT,
+        ADD COLUMN IF NOT EXISTS allowed_attempts INTEGER NOT NULL DEFAULT 1,
+        ADD COLUMN IF NOT EXISTS source_material_id TEXT,
+        ADD COLUMN IF NOT EXISTS ai_generated BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE academic_config
+        ADD COLUMN IF NOT EXISTS course_completion_criteria JSONB NOT NULL DEFAULT '{"minExamsPerSubject": 2, "minAveragePercentage": 60, "minPassRate": 100}'::jsonb;
+      CREATE TABLE IF NOT EXISTS student_badges (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        badge_code TEXT NOT NULL,
+        badge_name TEXT NOT NULL,
+        tier TEXT NOT NULL CHECK (tier IN ('Bronze', 'Silver', 'Gold', 'Diamond')),
+        category TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        exam_id TEXT REFERENCES exams(id) ON DELETE SET NULL,
+        subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+        percentage NUMERIC(5, 2),
+        awarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS completion_certificates (
+        id TEXT PRIMARY KEY,
+        certificate_code TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+        completed_exams_count INTEGER NOT NULL CHECK (completed_exams_count > 0),
+        average_percentage NUMERIC(5, 2) NOT NULL,
+        criteria_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+        issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (student_id, subject_id)
+      );
+      CREATE TABLE IF NOT EXISTS platform_audit_logs (
+        id TEXT PRIMARY KEY,
+        occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        actor_id TEXT,
+        actor_role TEXT,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        details JSONB NOT NULL DEFAULT '{}'::jsonb
+      );
+    `);
+    phase8SchemaEnsured = true;
+  } catch (err) {
+    console.warn('[Phase8 Schema] Warning ensuring Phase 8 tables:', err);
+  }
+}
+
+async function recordPlatformAudit(entry: {
+  actorId?: string | null;
+  actorRole?: string | null;
+  action: string;
+  targetType: string;
+  targetId?: string | null;
+  details?: Record<string, any>;
+}): Promise<void> {
+  const id = `paud-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const cleanDetails = entry.details ? { ...entry.details } : {};
+  delete cleanDetails.password;
+  delete cleanDetails.passwordHash;
+  delete cleanDetails.token;
+
+  if (isPostgresMode()) {
+    try {
+      await ensurePhase8Schema();
+      await pool.query(
+        `INSERT INTO platform_audit_logs (id, actor_id, actor_role, action, target_type, target_id, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [
+          id,
+          entry.actorId || null,
+          entry.actorRole || null,
+          entry.action,
+          entry.targetType,
+          entry.targetId || null,
+          JSON.stringify(cleanDetails),
+        ]
+      );
+      return;
+    } catch (err) {
+      console.warn('[Platform Audit] Failed PG insert:', err);
+    }
+  }
+  platformAuditLogsStore.unshift({
+    id,
+    occurredAt: new Date().toISOString(),
+    actorId: entry.actorId || null,
+    actorRole: entry.actorRole || null,
+    action: entry.action,
+    targetType: entry.targetType,
+    targetId: entry.targetId || null,
+    details: cleanDetails,
+  });
+}
+
+async function syncAndGetStudentHonors(studentId: string) {
+  if (isPostgresMode()) {
+    await ensurePhase8Schema();
+    const repos = runtimeStorage.getRepositories();
+    const [student, subsRes, examsRes, subjectsRes, cfg] = await Promise.all([
+      repos.userAuth.findById(studentId),
+      repos.attemptsAndSubmissions.listSubmissions({ studentId }, { page: 1, limit: 1000 }),
+      repos.exams.listExams({}, { page: 1, limit: 1000 }),
+      repos.academicStructure.listSubjects(),
+      repos.academicStructure.getAcademicConfig().catch(() => academicConfig),
+    ]);
+    const certsRes = await pool.query(
+      `SELECT id, certificate_code, student_id, subject_id, class_id, completed_exams_count, average_percentage, criteria_snapshot, issued_at
+       FROM completion_certificates WHERE student_id = $1 ORDER BY issued_at DESC`,
+      [studentId]
+    );
+    const existingCertificates: IssuedCertificateRecord[] = certsRes.rows.map((r: any) => ({
+      id: r.id,
+      certificateCode: r.certificate_code,
+      studentId: r.student_id,
+      subjectId: r.subject_id,
+      classId: r.class_id,
+      completedExamsCount: Number(r.completed_exams_count),
+      averagePercentage: Number(r.average_percentage),
+      criteriaSnapshot: r.criteria_snapshot || DEFAULT_COURSE_COMPLETION_CRITERIA,
+      issuedAt: r.issued_at instanceof Date ? r.issued_at.toISOString() : String(r.issued_at),
+    }));
+
+    const examsById = new Map<string, any>(
+      examsRes.items.map((e: any) => [
+        e.id,
+        {
+          id: e.id,
+          title: e.title,
+          subjectId: e.subjectId,
+          chapterName: e.chapterName || examChapterMetaStore[e.id]?.chapterName,
+          chapterNumber: e.chapterNumber || examChapterMetaStore[e.id]?.chapterNumber,
+        },
+      ])
+    );
+    const subjectsById = new Map<string, { id: string; name: string }>(
+      subjectsRes.map((s: any) => [s.id, { id: s.id, name: s.name }])
+    );
+
+    const cfgRowRes = await pool.query(
+      `SELECT course_completion_criteria FROM academic_config WHERE id = 'default' LIMIT 1`
+    ).catch(() => ({ rows: [] as any[] }));
+    const mergedConfig = {
+      ...academicConfig,
+      ...(cfg || {}),
+      courseCompletionCriteria: normalizeCourseCriteria(
+        cfgRowRes.rows[0]?.course_completion_criteria || (cfg as any)?.courseCompletionCriteria || academicConfig.courseCompletionCriteria
+      ),
+    };
+
+    const result = evaluateStudentHonors({
+      studentId,
+      classId: student?.classId || null,
+      submissions: subsRes.items,
+      examsById,
+      subjectsById,
+      existingCertificates,
+      config: mergedConfig,
+    });
+
+    for (const badge of result.earnedBadges) {
+      await pool.query(
+        `INSERT INTO student_badges (id, dedupe_key, student_id, badge_code, badge_name, tier, category, description, exam_id, subject_id, percentage, awarded_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [
+          `bdg-${crypto.randomUUID()}`,
+          `${studentId}:${badge.dedupeKey}`,
+          studentId,
+          badge.badgeCode,
+          badge.badgeName,
+          badge.tier,
+          badge.category,
+          badge.description,
+          badge.examId,
+          badge.subjectId,
+          badge.percentage,
+          badge.awardedAt,
+        ]
+      );
+    }
+
+    for (const cert of result.newlyEligibleCertificates) {
+      const ins = await pool.query(
+        `INSERT INTO completion_certificates (id, certificate_code, student_id, subject_id, class_id, completed_exams_count, average_percentage, criteria_snapshot, issued_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+         ON CONFLICT (student_id, subject_id) DO NOTHING
+         RETURNING id`,
+        [
+          cert.id,
+          cert.certificateCode,
+          cert.studentId,
+          cert.subjectId,
+          cert.classId || null,
+          cert.completedExamsCount,
+          cert.averagePercentage,
+          JSON.stringify(cert.criteriaSnapshot),
+          cert.issuedAt,
+        ]
+      );
+      if ((ins.rowCount ?? 0) > 0) {
+        await recordPlatformAudit({
+          actorId: studentId,
+          actorRole: 'system',
+          action: 'certificate_issued',
+          targetType: 'completion_certificate',
+          targetId: cert.id,
+          details: { subjectId: cert.subjectId, certificateCode: cert.certificateCode, averagePercentage: cert.averagePercentage },
+        });
+      }
+    }
+
+    return {
+      ...result,
+      criteria: mergedConfig.courseCompletionCriteria,
+    };
+  }
+
+  // JSON-mode fallback
+  const student = users.find((u) => u.id === studentId);
+  const subs = submissions.filter((s) => s.studentId === studentId);
+  const examsById = new Map<string, any>(
+    exams.map((e) => [
+      e.id,
+      {
+        id: e.id,
+        title: e.title,
+        subjectId: e.subjectId,
+        chapterName: e.chapterName,
+        chapterNumber: e.chapterNumber,
+      },
+    ])
+  );
+  const subjectsById = new Map<string, { id: string; name: string }>(
+    subjects.map((s) => [s.id, { id: s.id, name: s.name }])
+  );
+  const existingCertificates = issuedCertificatesStore.filter((c) => c.studentId === studentId);
+  const result = evaluateStudentHonors({
+    studentId,
+    classId: student?.classId || null,
+    submissions: subs,
+    examsById,
+    subjectsById,
+    existingCertificates,
+    config: academicConfig,
+  });
+
+  for (const badge of result.earnedBadges) {
+    const key = `${studentId}:${badge.dedupeKey}`;
+    if (!studentBadgesStore.some((b) => b.dedupeKey === key)) {
+      studentBadgesStore.push({ id: `bdg-${crypto.randomUUID()}`, dedupeKey: key, studentId, ...badge });
+    }
+  }
+  for (const cert of result.newlyEligibleCertificates) {
+    if (!issuedCertificatesStore.some((c) => c.studentId === studentId && c.subjectId === cert.subjectId)) {
+      issuedCertificatesStore.push(cert);
+      await recordPlatformAudit({
+        actorId: studentId,
+        actorRole: 'system',
+        action: 'certificate_issued',
+        targetType: 'completion_certificate',
+        targetId: cert.id,
+        details: { subjectId: cert.subjectId, certificateCode: cert.certificateCode },
+      });
+    }
+  }
+
+  return {
+    ...result,
+    criteria: normalizeCourseCriteria(academicConfig.courseCompletionCriteria),
+  };
+}
 
 // Centralized School Notifications (Results, Deadlines, Announcements)
 let appNotifications: any[] = [
@@ -6105,6 +6402,10 @@ app.post(['/api/teacher/exams', '/api/exams'], requireAuth, requireRole('teacher
     durationMinutes,
     passingScore,
     questions,
+    chapterNumber,
+    chapterName,
+    allowedAttempts,
+    aiGenerated,
   } = req.body;
 
   if (questions !== undefined && !Array.isArray(questions)) {
@@ -6151,7 +6452,40 @@ app.post(['/api/teacher/exams', '/api/exams'], requireAuth, requireRole('teacher
         undefined,
         actor
       );
-      return res.status(201).json({ message: 'Exam created successfully', exam: created });
+      await ensurePhase8Schema();
+      await pool.query(
+        `UPDATE exams
+         SET chapter_number = $1, chapter_name = $2, allowed_attempts = $3, ai_generated = $4
+         WHERE id = $5`,
+        [
+          chapterNumber ? String(chapterNumber).trim() : null,
+          chapterName ? String(chapterName).trim() : null,
+          Math.max(1, Number(allowedAttempts ?? 1) || 1),
+          Boolean(aiGenerated),
+          examId,
+        ]
+      ).catch(() => undefined);
+      examChapterMetaStore[examId] = {
+        chapterNumber: chapterNumber ? String(chapterNumber).trim() : undefined,
+        chapterName: chapterName ? String(chapterName).trim() : undefined,
+        allowedAttempts: Math.max(1, Number(allowedAttempts ?? 1) || 1),
+        aiGenerated: Boolean(aiGenerated),
+      };
+      await recordPlatformAudit({
+        actorId: req.user?.id,
+        actorRole: req.user?.role,
+        action: (status || 'draft') === 'published' ? 'exam_published' : 'exam_created_draft',
+        targetType: 'exam',
+        targetId: examId,
+        details: { title, chapterNumber: chapterNumber || null, chapterName: chapterName || null, status: status || 'draft' },
+      });
+      return res.status(201).json({
+        message: 'Exam created successfully',
+        exam: {
+          ...created,
+          ...examChapterMetaStore[examId],
+        },
+      });
     } catch (err) {
       return sendPgRouteError(res, err);
     }
@@ -7550,23 +7884,46 @@ app.put('/api/teacher/academic-rules', requireAuth, requireRole('superadmin'), a
       const ac = runtimeStorage.getRepositories().academicStructure;
       const existing = await ac.getAcademicConfig();
       const base = existing && Object.keys(existing).length > 0 ? existing : structuredClone(academicConfig);
-      const { testBadges, overallBadges, standingTiers } = req.body;
+      const { testBadges, overallBadges, standingTiers, courseCompletionCriteria, bronzeMinPercentage, silverMinPercentage, goldMinPercentage } = req.body;
       const next = {
         ...base,
         ...(testBadges ? { testBadges } : {}),
         ...(overallBadges ? { overallBadges } : {}),
         ...(standingTiers ? { standingTiers } : {}),
+        ...(courseCompletionCriteria ? { courseCompletionCriteria: normalizeCourseCriteria(courseCompletionCriteria) } : {}),
+        ...(bronzeMinPercentage !== undefined ? { bronzeMinPercentage: Number(bronzeMinPercentage) } : {}),
+        ...(silverMinPercentage !== undefined ? { silverMinPercentage: Number(silverMinPercentage) } : {}),
+        ...(goldMinPercentage !== undefined ? { goldMinPercentage: Number(goldMinPercentage) } : {}),
       };
       await ac.updateAcademicConfig(next);
+      if (isPostgresMode() && courseCompletionCriteria) {
+        await ensurePhase8Schema();
+        await pool.query(
+          `UPDATE academic_config SET course_completion_criteria = $1::jsonb WHERE id = 'default'`,
+          [JSON.stringify(normalizeCourseCriteria(courseCompletionCriteria))]
+        ).catch(() => undefined);
+      }
+      await recordPlatformAudit({
+        actorId: req.user?.id,
+        actorRole: req.user?.role,
+        action: 'academic_criteria_updated',
+        targetType: 'academic_config',
+        targetId: 'default',
+        details: { courseCompletionCriteria: next.courseCompletionCriteria },
+      });
       return res.json({ message: 'Academic threshold and standing criteria updated', config: next });
     } catch (err) {
       return sendPgRouteError(res, err);
     }
   }
-  const { testBadges, overallBadges, standingTiers } = req.body;
+  const { testBadges, overallBadges, standingTiers, courseCompletionCriteria, bronzeMinPercentage, silverMinPercentage, goldMinPercentage } = req.body;
   if (testBadges) academicConfig.testBadges = testBadges;
   if (overallBadges) academicConfig.overallBadges = overallBadges;
   if (standingTiers) academicConfig.standingTiers = standingTiers;
+  if (courseCompletionCriteria) academicConfig.courseCompletionCriteria = normalizeCourseCriteria(courseCompletionCriteria);
+  if (bronzeMinPercentage !== undefined) academicConfig.bronzeMinPercentage = Number(bronzeMinPercentage);
+  if (silverMinPercentage !== undefined) academicConfig.silverMinPercentage = Number(silverMinPercentage);
+  if (goldMinPercentage !== undefined) academicConfig.goldMinPercentage = Number(goldMinPercentage);
 
   saveStateToDisk();
   res.json({ message: 'Academic threshold and standing criteria updated', config: academicConfig });
@@ -8006,9 +8363,7 @@ app.get('/api/student/exams', requireAuth, requireRole('student'), async (req, r
       const avgScore =
         totalExams > 0
           ? Math.round(studentSubmissions.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams)
-          : student.bonusPoints
-          ? Math.min(100, Math.round(student.bonusPoints / 3))
-          : 85;
+          : 0;
       return res.json({
         exams: enrichedExams,
         metrics: {
@@ -8756,6 +9111,15 @@ app.post('/api/exams/:id/submit', requireAuth, requireRole('student'), async (re
       }
 
       const [hydratedCreated] = await hydratePgSubmissions([created]);
+      const honorsUpdate = await syncAndGetStudentHonors(student.id).catch(() => null);
+      await recordPlatformAudit({
+        actorId: student.id,
+        actorRole: 'student',
+        action: 'exam_submitted',
+        targetType: 'submission',
+        targetId: created.id,
+        details: { examId: exam.id, percentage: created.percentage, passed: created.passed },
+      });
       return res.status(201).json({
         message: 'Examination submitted and graded',
         score: created.score,
@@ -8763,6 +9127,12 @@ app.post('/api/exams/:id/submit', requireAuth, requireRole('student'), async (re
         percentage: created.percentage,
         passed: created.passed,
         submission: hydratedCreated,
+        honorsSummary: honorsUpdate
+          ? {
+              earnedBadgesCount: honorsUpdate.earnedBadges.length,
+              issuedCertificatesCount: honorsUpdate.issuedCertificates.length,
+            }
+          : undefined,
         result: {
           score: created.score,
           totalMarks: created.totalMarks,
@@ -9561,6 +9931,68 @@ app.delete('/api/notices/:id', requireAuth, requireRole('teacher', 'superadmin')
   schoolNotices = schoolNotices.filter((n) => n.id !== id);
   saveStateToDisk();
   res.json({ message: 'Notice removed' });
+});
+
+// Student Honors: Real dynamic badges, in-progress achievements, subject completion, and official certificates
+app.get('/api/student/honors', requireAuth, requireRole('student'), async (req, res) => {
+  try {
+    const honors = await syncAndGetStudentHonors(req.user.id);
+    return res.json(honors);
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Parent Honors: Strictly scoped to linked child (unlinked parent gets 403 Forbidden)
+app.get('/api/parent/children/:studentId/honors', requireAuth, requireRole('parent', 'superadmin'), async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (req.user.role === 'parent') {
+      if (isPostgresMode()) {
+        const childIds = await runtimeStorage.getRepositories().userAuth.getLinkedChildIds(req.user.id);
+        if (!childIds.includes(studentId)) {
+          return res.status(403).json({ error: 'Access denied: you are not authorized to view honors for this student.' });
+        }
+      } else {
+        const linked = Array.isArray(req.user.childrenIds) && req.user.childrenIds.includes(studentId);
+        if (!linked) {
+          return res.status(403).json({ error: 'Access denied: you are not authorized to view honors for this student.' });
+        }
+      }
+    }
+    const honors = await syncAndGetStudentHonors(studentId);
+    return res.json(honors);
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin Honors & Audit Overview
+app.get('/api/admin/honors-overview', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    if (isPostgresMode()) {
+      await ensurePhase8Schema();
+      const [certsRes, badgesRes, auditsRes] = await Promise.all([
+        pool.query('SELECT * FROM completion_certificates ORDER BY issued_at DESC LIMIT 200'),
+        pool.query('SELECT * FROM student_badges ORDER BY awarded_at DESC LIMIT 500'),
+        pool.query('SELECT * FROM platform_audit_logs ORDER BY occurred_at DESC LIMIT 200'),
+      ]);
+      return res.json({
+        certificates: certsRes.rows,
+        badges: badgesRes.rows,
+        auditLogs: auditsRes.rows,
+        courseCompletionCriteria: academicConfig.courseCompletionCriteria,
+      });
+    }
+    return res.json({
+      certificates: issuedCertificatesStore,
+      badges: studentBadgesStore,
+      auditLogs: platformAuditLogsStore.slice(0, 200),
+      courseCompletionCriteria: academicConfig.courseCompletionCriteria,
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
 });
 
 // Parent Recipient Dropdown: Strictly restricted to Subject Teachers assigned to their child's enrolled subjects ONLY
@@ -10721,35 +11153,77 @@ app.post('/api/ai/study-tutor', requireAuth, async (req, res) => {
 app.post('/api/ai/generate-quiz', requireAuth, requireRole('teacher', 'superadmin'), async (req, res) => {
   const {
     chapterName,
+    chapterNumber,
     subject,
     classGrade,
     language,
     educationalBoard,
     difficultyLevel,
     totalQuestions,
+    questionTypes,
+    totalMarks,
+    pdfBase64,
+    studyMaterialText,
   } = req.body;
 
   if (!chapterName || !subject) {
     return res.status(400).json({ error: 'Chapter Name and Subject are required for quiz generation' });
   }
 
+  let extractedMaterial = typeof studyMaterialText === 'string' ? studyMaterialText.trim() : '';
+  if (typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0) {
+    try {
+      const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',').pop()! : pdfBase64;
+      const pdfBuffer = Buffer.from(cleanBase64, 'base64');
+      extractedMaterial = extractTextFromPdfBuffer(pdfBuffer);
+    } catch (pdfErr: any) {
+      return res.status(400).json({
+        error: pdfErr?.message || 'Failed to parse uploaded PDF study material.',
+      });
+    }
+  }
+
   try {
     const generatedQuiz = await geminiPool.generateQuiz({
       chapterName,
+      chapterNumber: chapterNumber ? String(chapterNumber).trim() : undefined,
       subject,
       classGrade: classGrade || 'Standard 10',
       language: language || 'English',
       educationalBoard: educationalBoard || 'CBSE',
       difficultyLevel: difficultyLevel || 'Medium',
       totalQuestions: totalQuestions ? parseInt(totalQuestions, 10) : 5,
+      questionTypes: Array.isArray(questionTypes) ? questionTypes : undefined,
+      totalMarks: totalMarks ? parseInt(totalMarks, 10) : undefined,
+      studyMaterialText: extractedMaterial || undefined,
     });
 
-    res.json({ quiz: generatedQuiz });
+    await recordPlatformAudit({
+      actorId: req.user?.id,
+      actorRole: req.user?.role,
+      action: 'ai_quiz_generated',
+      targetType: 'ai_quiz',
+      details: {
+        chapterName,
+        chapterNumber: chapterNumber || null,
+        subject,
+        groundedInMaterial: Boolean(extractedMaterial),
+        questionCount: generatedQuiz.questions.length,
+      },
+    });
+
+    res.json({
+      quiz: generatedQuiz,
+      extractedMaterialLength: extractedMaterial.length,
+      aiProviderAvailable: true,
+    });
   } catch (err: any) {
-    console.error('AI Quiz Generator Error:', err);
-    res.status(500).json({
-      error: 'Failed to generate quiz',
-      details: err?.message || 'AI service error',
+    console.error('AI Quiz Generator Error:', err?.message || err);
+    res.status(503).json({
+      error: 'AI quiz provider is currently unavailable. Please configure GEMINI_API_KEY or create questions manually.',
+      aiUnavailable: true,
+      details: err?.message || 'AI service unavailable',
+      extractedMaterialLength: extractedMaterial.length,
     });
   }
 });

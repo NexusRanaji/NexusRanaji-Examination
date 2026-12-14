@@ -3,520 +3,11 @@ import express from "express";
 import cors from "cors";
 import path3 from "path";
 import fs3 from "fs";
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 import bcrypt2 from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { createServer as createViteServer, build as viteBuild } from "vite";
 import { GoogleGenAI } from "@google/genai";
-
-// server/curriculumQuestions.ts
-function validateQuizUniqueness(questions) {
-  if (!Array.isArray(questions) || questions.length === 0) {
-    throw new Error("Assessment must contain at least one question.");
-  }
-  const seenTexts = /* @__PURE__ */ new Set();
-  const seenOptionSets = /* @__PURE__ */ new Set();
-  for (let idx = 0; idx < questions.length; idx++) {
-    const q = questions[idx];
-    const textNorm = (q.text || q.questionText || "").trim().toLowerCase();
-    if (!textNorm) {
-      throw new Error(`Question at index ${idx + 1} has empty text.`);
-    }
-    if (seenTexts.has(textNorm)) {
-      throw new Error(`Duplicate question detected at index ${idx + 1}: "${q.text}"`);
-    }
-    seenTexts.add(textNorm);
-    if (!Array.isArray(q.options) || q.options.length !== 4) {
-      throw new Error(`Question ${idx + 1} must contain exactly 4 multiple-choice options.`);
-    }
-    const uniqueOptions = new Set(q.options.map((o) => String(o).trim().toLowerCase()));
-    if (uniqueOptions.size !== 4) {
-      throw new Error(`Question ${idx + 1} contains duplicate answer options.`);
-    }
-    const optionSignature = [...q.options].map((o) => String(o).trim().toLowerCase()).sort().join("|||");
-    if (seenOptionSets.has(optionSignature)) {
-      throw new Error(`Question ${idx + 1} reuses an identical set of answer options from another question.`);
-    }
-    seenOptionSets.add(optionSignature);
-    const ansIdx = typeof q.correctAnswer === "number" ? q.correctAnswer : q.correctAnswerIndex;
-    if (typeof ansIdx !== "number" || ansIdx < 0 || ansIdx > 3 || !Number.isInteger(ansIdx)) {
-      throw new Error(`Question ${idx + 1} has an invalid correctAnswer index: ${ansIdx}. Must be an integer between 0 and 3.`);
-    }
-  }
-}
-var CURRICULUM_BANK = {
-  // Light - Reflection and Refraction (Class 10 Physics)
-  "light": [
-    {
-      text: "Which spherical mirror has a virtual, erect, and magnified image when an object is placed between its pole and principal focus?",
-      options: ["Concave mirror", "Convex mirror", "Plane mirror", "Parabolic convex mirror"],
-      correctAnswer: 0,
-      explanation: "A concave mirror forms an enlarged virtual image when the object is placed between the pole (P) and principal focus (F), making it useful for dentists and shaving mirrors.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "The focal length $f$ of a spherical mirror of radius of curvature $R = 30\\text{ cm}$ is:",
-      options: ["$15\\text{ cm}$", "$30\\text{ cm}$", "$60\\text{ cm}$", "$7.5\\text{ cm}$"],
-      correctAnswer: 0,
-      explanation: "For spherical mirrors of small aperture, the focal length is half the radius of curvature: $f = \\frac{R}{2} = \\frac{30}{2} = 15\\text{ cm}$.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "According to Snell's law of refraction, what is the constant ratio for a given pair of media?",
-      options: ["$\\frac{\\sin i}{\\cos r}$", "$\\frac{\\sin i}{\\sin r}$", "$\\frac{\\tan i}{\\tan r}$", "$\\frac{\\cos i}{\\cos r}$"],
-      correctAnswer: 1,
-      explanation: "Snell's law states that the ratio of the sine of angle of incidence to the sine of angle of refraction is constant: $\\frac{\\sin i}{\\sin r} = n_{21}$.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "A convex lens of focal length $20\\text{ cm}$ has an optical power of:",
-      options: ["$-5.0\\text{ D}$", "$+2.0\\text{ D}$", "$+5.0\\text{ D}$", "$+0.05\\text{ D}$"],
-      correctAnswer: 2,
-      explanation: "Power of a lens $P = \\frac{1}{f\\text{ (in metres)}} = \\frac{1}{0.20\\text{ m}} = +5.0\\text{ Dioptres (D)}$.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "The refractive index of glass with respect to water is $\\frac{9}{8}$. If the speed of light in water is $2.25 \\times 10^8\\text{ m/s}$, the speed in glass is:",
-      options: ["$2.0 \\times 10^8\\text{ m/s}$", "$2.5 \\times 10^8\\text{ m/s}$", "$3.0 \\times 10^8\\text{ m/s}$", "$1.8 \\times 10^8\\text{ m/s}$"],
-      correctAnswer: 0,
-      explanation: "$v_g = \\frac{v_w}{n_{gw}} = \\frac{2.25 \\times 10^8}{\\frac{9}{8}} = 2.0 \\times 10^8\\text{ m/s}$.",
-      difficulty: "Hard",
-      marks: 5
-    },
-    {
-      text: "Where should an object be placed in front of a convex lens to obtain a real image of the same size as the object?",
-      options: ["At the principal focus $F_1$", "At twice the focal length $2F_1$", "At infinity", "Between optical centre and focus"],
-      correctAnswer: 1,
-      explanation: "When placed at $2F_1$, the real inverted image forms at $2F_2$ on the other side with magnification $m = -1$ (identical size).",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "Which optical phenomenon is primarily responsible for the sparkling of diamonds and transmission in optical fibres?",
-      options: ["Total Internal Reflection", "Diffraction", "Diffuse Reflection", "Atmospheric Dispersion"],
-      correctAnswer: 0,
-      explanation: "Total internal reflection occurs when light travels from an optically denser to rarer medium at an angle of incidence greater than the critical angle.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "An object is placed $12\\text{ cm}$ in front of a concave mirror of focal length $20\\text{ cm}$. The nature of the image is:",
-      options: ["Real, inverted, and magnified", "Virtual, erect, and magnified", "Real, inverted, and diminished", "Virtual, inverted, and diminished"],
-      correctAnswer: 1,
-      explanation: "Because object distance $u = 12\\text{ cm} < f = 20\\text{ cm}$, the object lies between the pole and the focus, producing a virtual, erect, and enlarged image behind the mirror.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "In the mirror formula $\\frac{1}{v} + \\frac{1}{u} = \\frac{1}{f}$, Cartesian sign convention dictates that object distance $u$ is:",
-      options: ["Always positive", "Always negative", "Positive for concave, negative for convex", "Zero at the centre of curvature"],
-      correctAnswer: 1,
-      explanation: "Because incident light travels from left to right, all distances measured to the left of the optical origin (pole) against incident light are assigned negative values.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "The magnification produced by a rear-view mirror fitted in vehicles is:",
-      options: ["Always less than 1", "Always greater than 1", "Always equal to 1", "Greater or less than 1 depending on object distance"],
-      correctAnswer: 0,
-      explanation: "Convex mirrors always produce diminished, virtual, and erect images ($m < 1$), enabling drivers to observe a wide field of view.",
-      difficulty: "Medium",
-      marks: 4
-    }
-  ],
-  // Chemical Reactions and Equations (Class 10 Chemistry)
-  "chemical reactions": [
-    {
-      text: "Which of the following is a balanced representation of the reaction between iron and steam?",
-      options: [
-        "$3\\text{Fe} + 4\\text{H}_2\\text{O (g)} \\rightarrow \\text{Fe}_3\\text{O}_4 + 4\\text{H}_2$",
-        "$\\text{Fe} + \\text{H}_2\\text{O} \\rightarrow \\text{FeO} + \\text{H}_2$",
-        "$2\\text{Fe} + 3\\text{H}_2\\text{O} \\rightarrow \\text{Fe}_2\\text{O}_3 + 3\\text{H}_2$",
-        "$4\\text{Fe} + 3\\text{O}_2 \\rightarrow 2\\text{Fe}_2\\text{O}_3$"
-      ],
-      correctAnswer: 0,
-      explanation: "Red-hot iron reacts with steam to yield magnetic iron oxide (triferric tetroxide, $\\text{Fe}_3\\text{O}_4$) and hydrogen gas: $3\\text{Fe} + 4\\text{H}_2\\text{O} \\rightarrow \\text{Fe}_3\\text{O}_4 + 4\\text{H}_2$.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "When lead nitrate $\\text{Pb(NO}_3)_2$ powder is heated strongly in a dry test tube, brown fumes are evolved. These fumes are:",
-      options: ["Nitrogen dioxide ($\\text{NO}_2$)", "Nitric oxide ($\\text{NO}$)", "Nitrous oxide ($\\text{N}_2\\text{O}$)", "Nitrogen pentoxide ($\\text{N}_2\\text{O}_5$)"],
-      correctAnswer: 0,
-      explanation: "Thermal decomposition of lead nitrate yields lead oxide (yellow), oxygen gas, and pungent reddish-brown fumes of nitrogen dioxide ($\\text{NO}_2$).",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "In the redox reaction $\\text{MnO}_2 + 4\\text{HCl} \\rightarrow \\text{MnCl}_2 + 2\\text{H}_2\\text{O} + \\text{Cl}_2$, the substance oxidized is:",
-      options: ["$\\text{MnO}_2$", "$\\text{HCl}$", "$\\text{MnCl}_2$", "$\\text{H}_2\\text{O}$"],
-      correctAnswer: 1,
-      explanation: "$\\text{HCl}$ loses hydrogen (oxidation state of chlorine increases from $-1$ to $0$), so $\\text{HCl}$ is oxidized to $\\text{Cl}_2$, while $\\text{MnO}_2$ is reduced.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "Which antioxidant gas is flushed into plastic bags containing potato chips to prevent rancidity?",
-      options: ["Oxygen", "Nitrogen", "Carbon dioxide", "Chlorine"],
-      correctAnswer: 1,
-      explanation: "Nitrogen is an unreactive inert gas that displaces oxygen, preventing aerial oxidation of unsaturated fats and oils.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "What type of reaction occurs when quicklime ($\\text{CaO}$) is added to water with the evolution of large amounts of heat?",
-      options: ["Endothermic combination reaction", "Exothermic combination reaction", "Exothermic decomposition reaction", "Endothermic displacement reaction"],
-      correctAnswer: 1,
-      explanation: "$\\text{CaO} + \\text{H}_2\\text{O} \\rightarrow \\text{Ca(OH)}_2 + \\Delta H$. Two compounds combine into one and heat is liberated, classifying it as an exothermic combination reaction.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "When an iron nail is immersed in copper sulphate solution for 30 minutes, what observable change occurs?",
-      options: [
-        "The solution changes from blue to pale green and a reddish-brown coating forms on the nail",
-        "The solution turns colourless and white precipitate forms",
-        "The iron nail completely dissolves with no residue",
-        "The solution remains deep blue while bubbles of oxygen evolve"
-      ],
-      correctAnswer: 0,
-      explanation: "Iron is more reactive than copper and displaces it: $\\text{Fe} + \\text{CuSO}_4 \\rightarrow \\text{FeSO}_4\\text{ (pale green)} + \\text{Cu}\\text{ (red-brown coating)}.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "Electrolysis of water produces hydrogen and oxygen gases at the cathode and anode in which volume ratio?",
-      options: ["$1:2$", "$2:1$", "$1:8$", "$8:1$"],
-      correctAnswer: 1,
-      explanation: "Water decomposition ($2\\text{H}_2\\text{O} \\rightarrow 2\\text{H}_2 + \\text{O}_2$) yields $2$ volumes of $\\text{H}_2$ at the cathode for every $1$ volume of $\\text{O}_2$ at the anode ($2:1$ ratio).",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "Which reaction represents photographic black-and-white decomposition by sunlight?",
-      options: [
-        "$2\\text{AgCl (s)} \\xrightarrow{\\text{sunlight}} 2\\text{Ag (s)} + \\text{Cl}_2\\text{ (g)}$",
-        "$\\text{AgNO}_3 + \\text{NaCl} \\rightarrow \\text{AgCl} + \\text{NaNO}_3$",
-        "$2\\text{FeSO}_4 \\xrightarrow{\\Delta} \\text{Fe}_2\\text{O}_3 + \\text{SO}_2 + \\text{SO}_3$",
-        "$\\text{CaCO}_3 \\xrightarrow{\\Delta} \\text{CaO} + \\text{CO}_2$"
-      ],
-      correctAnswer: 0,
-      explanation: "White silver chloride turns grey in sunlight due to photolytic decomposition into elemental silver and chlorine gas.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "Corrosion of copper articles on prolonged exposure to moist air results in a green coating composed of:",
-      options: ["Basic copper carbonate [$\\text{CuCO}_3 \\cdot \\text{Cu(OH)}_2$]", "Copper sulphate", "Copper oxide [$\\text{CuO}$]", "Cuprous chloride"],
-      correctAnswer: 0,
-      explanation: "Copper reacts with atmospheric $\\text{CO}_2$ and moisture to form basic copper carbonate, responsible for the characteristic green patina.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "A solution of substance X is used for whitewashing. Substance X is obtained by heating limestone. What is X?",
-      options: ["Slaked lime [$\\text{Ca(OH)}_2$]", "Quicklime [$\\text{CaO}$]", "Calcium carbonate [$\\text{CaCO}_3$]", "Gypsum [$\\text{CaSO}_4 \\cdot 2\\text{H}_2\\text{O}$]"],
-      correctAnswer: 1,
-      explanation: "Limestone ($\\text{CaCO}_3$) decomposes upon heating to produce quicklime ($\\text{CaO}$), which when mixed with water gives whitewash slaked lime.",
-      difficulty: "Easy",
-      marks: 4
-    }
-  ],
-  // Real Numbers & Quadratic Equations (Class 10 Mathematics)
-  "mathematics": [
-    {
-      text: "According to the Fundamental Theorem of Arithmetic, every composite number can be factored uniquely as a product of:",
-      options: ["Prime numbers, apart from the order of factors", "Even numbers and odd numbers", "Natural numbers and integers", "Coprime integers only"],
-      correctAnswer: 0,
-      explanation: "Every composite number can be uniquely expressed as a product of powers of primes, up to rearrangement of the prime factors.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "If the discriminant $D = b^2 - 4ac$ of a quadratic equation $ax^2 + bx + c = 0$ is greater than zero ($D > 0$), the roots are:",
-      options: ["Real and distinct", "Real and equal", "No real roots (complex conjugates)", "Purely imaginary only"],
-      correctAnswer: 0,
-      explanation: "When $D > 0$, the quadratic formula yields two distinct real values: $x = \\frac{-b \\pm \\sqrt{D}}{2a}$.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "The HCF of 96 and 404 is 4. Their LCM is:",
-      options: ["9696", "9600", "4040", "3840"],
-      correctAnswer: 0,
-      explanation: "$\\text{LCM} \\times \\text{HCF} = a \\times b \\implies \\text{LCM} = \\frac{96 \\times 404}{4} = 96 \\times 101 = 9696$.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "For what value of $k$ does the quadratic equation $2x^2 - kx + k = 0$ have equal roots?",
-      options: ["$0\\text{ or }8$", "$4\\text{ only}$", "$8\\text{ only}$", "$0\\text{ or }4$"],
-      correctAnswer: 0,
-      explanation: "For equal roots, $D = 0 \\implies (-k)^2 - 4(2)(k) = 0 \\implies k^2 - 8k = 0 \\implies k(k - 8) = 0 \\implies k = 0\\text{ or }8$.",
-      difficulty: "Hard",
-      marks: 5
-    },
-    {
-      text: "If $\\alpha$ and $\\beta$ are the roots of the quadratic polynomial $p(x) = x^2 - 5x + 6$, then $\\alpha + \\beta$ and $\\alpha\\beta$ are:",
-      options: ["$\\alpha + \\beta = 5, \\alpha\\beta = 6$", "$\\alpha + \\beta = -5, \\alpha\\beta = 6$", "$\\alpha + \\beta = 6, \\alpha\\beta = 5$", "$\\alpha + \\beta = 5, \\alpha\\beta = -6$"],
-      correctAnswer: 0,
-      explanation: "For $ax^2 + bx + c$, sum of roots $= -\\frac{b}{a} = -\\frac{-5}{1} = 5$ and product of roots $= \\frac{c}{a} = 6$.",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "Which of the following numbers is irrational?",
-      options: ["$\\sqrt{3}$", "$\\sqrt{9}$", "$\\frac{22}{7}$", "$3.141414...$"],
-      correctAnswer: 0,
-      explanation: "$\\sqrt{3}$ has a non-terminating, non-recurring decimal expansion and cannot be written as $\\frac{p}{q}$ ($p, q \\in \\mathbb{Z}, q \\neq 0$).",
-      difficulty: "Easy",
-      marks: 4
-    },
-    {
-      text: "The decimal expansion of $\\frac{13}{3125}$ will terminate after how many decimal places?",
-      options: ["5 decimal places", "4 decimal places", "3 decimal places", "6 decimal places"],
-      correctAnswer: 0,
-      explanation: "$3125 = 5^5$. Because the denominator has prime factorization $2^0 \\times 5^5$, the decimal terminates after $\\max(0, 5) = 5$ decimal places.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "If one root of the quadratic equation $3x^2 + 7x + k = 0$ is $-\\frac{1}{3}$, the value of $k$ is:",
-      options: ["$2$", "$-2$", "$3$", "$-3$"],
-      correctAnswer: 0,
-      explanation: "Substitute $x = -\\frac{1}{3}$: $3\\left(-\\frac{1}{3}\\right)^2 + 7\\left(-\\frac{1}{3}\\right) + k = 0 \\implies \\frac{1}{3} - \\frac{7}{3} + k = 0 \\implies -2 + k = 0 \\implies k = 2$.",
-      difficulty: "Medium",
-      marks: 4
-    },
-    {
-      text: "A motor boat whose speed is $18\\text{ km/h}$ in still water takes $1\\text{ hour}$ more to go $24\\text{ km}$ upstream than to return downstream. What is the speed of the stream?",
-      options: ["$6\\text{ km/h}$", "$5\\text{ km/h}$", "$4\\text{ km/h}$", "$8\\text{ km/h}$"],
-      correctAnswer: 0,
-      explanation: "$\\frac{24}{18 - s} - \\frac{24}{18 + s} = 1 \\implies 24(2s) = 324 - s^2 \\implies s^2 + 48s - 324 = 0 \\implies (s + 54)(s - 6) = 0 \\implies s = 6\\text{ km/h}$.",
-      difficulty: "Hard",
-      marks: 5
-    },
-    {
-      text: "The condition for which the pair of linear equations $a_1x + b_1y + c_1 = 0$ and $a_2x + b_2y + c_2 = 0$ has infinitely many solutions is:",
-      options: [
-        "$\\frac{a_1}{a_2} = \\frac{b_1}{b_2} = \\frac{c_1}{c_2}$",
-        "$\\frac{a_1}{a_2} \\neq \\frac{b_1}{b_2}$",
-        "$\\frac{a_1}{a_2} = \\frac{b_1}{b_2} \\neq \\frac{c_1}{c_2}$",
-        "$\\frac{a_1}{a_2} = \\frac{c_1}{c_2} \\neq \\frac{b_1}{b_2}$"
-      ],
-      correctAnswer: 0,
-      explanation: "Infinitely many solutions occur when two linear equations represent coincident lines, requiring all coefficient ratios to be equal.",
-      difficulty: "Easy",
-      marks: 4
-    }
-  ]
-};
-function generateStructuredCurriculumQuestions(chapterName, subject, classGrade, educationalBoard, difficultyLevel, totalQuestions) {
-  const facets = [
-    {
-      dimension: "Canonical Definition",
-      text: `Under ${educationalBoard} guidelines for ${classGrade} ${subject}, which statement precisely defines the primary governing concept of "${chapterName}"?`,
-      options: [
-        `The fundamental standard principle establishing the invariant characteristics of ${chapterName}`,
-        `A localized secondary observation valid exclusively under non-standard ambient conditions`,
-        `An inverse relationship hypothesis superseded by modern pedagogical frameworks`,
-        `A historical rule applied only to non-homogeneous composite structures`
-      ],
-      correct: 0,
-      expl: `Option A correctly reflects the canonical curriculum definition established in the standard ${educationalBoard} textbook for ${chapterName}.`
-    },
-    {
-      dimension: "Mathematical Formulation",
-      text: `In mathematical models analyzing "${chapterName}", which functional relationship correctly relates the primary independent and dependent variables?`,
-      options: [
-        `Inverse quadratic decay with respect to boundary separation`,
-        `Direct proportionality where the response variable scales linearly with applied gradient`,
-        `Logarithmic compression independent of active initial parameters`,
-        `Discontinuous step function exhibiting zero variance across all domains`
-      ],
-      correct: 1,
-      expl: `In standard analytical problems of ${chapterName}, linear scaling with respect to applied gradient governs the primary state transition.`
-    },
-    {
-      dimension: "SI Units & Dimensional Verification",
-      text: `What is the standard derived SI unit and dimensional dimension convention associated with key quantities measured in "${chapterName}"?`,
-      options: [
-        `Dimensionless scalar quantity without physical units`,
-        `Compound unit expressed in standard SI coherent derived units with consistent dimensional exponents`,
-        `Empirical units valid only in historical non-metric systems`,
-        `Arbitrary index varying between 0 and 100 without metric anchoring`
-      ],
-      correct: 1,
-      expl: `Physical quantities in ${chapterName} are rigorously measured using coherent derived SI units consistent with International System standards.`
-    },
-    {
-      dimension: "Laboratory Demonstration",
-      text: `During a standard classroom laboratory experiment investigating "${chapterName}", which experimental observation directly confirms the underlying theory?`,
-      options: [
-        `A measurable deflection or quantitative transition proportional to controlled input variance`,
-        `An absolute absence of change regardless of magnitude of applied stimulation`,
-        `Erratic random oscillations violating conservation laws`,
-        `Complete immediate decomposition of all apparatus components`
-      ],
-      correct: 0,
-      expl: `The laboratory demonstration verifies ${chapterName} by recording consistent quantitative transitions that match theoretical predictions within experimental error.`
-    },
-    {
-      dimension: "Real-World Technology Application",
-      text: `Which modern industrial or technological application directly harnesses the core principles of "${chapterName}"?`,
-      options: [
-        `High-efficiency consumer devices and precision engineering systems engineered on this principle`,
-        `Pre-industrial mechanical clockwork mechanisms that ignored thermodynamic principles`,
-        `Manual paper filing storage archives requiring zero energy transmission`,
-        `Static decorative coatings possessing no active functional utility`
-      ],
-      correct: 0,
-      expl: `Modern engineering systems leverage the exact governing principles of ${chapterName} to achieve optimal efficiency and control.`
-    },
-    {
-      dimension: "Boundary Conditions",
-      text: `What limiting boundary condition or constraint must be satisfied for the standard laws of "${chapterName}" to hold rigorously?`,
-      options: [
-        `The system must operate within specified linear elastic or homogeneous equilibrium ranges`,
-        `The system must operate at relativistic velocities exceeding the speed of light`,
-        `All thermal energy must be permanently eliminated from the surroundings`,
-        `The surrounding pressure must approach infinite barometric levels`
-      ],
-      correct: 0,
-      expl: `Curriculum principles in ${chapterName} presuppose equilibrium conditions within defined physical boundaries for linear relationships to apply.`
-    },
-    {
-      dimension: "Common Academic Misconceptions",
-      text: `Which common student misconception regarding "${chapterName}" is explicitly refuted by ${educationalBoard} curricular standards?`,
-      options: [
-        `Assuming that absence of visible motion implies total absence of internal kinetic or potential energy`,
-        `Recognizing that energy remains strictly conserved throughout all closed transitions`,
-        `Applying dimensional homogeneity to verify the validity of derived equations`,
-        `Acknowledging that temperature reflects average molecular kinetic energy`
-      ],
-      correct: 0,
-      expl: `A frequent student error in ${chapterName} is mistaking macroscopic rest for microscopic inactivity; internal energy balances remain fully active.`
-    },
-    {
-      dimension: "Comparative Analytical Synthesis",
-      text: `When comparing "${chapterName}" with adjacent related chapters in ${subject}, what distinguishes its governing mechanisms?`,
-      options: [
-        `Its unique dependence on state variables rather than path-dependent mechanical work`,
-        `It operates independently of any underlying physical conservation laws`,
-        `It applies solely to extraterrestrial astrophysical phenomena`,
-        `It is the only chapter lacking empirical experimental validation`
-      ],
-      correct: 0,
-      expl: `The distinction of ${chapterName} lies in its specific formulation around state variables and boundary constraints.`
-    },
-    {
-      dimension: "Quantitative Problem Solving Strategy",
-      text: `When solving numerical assessment problems in "${chapterName}", what is the recommended first step according to standard marking schemes?`,
-      options: [
-        `List all given quantities with correct SI units, identify the target unknown, and state the governing formula`,
-        `Immediately multiply all numbers without checking dimensional compatibility`,
-        `Guess the answer from the multiple-choice options before reading the question stem`,
-        `Round off all initial data to the nearest multiple of ten before substitution`
-      ],
-      correct: 0,
-      expl: `CBSE marking rubrics award step marks for explicitly writing knowns, unknowns, and standard governing formulas with correct units.`
-    },
-    {
-      dimension: "Cause-and-Effect Mechanics",
-      text: `In a controlled system governed by "${chapterName}", what occurs if the primary driving parameter is doubled while maintaining all other variables constant?`,
-      options: [
-        `The corresponding physical response doubles or scales predictably according to the governing power-law`,
-        `The entire system collapses into an undefined singular state`,
-        `The response remains completely stationary and insensitive to all inputs`,
-        `The response scales inversely by a factor of ten thousand`
-      ],
-      correct: 0,
-      expl: `Linear or power-law scaling dictates that doubling the primary driver yields a predictable, reproducible increase in the dependent system response.`
-    }
-  ];
-  const now2 = Date.now();
-  const selectedFacets = facets.slice(0, Math.min(totalQuestions, facets.length));
-  return selectedFacets.map((facet, i) => {
-    const targetCorrect = i % 4;
-    const baseOptions = [...facet.options];
-    const correctText = baseOptions[facet.correct];
-    baseOptions.splice(facet.correct, 1);
-    const finalOptions = [];
-    let wrongIdx = 0;
-    for (let pos = 0; pos < 4; pos++) {
-      if (pos === targetCorrect) {
-        finalOptions.push(correctText);
-      } else {
-        finalOptions.push(baseOptions[wrongIdx++]);
-      }
-    }
-    const diff = difficultyLevel === "Mixed" ? i % 3 === 0 ? "Easy" : i % 3 === 1 ? "Medium" : "Hard" : difficultyLevel;
-    return {
-      id: `curriculum-q-${now2}-${i + 1}`,
-      text: facet.text,
-      questionText: facet.text,
-      options: finalOptions,
-      correctAnswer: targetCorrect,
-      correctAnswerIndex: targetCorrect,
-      explanation: facet.expl,
-      points: diff === "Hard" ? 5 : diff === "Medium" ? 4 : 3,
-      marks: diff === "Hard" ? 5 : diff === "Medium" ? 4 : 3,
-      difficulty: diff
-    };
-  });
-}
-function getCurriculumQuiz(params) {
-  const { chapterName, subject, classGrade, educationalBoard, difficultyLevel, totalQuestions } = params;
-  if (!chapterName || !chapterName.trim()) {
-    throw new Error("Chapter name is required to generate curriculum assessment.");
-  }
-  const cleanChap = chapterName.toLowerCase().trim();
-  const cleanSub = (subject || "").toLowerCase().trim();
-  let matchedBank = null;
-  for (const [key, items] of Object.entries(CURRICULUM_BANK)) {
-    if (cleanChap.includes(key) || cleanSub.includes(key)) {
-      matchedBank = items;
-      break;
-    }
-  }
-  let questions = [];
-  const now2 = Date.now();
-  if (matchedBank && matchedBank.length >= totalQuestions) {
-    questions = matchedBank.slice(0, totalQuestions).map((item, idx) => ({
-      id: `bank-q-${now2}-${idx + 1}`,
-      text: item.text,
-      questionText: item.text,
-      options: [...item.options],
-      correctAnswer: item.correctAnswer,
-      correctAnswerIndex: item.correctAnswer,
-      explanation: item.explanation,
-      points: item.marks,
-      marks: item.marks,
-      difficulty: item.difficulty
-    }));
-  } else {
-    questions = generateStructuredCurriculumQuestions(
-      chapterName,
-      subject,
-      classGrade,
-      educationalBoard,
-      difficultyLevel,
-      totalQuestions
-    );
-  }
-  validateQuizUniqueness(questions);
-  return {
-    title: `${subject}: ${chapterName} Assessment (${educationalBoard})`,
-    description: `Curriculum-grounded assessment for ${classGrade} aligned with ${educationalBoard} standards.`,
-    board: educationalBoard,
-    difficulty: difficultyLevel,
-    questions
-  };
-}
 
 // src/lib/questionTypes.ts
 var NUMERICAL_ANSWER_TOLERANCE = 0.01;
@@ -6823,6 +6314,331 @@ var OpsMetricsCollector = class {
 };
 var opsMetrics = new OpsMetricsCollector();
 
+// server/services/pdf-extractor.ts
+import zlib from "node:zlib";
+function decodePdfLiteralString(raw) {
+  return raw.replace(/\\n/g, "\n").replace(/\\r/g, "\r").replace(/\\t/g, "	").replace(/\\\(/g, "(").replace(/\\\)/g, ")").replace(/\\\\/g, "\\").replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+function extractTextFromPdfStreamContent(content) {
+  const chunks = [];
+  const tjMatches = content.matchAll(/\((?:\\.|[^\\()])*\)\s*Tj/g);
+  for (const m of tjMatches) {
+    const inner = m[0].replace(/\)\s*Tj$/, "").slice(1);
+    const decoded = decodePdfLiteralString(inner).trim();
+    if (decoded) chunks.push(decoded);
+  }
+  const tjArrayMatches = content.matchAll(/\[((?:\\.|[^\]])*?)\]\s*TJ/g);
+  for (const m of tjArrayMatches) {
+    const inner = m[1];
+    const parts = [];
+    for (const strMatch of inner.matchAll(/\((?:\\.|[^\\()])*\)/g)) {
+      parts.push(decodePdfLiteralString(strMatch[0].slice(1, -1)));
+    }
+    const joined = parts.join("").trim();
+    if (joined) chunks.push(joined);
+  }
+  return chunks;
+}
+function extractTextFromPdfBuffer(pdfBuffer, maxChars = 24e3) {
+  if (!Buffer.isBuffer(pdfBuffer) || pdfBuffer.length === 0) {
+    throw new Error("Uploaded PDF buffer is empty.");
+  }
+  const header = pdfBuffer.subarray(0, 8).toString("latin1");
+  if (!header.includes("%PDF-")) {
+    throw new Error("Invalid PDF file: missing %PDF- header.");
+  }
+  const rawLatin1 = pdfBuffer.toString("latin1");
+  const collected = [];
+  const streamRegex = /<<([\s\S]*?)>>\s*stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let match;
+  while ((match = streamRegex.exec(rawLatin1)) !== null) {
+    const dict = match[1] || "";
+    const streamBody = match[2] || "";
+    let decodedStream = streamBody;
+    if (/\/FlateDecode\b/.test(dict)) {
+      try {
+        const compressed = Buffer.from(streamBody, "latin1");
+        const inflated = zlib.inflateSync(compressed);
+        decodedStream = inflated.toString("latin1");
+      } catch {
+        try {
+          const compressed = Buffer.from(streamBody, "latin1");
+          const inflated = zlib.inflateRawSync(compressed);
+          decodedStream = inflated.toString("latin1");
+        } catch {
+          continue;
+        }
+      }
+    }
+    const extracted = extractTextFromPdfStreamContent(decodedStream);
+    if (extracted.length > 0) {
+      collected.push(...extracted);
+    }
+  }
+  if (collected.length === 0) {
+    collected.push(...extractTextFromPdfStreamContent(rawLatin1));
+  }
+  const combined = collected.join(" ").replace(/\s+/g, " ").replace(/[^\x20-\x7E\n]/g, " ").trim();
+  if (combined.length < 20) {
+    throw new Error(
+      "Could not extract readable text from the uploaded PDF. Please upload a text-based PDF (not a scanned image-only PDF) or paste chapter notes."
+    );
+  }
+  return combined.slice(0, maxChars);
+}
+
+// server/services/honors.ts
+import crypto2 from "node:crypto";
+var DEFAULT_COURSE_COMPLETION_CRITERIA = {
+  minExamsPerSubject: 2,
+  minAveragePercentage: 60,
+  minPassRate: 100
+};
+function normalizeCourseCriteria(raw) {
+  return {
+    minExamsPerSubject: Math.max(2, Number(raw?.minExamsPerSubject ?? 2) || 2),
+    minAveragePercentage: Math.min(100, Math.max(1, Number(raw?.minAveragePercentage ?? 60) || 60)),
+    minPassRate: Math.min(100, Math.max(1, Number(raw?.minPassRate ?? 100) || 100))
+  };
+}
+function resolveTierForPercentage(percentage, config) {
+  const goldMin = Number(config?.goldMinPercentage ?? 90);
+  const silverMin = Number(config?.silverMinPercentage ?? 75);
+  const bronzeMin = Number(config?.bronzeMinPercentage ?? 60);
+  if (percentage >= goldMin) return "Gold";
+  if (percentage >= silverMin) return "Silver";
+  if (percentage >= bronzeMin) return "Bronze";
+  return null;
+}
+function evaluateStudentHonors(params) {
+  const criteria = normalizeCourseCriteria(params.config?.courseCompletionCriteria);
+  const validSubs = (params.submissions || []).filter(
+    (s) => !s.rescheduled && !s.deleted && s.evaluationStatus !== "pending"
+  );
+  if (validSubs.length === 0) {
+    return {
+      earnedBadges: [],
+      inProgressAchievements: [
+        {
+          code: "TIER-BRONZE",
+          name: "Bronze Achievement (60\u201374%)",
+          category: "Exam Excellence",
+          description: "Score 60%+ on a published examination to earn your first Bronze badge.",
+          progressLabel: "0 qualifying exams completed",
+          progressPercentage: 0
+        },
+        {
+          code: "TIER-SILVER",
+          name: "Silver Achievement (75\u201389%)",
+          category: "Exam Excellence",
+          description: "Score 75%+ on a published examination.",
+          progressLabel: "0 qualifying exams completed",
+          progressPercentage: 0
+        },
+        {
+          code: "TIER-GOLD",
+          name: "Gold Achievement (90\u2013100%)",
+          category: "Exam Excellence",
+          description: "Score 90%+ on a published examination.",
+          progressLabel: "0 qualifying exams completed",
+          progressPercentage: 0
+        },
+        {
+          code: "CONSISTENT-3",
+          name: "Consistent Scholar (3 Passed Exams)",
+          category: "Consistent Performance",
+          description: "Pass at least 3 examinations.",
+          progressLabel: "0 / 3 passed exams",
+          progressPercentage: 0
+        }
+      ],
+      subjectCompletion: [],
+      newlyEligibleCertificates: [],
+      issuedCertificates: params.existingCertificates,
+      hasQualifyingActivity: false
+    };
+  }
+  const badgeMap = /* @__PURE__ */ new Map();
+  const subjectStats = /* @__PURE__ */ new Map();
+  let totalPassed = 0;
+  for (const sub of validSubs) {
+    const exam = params.examsById.get(sub.examId);
+    const subjectId = sub.subjectId || exam?.subjectId || "";
+    const subjectName = params.subjectsById.get(subjectId)?.name || "Subject";
+    const pct = Math.round(Number(sub.percentage || 0) * 100) / 100;
+    const awardedAt = sub.submittedAt || (/* @__PURE__ */ new Date()).toISOString();
+    if (sub.passed) totalPassed += 1;
+    if (subjectId) {
+      const prev = subjectStats.get(subjectId) || {
+        totalPct: 0,
+        count: 0,
+        passedCount: 0,
+        latestAt: awardedAt
+      };
+      prev.totalPct += pct;
+      prev.count += 1;
+      if (sub.passed) prev.passedCount += 1;
+      if (awardedAt > prev.latestAt) prev.latestAt = awardedAt;
+      subjectStats.set(subjectId, prev);
+    }
+    const tier = resolveTierForPercentage(pct, params.config);
+    if (tier) {
+      const key = `tier:${tier}:${sub.examId}`;
+      badgeMap.set(key, {
+        dedupeKey: key,
+        badgeCode: `NRES-${tier.toUpperCase()}-${sub.examId.slice(-6)}`,
+        badgeName: `${tier} Scholar \u2014 ${exam?.title || sub.examTitle || subjectName}`,
+        tier,
+        category: "Exam Excellence",
+        description: `Verified ${pct}% score on ${exam?.title || sub.examTitle || subjectName}.`,
+        examId: sub.examId,
+        subjectId: subjectId || null,
+        percentage: pct,
+        awardedAt
+      });
+    }
+    const chapterLabel = exam?.chapterName || sub.chapterName;
+    if (sub.passed && chapterLabel) {
+      const chKey = `chapter:${sub.examId}`;
+      badgeMap.set(chKey, {
+        dedupeKey: chKey,
+        badgeCode: `NRES-CHAP-${sub.examId.slice(-6)}`,
+        badgeName: `Chapter Completed: ${chapterLabel}`,
+        tier: pct >= 90 ? "Gold" : pct >= 75 ? "Silver" : "Bronze",
+        category: "Chapter Completion",
+        description: `Passed chapter assessment "${chapterLabel}" (${subjectName}) with ${pct}%.`,
+        examId: sub.examId,
+        subjectId: subjectId || null,
+        percentage: pct,
+        awardedAt
+      });
+    }
+  }
+  if (totalPassed >= 3) {
+    badgeMap.set("consistent:3", {
+      dedupeKey: "consistent:3",
+      badgeCode: "NRES-CONSISTENT-3",
+      badgeName: "Consistent Academic Performer",
+      tier: "Silver",
+      category: "Consistent Performance",
+      description: `Successfully passed ${totalPassed} verified examinations.`,
+      examId: null,
+      subjectId: null,
+      percentage: null,
+      awardedAt: validSubs[validSubs.length - 1]?.submittedAt || (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  const existingCertBySubject = new Map(params.existingCertificates.map((c) => [c.subjectId, c]));
+  const subjectCompletion = [];
+  const newlyEligibleCertificates = [];
+  for (const [subjectId, stats] of subjectStats.entries()) {
+    const subjectName = params.subjectsById.get(subjectId)?.name || subjectId;
+    const avgPct = Math.round(stats.totalPct / stats.count * 100) / 100;
+    const passRate = Math.round(stats.passedCount / stats.count * 1e4) / 100;
+    if (stats.count >= 2 && avgPct >= 80) {
+      const mKey = `mastery:${subjectId}`;
+      badgeMap.set(mKey, {
+        dedupeKey: mKey,
+        badgeCode: `NRES-MASTERY-${subjectId.toUpperCase().slice(0, 8)}`,
+        badgeName: `${subjectName} Subject Mastery`,
+        tier: avgPct >= 90 ? "Gold" : "Silver",
+        category: "Subject Mastery",
+        description: `Maintained ${avgPct}% average across ${stats.count} assessments in ${subjectName}.`,
+        examId: null,
+        subjectId,
+        percentage: avgPct,
+        awardedAt: stats.latestAt
+      });
+    }
+    const remainingRequirements = [];
+    if (stats.count < criteria.minExamsPerSubject) {
+      remainingRequirements.push(
+        `Complete ${criteria.minExamsPerSubject - stats.count} more exam(s) in ${subjectName} (${stats.count}/${criteria.minExamsPerSubject})`
+      );
+    }
+    if (avgPct < criteria.minAveragePercentage) {
+      remainingRequirements.push(
+        `Reach ${criteria.minAveragePercentage}% subject average (currently ${avgPct}%)`
+      );
+    }
+    if (passRate < criteria.minPassRate) {
+      remainingRequirements.push(
+        `Achieve ${criteria.minPassRate}% pass rate across subject exams (currently ${passRate}%)`
+      );
+    }
+    const eligible = remainingRequirements.length === 0;
+    const existingCert = existingCertBySubject.get(subjectId);
+    let issuedCert = existingCert;
+    if (eligible && !existingCert) {
+      const certCode = `NRES-CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${subjectId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 6)}-${crypto2.randomBytes(3).toString("hex").toUpperCase()}`;
+      issuedCert = {
+        id: `cert-${crypto2.randomUUID()}`,
+        certificateCode: certCode,
+        studentId: params.studentId,
+        subjectId,
+        subjectName,
+        classId: params.classId ?? null,
+        completedExamsCount: stats.count,
+        averagePercentage: avgPct,
+        criteriaSnapshot: criteria,
+        issuedAt: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      newlyEligibleCertificates.push(issuedCert);
+    }
+    subjectCompletion.push({
+      subjectId,
+      subjectName,
+      completedExams: stats.count,
+      requiredExams: criteria.minExamsPerSubject,
+      passedExams: stats.passedCount,
+      averagePercentage: avgPct,
+      passRate,
+      eligibleForCertificate: eligible || Boolean(issuedCert),
+      certificateIssued: Boolean(issuedCert),
+      certificateCode: issuedCert?.certificateCode,
+      issuedAt: issuedCert?.issuedAt,
+      remainingRequirements: issuedCert ? [] : remainingRequirements
+    });
+  }
+  const earnedBadges = Array.from(badgeMap.values());
+  const inProgressAchievements = [];
+  if (!earnedBadges.some((b) => b.tier === "Gold")) {
+    inProgressAchievements.push({
+      code: "TIER-GOLD",
+      name: "Gold Achievement (90\u2013100%)",
+      category: "Exam Excellence",
+      description: "Score 90%+ on any published examination.",
+      progressLabel: "Not yet earned",
+      progressPercentage: 0
+    });
+  }
+  if (totalPassed < 3) {
+    inProgressAchievements.push({
+      code: "CONSISTENT-3",
+      name: "Consistent Scholar (3 Passed Exams)",
+      category: "Consistent Performance",
+      description: "Pass at least 3 verified examinations.",
+      progressLabel: `${totalPassed} / 3 passed exams`,
+      progressPercentage: Math.round(totalPassed / 3 * 100)
+    });
+  }
+  const allIssuedCertificates = [
+    ...params.existingCertificates.map((c) => ({
+      ...c,
+      subjectName: c.subjectName || params.subjectsById.get(c.subjectId)?.name || c.subjectId
+    })),
+    ...newlyEligibleCertificates
+  ];
+  return {
+    earnedBadges,
+    inProgressAchievements,
+    subjectCompletion,
+    newlyEligibleCertificates,
+    issuedCertificates: allIssuedCertificates,
+    hasQualifyingActivity: true
+  };
+}
+
 // server.ts
 var GeminiServicePool = class _GeminiServicePool {
   constructor() {
@@ -7164,138 +6980,133 @@ Regarding your question: **"${message}"**
   async generateQuiz(params) {
     const {
       chapterName,
+      chapterNumber,
       subject,
       classGrade,
       language = "English",
       educationalBoard,
       difficultyLevel,
-      totalQuestions = 5
+      totalQuestions = 5,
+      questionTypes = ["single"],
+      totalMarks,
+      studyMaterialText
     } = params;
-    const systemPrompt = `You are an expert curriculum test designer and academician for ${educationalBoard}, preparing high-standard examination papers for ${classGrade} students in ${language}.
-Your task is to generate exactly ${totalQuestions} multiple-choice questions for the chapter "${chapterName}" in the subject "${subject}".
+    const cleanMaterial = (studyMaterialText || "").trim();
+    const allowedTypes = Array.isArray(questionTypes) && questionTypes.length > 0 ? questionTypes.map((t) => normalizeQuestionType(t)) : ["single"];
+    const targetTotalMarks = totalMarks && totalMarks > 0 ? totalMarks : totalQuestions * 4;
+    const baseMarksPerQ = Math.max(1, Math.floor(targetTotalMarks / Math.max(1, totalQuestions)));
+    const chapterHeading = chapterNumber ? `Chapter ${chapterNumber}: ${chapterName}` : chapterName;
+    const groundingInstruction = cleanMaterial ? `
+
+STRICT MATERIAL GROUNDING REQUIREMENT:
+You MUST base every question, option, answer, and explanation ONLY on the uploaded study material excerpt below. Do NOT invent facts outside this excerpt.
+--- UPLOADED STUDY MATERIAL ---
+${cleanMaterial.slice(0, 18e3)}
+--- END MATERIAL ---` : "";
+    const systemPrompt = `You are an expert curriculum test designer for ${educationalBoard}, preparing examination questions for ${classGrade} students in ${language}.
+Generate exactly ${totalQuestions} questions for "${chapterHeading}" in "${subject}".
 Difficulty: ${difficultyLevel}.
+Requested question types (distribute across these): ${allowedTypes.join(", ")}.
+Target total marks: ${targetTotalMarks} (approx ${baseMarksPerQ} marks per question).${groundingInstruction}
 
 OUTPUT FORMAT REQUIREMENT:
-You MUST respond with pure JSON only (no markdown backticks, no wrapping text).
-The JSON schema must be:
+Respond with pure JSON only (no markdown backticks).
+Schema:
 {
-  "title": "Unit Examination: ${chapterName}",
-  "description": "Comprehensive evaluation of ${chapterName} (${subject}) aligned with ${educationalBoard} standards.",
+  "title": "Chapter Examination: ${chapterHeading}",
+  "description": "Evaluation of ${chapterHeading} (${subject}) aligned with ${educationalBoard} standards.",
   "questions": [
     {
       "id": "q1",
-      "text": "The full question text here",
-      "options": [
-        "Option A text",
-        "Option B text",
-        "Option C text",
-        "Option D text"
-      ],
+      "type": "single",
+      "text": "Question text",
+      "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctAnswer": 0,
-      "explanation": "Detailed pedagogical explanation of why option A is correct and why other options are incorrect.",
-      "points": 4,
+      "explanation": "Explanation referencing the chapter/material.",
+      "points": ${baseMarksPerQ},
       "difficulty": "${difficultyLevel === "Mixed" ? "Medium" : difficultyLevel}"
     }
   ]
 }
 
-RULES:
-- 'correctAnswer' must be the 0-based index of the correct option (0, 1, 2, or 3).
-- Exactly 4 options per question.
-- Questions must be conceptually sound, factually accurate according to ${educationalBoard} textbook syllabus, and unambiguous.
-- MATHEMATICAL & SCIENTIFIC FORMULA REPRESENTATION:
-  * Whenever questions, options, or explanations involve math, physics, chemistry, or scientific formulas, format them in standard LaTeX wrapped in $...$ (e.g. $x^2 - 4x + 3 = 0$, $\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$, $\\text{H}_2\\text{O}$, $9.8\\text{ m/s}^2$).
-  * This guarantees formulas render cleanly and beautifully for students and teachers.
-- Include clear explanation for each question so teachers can evaluate and students can learn from mistakes.`;
+TYPE RULES:
+- For "single" (MCQ): 4 options, correctAnswer is 0-based index (0..3).
+- For "true_false": options MUST be ["True", "False"], correctAnswer is 0 (True) or 1 (False).
+- For "short" or "fill_blank": options can be [], correctAnswer is a concise expected answer string.
+- Format math/science formulas in LaTeX $...$.`;
+    const jsonText = await this.generateWithModelFallback({
+      systemInstruction: systemPrompt,
+      contents: [
+        {
+          role: "user",
+          parts: [
+            {
+              text: `Generate exactly ${totalQuestions} questions (${allowedTypes.join(", ")}) for ${chapterHeading}, Subject: "${subject}", Class: "${classGrade}", Board: "${educationalBoard}", Language: "${language}", Difficulty: "${difficultyLevel}".`
+            }
+          ]
+        }
+      ],
+      responseMimeType: "application/json",
+      temperature: 0.2
+    });
+    const cleaned = (jsonText || "").replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
+    let parsed = null;
     try {
-      const jsonText = await this.generateWithModelFallback({
-        systemInstruction: systemPrompt,
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: `Generate exactly ${totalQuestions} curriculum exam questions for Chapter: "${chapterName}", Subject: "${subject}", Class: "${classGrade}", Board: "${educationalBoard}", Language: "${language}", Level: "${difficultyLevel}".`
-              }
-            ]
-          }
-        ],
-        responseMimeType: "application/json",
-        temperature: 0.25
-      });
-      const cleaned = (jsonText || "").replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/\s*```$/i, "").trim();
-      let parsed = null;
-      try {
-        parsed = JSON.parse(cleaned);
-      } catch (parseErr) {
-        const match = cleaned.match(/\{[\s\S]*\}/);
-        if (match) {
-          parsed = JSON.parse(match[0]);
-        } else {
-          throw new Error("Could not parse JSON from model output");
-        }
+      parsed = JSON.parse(cleaned);
+    } catch {
+      const match = cleaned.match(/\{[\s\S]*\}/);
+      if (match) {
+        parsed = JSON.parse(match[0]);
+      } else {
+        throw new Error("AI provider returned invalid JSON output.");
       }
-      if (!parsed || !Array.isArray(parsed.questions)) {
-        throw new Error("Invalid JSON structure returned by model");
-      }
-      const questions = parsed.questions.map((q, idx) => {
-        const qText = q.questionText || q.text || `Question ${idx + 1}`;
-        const options = Array.isArray(q.options) && q.options.length === 4 ? q.options.map((opt) => String(opt)) : ["Option A", "Option B", "Option C", "Option D"];
-        const correctIdx = typeof q.correctAnswer === "number" && q.correctAnswer >= 0 && q.correctAnswer <= 3 ? q.correctAnswer : typeof q.correctAnswerIndex === "number" && q.correctAnswerIndex >= 0 && q.correctAnswerIndex <= 3 ? q.correctAnswerIndex : 0;
-        const explanation = q.explanation || "Refer to the textbook concept notes.";
-        const marks = typeof q.marks === "number" ? q.marks : typeof q.points === "number" ? q.points : 5;
-        const diff = q.difficulty || (difficultyLevel === "Mixed" ? idx % 3 === 0 ? "Easy" : idx % 3 === 1 ? "Medium" : "Hard" : difficultyLevel);
-        return {
-          id: `ai-q-${Date.now()}-${idx + 1}`,
-          text: qText,
-          questionText: qText,
-          options,
-          correctAnswer: correctIdx,
-          correctAnswerIndex: correctIdx,
-          explanation,
-          points: marks,
-          marks,
-          difficulty: diff
-        };
-      });
-      let validatedQuestions = questions;
-      try {
-        if (questions.length < totalQuestions) {
-          throw new Error(`AI generated ${questions.length} questions, expected ${totalQuestions}`);
-        }
-        validateQuizUniqueness(questions.slice(0, totalQuestions));
-        validatedQuestions = questions.slice(0, totalQuestions);
-      } catch (validationErr) {
-        console.warn("[Gemini AI Service] AI generated questions failed uniqueness validation, falling back to curriculum question bank:", validationErr.message);
-        return getCurriculumQuiz({
-          chapterName,
-          subject,
-          classGrade,
-          language,
-          educationalBoard,
-          difficultyLevel,
-          totalQuestions
-        });
-      }
-      return {
-        title: parsed.title || `${subject}: ${chapterName} Assessment`,
-        description: parsed.description || `Assessment paper for ${classGrade} aligned with ${educationalBoard}.`,
-        board: educationalBoard,
-        difficulty: difficultyLevel,
-        questions: validatedQuestions
-      };
-    } catch (err) {
-      console.warn("[Gemini AI Service] Quiz generation falling back to curriculum syllabus:", err?.message || err);
-      return getCurriculumQuiz({
-        chapterName,
-        subject,
-        classGrade,
-        language,
-        educationalBoard,
-        difficultyLevel,
-        totalQuestions
-      });
     }
+    if (!parsed || !Array.isArray(parsed.questions) || parsed.questions.length === 0) {
+      throw new Error("AI provider returned an empty question list.");
+    }
+    const questions = parsed.questions.slice(0, totalQuestions).map((q, idx) => {
+      const qType = normalizeQuestionType(q.type || allowedTypes[idx % allowedTypes.length] || "single");
+      const qText = String(q.questionText || q.text || `Question ${idx + 1}`).trim();
+      let options = [];
+      let correctAnswer = 0;
+      if (qType === "true_false") {
+        options = ["True", "False"];
+        const rawAns = String(q.correctAnswer ?? q.correctAnswerIndex ?? "0").toLowerCase();
+        correctAnswer = rawAns === "1" || rawAns === "false" ? 1 : 0;
+      } else if (qType === "short" || qType === "fill_blank" || qType === "numerical" || qType === "subjective") {
+        options = [];
+        correctAnswer = String(q.correctAnswer ?? q.expectedAnswer ?? "").trim();
+      } else {
+        options = Array.isArray(q.options) && q.options.length >= 2 ? q.options.slice(0, 4).map((opt) => String(opt)) : ["Option A", "Option B", "Option C", "Option D"];
+        while (options.length < 4) options.push(`Option ${String.fromCharCode(65 + options.length)}`);
+        const rawIdx = typeof q.correctAnswer === "number" ? q.correctAnswer : Number(q.correctAnswerIndex ?? 0);
+        correctAnswer = Number.isFinite(rawIdx) && rawIdx >= 0 && rawIdx < options.length ? rawIdx : 0;
+      }
+      const explanation = String(q.explanation || "Refer to the uploaded chapter material.").trim();
+      const marks = idx === totalQuestions - 1 ? Math.max(1, targetTotalMarks - baseMarksPerQ * (totalQuestions - 1)) : baseMarksPerQ;
+      const diff = q.difficulty || (difficultyLevel === "Mixed" ? idx % 3 === 0 ? "Easy" : idx % 3 === 1 ? "Medium" : "Hard" : difficultyLevel);
+      return {
+        id: `ai-q-${Date.now()}-${idx + 1}`,
+        text: qText,
+        questionText: qText,
+        type: qType,
+        options,
+        correctAnswer,
+        correctAnswerIndex: typeof correctAnswer === "number" ? correctAnswer : 0,
+        explanation,
+        points: marks,
+        marks,
+        difficulty: diff
+      };
+    });
+    return {
+      title: parsed.title || `Chapter Examination: ${chapterHeading}`,
+      description: parsed.description || `Evaluation of ${chapterHeading} (${subject}) aligned with ${educationalBoard} standards.`,
+      board: educationalBoard,
+      difficulty: difficultyLevel,
+      groundedInMaterial: Boolean(cleanMaterial),
+      questions
+    };
   }
   /**
    * Multi-Turn Gemini Chatbot with specific role-based system instructions
@@ -7590,7 +7401,7 @@ if (process.env.NODE_ENV === "production" && (!process.env.JWT_SECRET || process
   console.error("[FATAL] In production mode, JWT_SECRET environment variable must be set with at least 32 characters.");
   process.exit(1);
 }
-var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto2.randomBytes(32).toString("hex");
+var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto3.randomBytes(32).toString("hex");
 var app = express();
 var PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3e3;
 app.disable("x-powered-by");
@@ -7750,7 +7561,8 @@ function deleteStorageFileIfLocal(imageUrl) {
   }
 }
 var academicYears = [
-  { id: "ay-2025-26", name: "2025-2026", isCurrent: true },
+  { id: "ay-2026-27", name: "2026-2027", isCurrent: true },
+  { id: "ay-2025-26", name: "2025-2026", isCurrent: false },
   { id: "ay-2024-25", name: "2024-2025", isCurrent: false }
 ];
 var classes = [
@@ -8171,6 +7983,10 @@ var schoolNotices = [
   }
 ];
 var academicConfig = {
+  bronzeMinPercentage: 60,
+  silverMinPercentage: 75,
+  goldMinPercentage: 90,
+  courseCompletionCriteria: { ...DEFAULT_COURSE_COMPLETION_CRITERIA },
   testBadges: [
     { id: "tb-1", name: "Centurion (100%)", minPercentage: 100, description: "Flawless 100% score on unit or term assessment", iconName: "Crown" },
     { id: "tb-2", name: "Prodigy (90%+)", minPercentage: 90, description: "Achieved 90% or higher in subject test", iconName: "Star" },
@@ -8189,6 +8005,270 @@ var academicConfig = {
     { id: "st-4", tierName: "Second Class / Pass", minAveragePercentage: 40, color: "slate", badgeLabel: "Tier IV: Satisfactory Pass" }
   ]
 };
+var issuedCertificatesStore = [];
+var studentBadgesStore = [];
+var platformAuditLogsStore = [];
+var examChapterMetaStore = {};
+var phase8SchemaEnsured = false;
+async function ensurePhase8Schema() {
+  if (!isPostgresMode() || phase8SchemaEnsured) return;
+  try {
+    await pool.query(`
+      ALTER TABLE exams
+        ADD COLUMN IF NOT EXISTS chapter_number TEXT,
+        ADD COLUMN IF NOT EXISTS chapter_name TEXT,
+        ADD COLUMN IF NOT EXISTS allowed_attempts INTEGER NOT NULL DEFAULT 1,
+        ADD COLUMN IF NOT EXISTS source_material_id TEXT,
+        ADD COLUMN IF NOT EXISTS ai_generated BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE academic_config
+        ADD COLUMN IF NOT EXISTS course_completion_criteria JSONB NOT NULL DEFAULT '{"minExamsPerSubject": 2, "minAveragePercentage": 60, "minPassRate": 100}'::jsonb;
+      CREATE TABLE IF NOT EXISTS student_badges (
+        id TEXT PRIMARY KEY,
+        dedupe_key TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        badge_code TEXT NOT NULL,
+        badge_name TEXT NOT NULL,
+        tier TEXT NOT NULL CHECK (tier IN ('Bronze', 'Silver', 'Gold', 'Diamond')),
+        category TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        exam_id TEXT REFERENCES exams(id) ON DELETE SET NULL,
+        subject_id TEXT REFERENCES subjects(id) ON DELETE SET NULL,
+        percentage NUMERIC(5, 2),
+        awarded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS completion_certificates (
+        id TEXT PRIMARY KEY,
+        certificate_code TEXT NOT NULL UNIQUE,
+        student_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+        class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+        completed_exams_count INTEGER NOT NULL CHECK (completed_exams_count > 0),
+        average_percentage NUMERIC(5, 2) NOT NULL,
+        criteria_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+        issued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (student_id, subject_id)
+      );
+      CREATE TABLE IF NOT EXISTS platform_audit_logs (
+        id TEXT PRIMARY KEY,
+        occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        actor_id TEXT,
+        actor_role TEXT,
+        action TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        target_id TEXT,
+        details JSONB NOT NULL DEFAULT '{}'::jsonb
+      );
+    `);
+    phase8SchemaEnsured = true;
+  } catch (err) {
+    console.warn("[Phase8 Schema] Warning ensuring Phase 8 tables:", err);
+  }
+}
+async function recordPlatformAudit(entry) {
+  const id = `paud-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
+  const cleanDetails = entry.details ? { ...entry.details } : {};
+  delete cleanDetails.password;
+  delete cleanDetails.passwordHash;
+  delete cleanDetails.token;
+  if (isPostgresMode()) {
+    try {
+      await ensurePhase8Schema();
+      await pool.query(
+        `INSERT INTO platform_audit_logs (id, actor_id, actor_role, action, target_type, target_id, details)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [
+          id,
+          entry.actorId || null,
+          entry.actorRole || null,
+          entry.action,
+          entry.targetType,
+          entry.targetId || null,
+          JSON.stringify(cleanDetails)
+        ]
+      );
+      return;
+    } catch (err) {
+      console.warn("[Platform Audit] Failed PG insert:", err);
+    }
+  }
+  platformAuditLogsStore.unshift({
+    id,
+    occurredAt: (/* @__PURE__ */ new Date()).toISOString(),
+    actorId: entry.actorId || null,
+    actorRole: entry.actorRole || null,
+    action: entry.action,
+    targetType: entry.targetType,
+    targetId: entry.targetId || null,
+    details: cleanDetails
+  });
+}
+async function syncAndGetStudentHonors(studentId) {
+  if (isPostgresMode()) {
+    await ensurePhase8Schema();
+    const repos = runtimeStorage.getRepositories();
+    const [student2, subsRes, examsRes, subjectsRes, cfg] = await Promise.all([
+      repos.userAuth.findById(studentId),
+      repos.attemptsAndSubmissions.listSubmissions({ studentId }, { page: 1, limit: 1e3 }),
+      repos.exams.listExams({}, { page: 1, limit: 1e3 }),
+      repos.academicStructure.listSubjects(),
+      repos.academicStructure.getAcademicConfig().catch(() => academicConfig)
+    ]);
+    const certsRes = await pool.query(
+      `SELECT id, certificate_code, student_id, subject_id, class_id, completed_exams_count, average_percentage, criteria_snapshot, issued_at
+       FROM completion_certificates WHERE student_id = $1 ORDER BY issued_at DESC`,
+      [studentId]
+    );
+    const existingCertificates2 = certsRes.rows.map((r) => ({
+      id: r.id,
+      certificateCode: r.certificate_code,
+      studentId: r.student_id,
+      subjectId: r.subject_id,
+      classId: r.class_id,
+      completedExamsCount: Number(r.completed_exams_count),
+      averagePercentage: Number(r.average_percentage),
+      criteriaSnapshot: r.criteria_snapshot || DEFAULT_COURSE_COMPLETION_CRITERIA,
+      issuedAt: r.issued_at instanceof Date ? r.issued_at.toISOString() : String(r.issued_at)
+    }));
+    const examsById2 = new Map(
+      examsRes.items.map((e) => [
+        e.id,
+        {
+          id: e.id,
+          title: e.title,
+          subjectId: e.subjectId,
+          chapterName: e.chapterName || examChapterMetaStore[e.id]?.chapterName,
+          chapterNumber: e.chapterNumber || examChapterMetaStore[e.id]?.chapterNumber
+        }
+      ])
+    );
+    const subjectsById2 = new Map(
+      subjectsRes.map((s) => [s.id, { id: s.id, name: s.name }])
+    );
+    const cfgRowRes = await pool.query(
+      `SELECT course_completion_criteria FROM academic_config WHERE id = 'default' LIMIT 1`
+    ).catch(() => ({ rows: [] }));
+    const mergedConfig = {
+      ...academicConfig,
+      ...cfg || {},
+      courseCompletionCriteria: normalizeCourseCriteria(
+        cfgRowRes.rows[0]?.course_completion_criteria || cfg?.courseCompletionCriteria || academicConfig.courseCompletionCriteria
+      )
+    };
+    const result2 = evaluateStudentHonors({
+      studentId,
+      classId: student2?.classId || null,
+      submissions: subsRes.items,
+      examsById: examsById2,
+      subjectsById: subjectsById2,
+      existingCertificates: existingCertificates2,
+      config: mergedConfig
+    });
+    for (const badge of result2.earnedBadges) {
+      await pool.query(
+        `INSERT INTO student_badges (id, dedupe_key, student_id, badge_code, badge_name, tier, category, description, exam_id, subject_id, percentage, awarded_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         ON CONFLICT (dedupe_key) DO NOTHING`,
+        [
+          `bdg-${crypto3.randomUUID()}`,
+          `${studentId}:${badge.dedupeKey}`,
+          studentId,
+          badge.badgeCode,
+          badge.badgeName,
+          badge.tier,
+          badge.category,
+          badge.description,
+          badge.examId,
+          badge.subjectId,
+          badge.percentage,
+          badge.awardedAt
+        ]
+      );
+    }
+    for (const cert of result2.newlyEligibleCertificates) {
+      const ins = await pool.query(
+        `INSERT INTO completion_certificates (id, certificate_code, student_id, subject_id, class_id, completed_exams_count, average_percentage, criteria_snapshot, issued_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+         ON CONFLICT (student_id, subject_id) DO NOTHING
+         RETURNING id`,
+        [
+          cert.id,
+          cert.certificateCode,
+          cert.studentId,
+          cert.subjectId,
+          cert.classId || null,
+          cert.completedExamsCount,
+          cert.averagePercentage,
+          JSON.stringify(cert.criteriaSnapshot),
+          cert.issuedAt
+        ]
+      );
+      if ((ins.rowCount ?? 0) > 0) {
+        await recordPlatformAudit({
+          actorId: studentId,
+          actorRole: "system",
+          action: "certificate_issued",
+          targetType: "completion_certificate",
+          targetId: cert.id,
+          details: { subjectId: cert.subjectId, certificateCode: cert.certificateCode, averagePercentage: cert.averagePercentage }
+        });
+      }
+    }
+    return {
+      ...result2,
+      criteria: mergedConfig.courseCompletionCriteria
+    };
+  }
+  const student = users.find((u) => u.id === studentId);
+  const subs = submissions.filter((s) => s.studentId === studentId);
+  const examsById = new Map(
+    exams.map((e) => [
+      e.id,
+      {
+        id: e.id,
+        title: e.title,
+        subjectId: e.subjectId,
+        chapterName: e.chapterName,
+        chapterNumber: e.chapterNumber
+      }
+    ])
+  );
+  const subjectsById = new Map(
+    subjects.map((s) => [s.id, { id: s.id, name: s.name }])
+  );
+  const existingCertificates = issuedCertificatesStore.filter((c) => c.studentId === studentId);
+  const result = evaluateStudentHonors({
+    studentId,
+    classId: student?.classId || null,
+    submissions: subs,
+    examsById,
+    subjectsById,
+    existingCertificates,
+    config: academicConfig
+  });
+  for (const badge of result.earnedBadges) {
+    const key = `${studentId}:${badge.dedupeKey}`;
+    if (!studentBadgesStore.some((b) => b.dedupeKey === key)) {
+      studentBadgesStore.push({ id: `bdg-${crypto3.randomUUID()}`, dedupeKey: key, studentId, ...badge });
+    }
+  }
+  for (const cert of result.newlyEligibleCertificates) {
+    if (!issuedCertificatesStore.some((c) => c.studentId === studentId && c.subjectId === cert.subjectId)) {
+      issuedCertificatesStore.push(cert);
+      await recordPlatformAudit({
+        actorId: studentId,
+        actorRole: "system",
+        action: "certificate_issued",
+        targetType: "completion_certificate",
+        targetId: cert.id,
+        details: { subjectId: cert.subjectId, certificateCode: cert.certificateCode }
+      });
+    }
+  }
+  return {
+    ...result,
+    criteria: normalizeCourseCriteria(academicConfig.courseCompletionCriteria)
+  };
+}
 var appNotifications = [
   {
     id: "notif-1",
@@ -8968,7 +9048,7 @@ app.post("/api/storage/upload", requireAuth, requireRole("teacher", "superadmin"
     const buffer = Buffer.from(cleanBase64, "base64");
     const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : ".jpg";
     const rawClean = (filename || "asset").replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+/, "").slice(0, 32) || "asset";
-    const entropy = crypto2.randomBytes(12).toString("hex");
+    const entropy = crypto3.randomBytes(12).toString("hex");
     const uniqueFileName = `${rawClean}-${entropy}${ext}`;
     const destination = path3.join(UPLOAD_DIR, uniqueFileName);
     fs3.writeFileSync(destination, buffer);
@@ -9238,7 +9318,7 @@ function publicUser(u) {
 }
 function generateSecureTemporaryPassword() {
   const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*";
-  const bytes = crypto2.randomBytes(16);
+  const bytes = crypto3.randomBytes(16);
   let result = "";
   for (let i = 0; i < 16; i++) {
     result += chars[bytes[i] % chars.length];
@@ -9273,7 +9353,7 @@ function findParentByExactPhone(rawPhone) {
 }
 function generateUniqueUserId(prefix, extraUsers = []) {
   for (let attempt = 0; attempt < 25; attempt++) {
-    const suffix = crypto2.randomUUID().replace(/-/g, "").slice(0, 12);
+    const suffix = crypto3.randomUUID().replace(/-/g, "").slice(0, 12);
     const candidate = `usr-${prefix}-${suffix}`;
     const taken = users.some((u) => u.id === candidate) || extraUsers.some((u) => u.id === candidate);
     if (!taken) return candidate;
@@ -9297,12 +9377,12 @@ function generateUniqueUsername(prefix, fullName, extraUsers = []) {
     return base;
   }
   for (let attempt = 0; attempt < 20; attempt++) {
-    const rand = crypto2.randomInt(100, 1e3);
+    const rand = crypto3.randomInt(100, 1e3);
     const candidate = `${base}${rand}`;
     if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
   }
   for (let attempt = 0; attempt < 15; attempt++) {
-    const hex = crypto2.randomBytes(4).toString("hex");
+    const hex = crypto3.randomBytes(4).toString("hex");
     const candidate = `${base}_${hex}`;
     if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
   }
@@ -9735,7 +9815,7 @@ function createNotificationSafe(params) {
       if (exists) return false;
     }
     const newNotif = {
-      id: `notif-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `notif-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
       title: params.title,
       message: params.message,
       category: params.category || "exam",
@@ -10112,7 +10192,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
           status: 401
         });
         await userAuth.recordLoginAudit({
-          id: `log-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `log-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
           userId: creds?.id ?? null,
           userName: creds?.username ?? lookup,
           role: creds ? creds.role : "unauthenticated",
@@ -10130,7 +10210,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
       if (!pgUser) return res.status(401).json({ error: genericError });
       const hydrated = await hydratePgUserForAuth(pgUser);
       await userAuth.recordLoginAudit({
-        id: `log-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `log-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         userId: hydrated.id,
         userName: hydrated.name,
         role: hydrated.role,
@@ -10518,12 +10598,12 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
           return res.status(409).json({ error: `A user with email ${finalEmail2} already exists` });
         }
       }
-      const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
       const hasCustomPassword2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const rawPassword2 = hasCustomPassword2 ? String(password2).trim() : generateSecureTemporaryPassword();
       const hashedPassword2 = bcrypt2.hashSync(rawPassword2, 12);
-      const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
-      const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
+      const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const txResult = await runtimeStorage.withTransaction(async (tx) => {
         let linkedParent2 = null;
@@ -10555,10 +10635,10 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
               linkedParent2 = existingParent;
             } else {
               parentTempPassword2 = generateSecureTemporaryPassword();
-              const parentUsername = `par.${pName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+              const parentUsername = `par.${pName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
               createdParent2 = await repos.userAuth.createUser(
                 {
-                  id: `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+                  id: `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
                   name: pName,
                   username: parentUsername,
                   phone: pNorm,
@@ -10662,7 +10742,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
       return res.status(400).json({ error: "Class, Division, and Roll Number are compulsory for students." });
     }
   }
-  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
+  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
   const finalEmail = (email || "").trim();
   if (finalEmail) {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -10875,7 +10955,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
             }
           }
         }
-        const employeeId = role === "superadmin" || role === "teacher" ? (u.employeeId || u["Employee ID"] || "").toString().trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}` : void 0;
+        const employeeId = role === "superadmin" || role === "teacher" ? (u.employeeId || u["Employee ID"] || "").toString().trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
         const cleanEmail = (u.email || "").trim();
         if (cleanEmail) {
           const lowerEmail = cleanEmail.toLowerCase();
@@ -10886,7 +10966,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
           }
         }
         const preferredU = (u.username || "").trim();
-        const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+        const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
         const lowerUsername = cleanUsername.toLowerCase();
         const dupUser = seenBatchUsernames.has(lowerUsername) ? { username: cleanUsername } : await repos.userAuth.findByIdentifier(cleanUsername);
         if (dupUser && dupUser.username.toLowerCase() === lowerUsername) {
@@ -10905,7 +10985,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
         const hasCustomPass = rawCustomPassword.length >= 8;
         const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
         const passwordHash = await hashPasswordAsync(rawPass, 12);
-        const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+        const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
         seenBatchUsernames.add(lowerUsername);
         if (cleanEmail) seenBatchEmails.add(cleanEmail.toLowerCase());
         stagedUsers.push({
@@ -11165,7 +11245,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
       }
     }
     if (role === "teacher" || role === "superadmin") {
-      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto2.randomInt(100, 1e3)}`;
+      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}`;
     }
     const prefix = role === "superadmin" ? "admin" : role === "teacher" ? "teach" : role === "student" ? "stud" : "parent";
     const newId = generateUniqueUserId(prefix, batchUsers);
@@ -11489,7 +11569,7 @@ app.delete(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, r
         }
       }
       await repos.userAuth.deleteUser(id2, {
-        id: `del-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `del-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         deletedUserName: target.name,
         role: target.role,
         identifier: target.rollNo || target.employeeId || target.phone || target.username || target.email || target.id,
@@ -12111,7 +12191,11 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
     endTime,
     durationMinutes,
     passingScore,
-    questions
+    questions,
+    chapterNumber,
+    chapterName,
+    allowedAttempts,
+    aiGenerated
   } = req.body;
   if (questions !== void 0 && !Array.isArray(questions)) {
     return res.status(400).json({ error: "questions must be an array." });
@@ -12120,7 +12204,7 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
   const resolvedDivisionId = rawDivId !== void 0 ? rawDivId : targetDivisionId;
   if (isPostgresMode()) {
     try {
-      const examId = `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const examId = `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
       const startIso = startTime || (/* @__PURE__ */ new Date()).toISOString();
       const dur = Number(durationMinutes ?? 30);
       const endIso = endTime || new Date(Date.now() + Math.max((Number.isFinite(dur) ? dur : 30) + 120, 120) * 60 * 1e3).toISOString();
@@ -12155,7 +12239,40 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
         void 0,
         actor
       );
-      return res.status(201).json({ message: "Exam created successfully", exam: created });
+      await ensurePhase8Schema();
+      await pool.query(
+        `UPDATE exams
+         SET chapter_number = $1, chapter_name = $2, allowed_attempts = $3, ai_generated = $4
+         WHERE id = $5`,
+        [
+          chapterNumber ? String(chapterNumber).trim() : null,
+          chapterName ? String(chapterName).trim() : null,
+          Math.max(1, Number(allowedAttempts ?? 1) || 1),
+          Boolean(aiGenerated),
+          examId
+        ]
+      ).catch(() => void 0);
+      examChapterMetaStore[examId] = {
+        chapterNumber: chapterNumber ? String(chapterNumber).trim() : void 0,
+        chapterName: chapterName ? String(chapterName).trim() : void 0,
+        allowedAttempts: Math.max(1, Number(allowedAttempts ?? 1) || 1),
+        aiGenerated: Boolean(aiGenerated)
+      };
+      await recordPlatformAudit({
+        actorId: req.user?.id,
+        actorRole: req.user?.role,
+        action: (status || "draft") === "published" ? "exam_published" : "exam_created_draft",
+        targetType: "exam",
+        targetId: examId,
+        details: { title, chapterNumber: chapterNumber || null, chapterName: chapterName || null, status: status || "draft" }
+      });
+      return res.status(201).json({
+        message: "Exam created successfully",
+        exam: {
+          ...created,
+          ...examChapterMetaStore[examId]
+        }
+      });
     } catch (err) {
       return sendPgRouteError(res, err);
     }
@@ -12183,7 +12300,7 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
   const questionList = normalizedQ.questions;
   const totalMarks = computeQuestionsTotalMarks(questionList, 10);
   const newExam = {
-    id: `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    id: `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
     title: validated.examTitle,
     description: description || "",
     subjectId: validated.subjectId,
@@ -12503,7 +12620,7 @@ app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "supe
       const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
       const created = await runtimeStorage.getRepositories().questionBank.createQuestion(
         {
-          id: `qb-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+          id: `qb-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
           text,
           type,
           options,
@@ -12556,7 +12673,7 @@ app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "supe
   }
   const newQ = {
     ...normalizedRes.question,
-    id: `qb-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+    id: `qb-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
     subjectId: targetSubjectId,
     classId: targetClassId,
     chapterName: typeof chapterName === "string" && chapterName.trim() ? chapterName.trim() : "General Chapter",
@@ -12722,7 +12839,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
         }
         normalizedBulkQuestions2.push({
           ...validatedQ.question,
-          id: `qb-${Date.now()}-${i}-${crypto2.randomBytes(3).toString("hex")}`,
+          id: `qb-${Date.now()}-${i}-${crypto3.randomBytes(3).toString("hex")}`,
           subjectId: qSubjectId || "sub-phy",
           classId: qClassId,
           chapterName: q.chapterName || "Uploaded Chapter",
@@ -12745,7 +12862,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
           const totalMarks = computeQuestionsTotalMarks(addedQuestions2, 1);
           newExam = await repos.exams.createExamWithQuestions(
             {
-              id: `exm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+              id: `exm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
               title: String(examDetails2.title || "Bulk Imported Exam").trim(),
               description: String(examDetails2.description || ""),
               subjectId: String(examDetails2.subjectId || addedQuestions2[0].subjectId),
@@ -12840,7 +12957,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
   normalizedBulkQuestions.forEach((normQ, idx) => {
     const newQ = {
       ...normQ,
-      id: `qb-${Date.now()}-${idx}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `qb-${Date.now()}-${idx}-${crypto3.randomBytes(3).toString("hex")}`,
       teacherId: teacher.id,
       inQuestionBank: true,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -12852,7 +12969,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
   if (autoScheduleExam && validatedExamConfig && "ok" in validatedExamConfig) {
     const totalMarks = computeQuestionsTotalMarks(addedQuestions, 1);
     createdExam = {
-      id: `exam-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+      id: `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
       title: validatedExamConfig.examTitle,
       description: examDetails.description || "Examination generated from uploaded curriculum question sheet.",
       subjectId: validatedExamConfig.subjectId,
@@ -13271,7 +13388,7 @@ app.post("/api/teacher/reschedule", requireAuth, requireRole("teacher", "superad
       }
       if (linkedExam2 && targetStudent2) {
         await repos.notifications.createIfNotExists({
-          id: `notif-resch-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `notif-resch-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
           title: `Exam Rescheduled: ${linkedExam2.title}`,
           message: `Your attempt for "${linkedExam2.title}" has been reset by faculty. You may retake the exam.`,
           category: "exam_rescheduled",
@@ -13369,23 +13486,46 @@ app.put("/api/teacher/academic-rules", requireAuth, requireRole("superadmin"), a
       const ac = runtimeStorage.getRepositories().academicStructure;
       const existing = await ac.getAcademicConfig();
       const base = existing && Object.keys(existing).length > 0 ? existing : structuredClone(academicConfig);
-      const { testBadges: testBadges2, overallBadges: overallBadges2, standingTiers: standingTiers2 } = req.body;
+      const { testBadges: testBadges2, overallBadges: overallBadges2, standingTiers: standingTiers2, courseCompletionCriteria: courseCompletionCriteria2, bronzeMinPercentage: bronzeMinPercentage2, silverMinPercentage: silverMinPercentage2, goldMinPercentage: goldMinPercentage2 } = req.body;
       const next = {
         ...base,
         ...testBadges2 ? { testBadges: testBadges2 } : {},
         ...overallBadges2 ? { overallBadges: overallBadges2 } : {},
-        ...standingTiers2 ? { standingTiers: standingTiers2 } : {}
+        ...standingTiers2 ? { standingTiers: standingTiers2 } : {},
+        ...courseCompletionCriteria2 ? { courseCompletionCriteria: normalizeCourseCriteria(courseCompletionCriteria2) } : {},
+        ...bronzeMinPercentage2 !== void 0 ? { bronzeMinPercentage: Number(bronzeMinPercentage2) } : {},
+        ...silverMinPercentage2 !== void 0 ? { silverMinPercentage: Number(silverMinPercentage2) } : {},
+        ...goldMinPercentage2 !== void 0 ? { goldMinPercentage: Number(goldMinPercentage2) } : {}
       };
       await ac.updateAcademicConfig(next);
+      if (isPostgresMode() && courseCompletionCriteria2) {
+        await ensurePhase8Schema();
+        await pool.query(
+          `UPDATE academic_config SET course_completion_criteria = $1::jsonb WHERE id = 'default'`,
+          [JSON.stringify(normalizeCourseCriteria(courseCompletionCriteria2))]
+        ).catch(() => void 0);
+      }
+      await recordPlatformAudit({
+        actorId: req.user?.id,
+        actorRole: req.user?.role,
+        action: "academic_criteria_updated",
+        targetType: "academic_config",
+        targetId: "default",
+        details: { courseCompletionCriteria: next.courseCompletionCriteria }
+      });
       return res.json({ message: "Academic threshold and standing criteria updated", config: next });
     } catch (err) {
       return sendPgRouteError(res, err);
     }
   }
-  const { testBadges, overallBadges, standingTiers } = req.body;
+  const { testBadges, overallBadges, standingTiers, courseCompletionCriteria, bronzeMinPercentage, silverMinPercentage, goldMinPercentage } = req.body;
   if (testBadges) academicConfig.testBadges = testBadges;
   if (overallBadges) academicConfig.overallBadges = overallBadges;
   if (standingTiers) academicConfig.standingTiers = standingTiers;
+  if (courseCompletionCriteria) academicConfig.courseCompletionCriteria = normalizeCourseCriteria(courseCompletionCriteria);
+  if (bronzeMinPercentage !== void 0) academicConfig.bronzeMinPercentage = Number(bronzeMinPercentage);
+  if (silverMinPercentage !== void 0) academicConfig.silverMinPercentage = Number(silverMinPercentage);
+  if (goldMinPercentage !== void 0) academicConfig.goldMinPercentage = Number(goldMinPercentage);
   saveStateToDisk();
   res.json({ message: "Academic threshold and standing criteria updated", config: academicConfig });
 });
@@ -13627,7 +13767,7 @@ app.post("/api/teacher/materials", requireAuth, requireRole("teacher", "superadm
       const div2 = allDiv.find((d) => d.id === divisionId2);
       const newMat2 = await repos.communications.createStudyMaterial(
         {
-          id: `mat-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `mat-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
           title: title2,
           description: description2 || "",
           subjectId: subjectId2,
@@ -13775,7 +13915,7 @@ app.get("/api/student/exams", requireAuth, requireRole("student"), async (req, r
         username: linkedParentUser2.username
       } : null;
       const totalExams2 = studentSubmissions2.length;
-      const avgScore2 = totalExams2 > 0 ? Math.round(studentSubmissions2.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams2) : student2.bonusPoints ? Math.min(100, Math.round(student2.bonusPoints / 3)) : 85;
+      const avgScore2 = totalExams2 > 0 ? Math.round(studentSubmissions2.reduce((acc, curr) => acc + curr.percentage, 0) / totalExams2) : 0;
       return res.json({
         exams: enrichedExams2,
         metrics: {
@@ -14045,7 +14185,7 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), async (req, 
         return res.status(403).json({ error: "The examination window has closed.", locked: true });
       }
       let attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         startedAt: now3.toISOString(),
@@ -14132,7 +14272,7 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), async (req, 
   const now2 = /* @__PURE__ */ new Date();
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: now2.toISOString(),
@@ -14231,7 +14371,7 @@ app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), a
         return res.status(403).json({ error: "You have already submitted this examination.", locked: true });
       }
       const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
         examId: id2,
         studentId: student2.id,
         startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14283,7 +14423,7 @@ app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), a
   let attempt = getActiveExamAttempt(id, student.id);
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
       examId: id,
       studentId: student.id,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14390,7 +14530,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
       const submittedIso2 = (/* @__PURE__ */ new Date()).toISOString();
       const created = await repos.attemptsAndSubmissions.createSubmission(
         {
-          id: `subm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `subm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
           examId: exam2.id,
           studentId: student2.id,
           classId: exam2.classId,
@@ -14423,7 +14563,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
       );
       if (cheatingFlagged2 || violationCount2 > 0) {
         await repos.attemptsAndSubmissions.recordCheatingAudit({
-          id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
           attemptId: attempt2?.id || null,
           superseded: false,
           timestamp: submittedIso2,
@@ -14438,6 +14578,15 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
         });
       }
       const [hydratedCreated] = await hydratePgSubmissions([created]);
+      const honorsUpdate = await syncAndGetStudentHonors(student2.id).catch(() => null);
+      await recordPlatformAudit({
+        actorId: student2.id,
+        actorRole: "student",
+        action: "exam_submitted",
+        targetType: "submission",
+        targetId: created.id,
+        details: { examId: exam2.id, percentage: created.percentage, passed: created.passed }
+      });
       return res.status(201).json({
         message: "Examination submitted and graded",
         score: created.score,
@@ -14445,6 +14594,10 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
         percentage: created.percentage,
         passed: created.passed,
         submission: hydratedCreated,
+        honorsSummary: honorsUpdate ? {
+          earnedBadgesCount: honorsUpdate.earnedBadges.length,
+          issuedCertificatesCount: honorsUpdate.issuedCertificates.length
+        } : void 0,
         result: {
           score: created.score,
           totalMarks: created.totalMarks,
@@ -14579,7 +14732,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
   const cheatingFlagged = violationCount >= 3 || cheatingLog?.cheatingFlagged === true;
   if (clientViolationCount > serverMaxViolation && violationCount > 0) {
     cheatingAudits.unshift({
-      id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+      id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
       attemptId: attempt?.id || null,
       superseded: false,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14596,7 +14749,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
   }
   const submittedIso = (/* @__PURE__ */ new Date()).toISOString();
   const newSubmission = {
-    id: `subm-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    id: `subm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
     attemptId: attempt?.id || null,
     examId: exam.id,
     examTitle: exam.title,
@@ -14635,7 +14788,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
     attempt.serverViolationCount = violationCount;
   } else {
     examAttempts.push({
-      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: submittedIso,
@@ -15074,7 +15227,7 @@ app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), asyn
         return res.status(400).json({ error: "Title and content are required for notice publication" });
       }
       const created = await runtimeStorage.getRepositories().communications.createNotice({
-        id: `ntc-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `ntc-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         title: String(title2).trim(),
         content: String(content2).trim(),
         category: category2 || "General Announcement",
@@ -15143,6 +15296,62 @@ app.delete("/api/notices/:id", requireAuth, requireRole("teacher", "superadmin")
   schoolNotices = schoolNotices.filter((n) => n.id !== id);
   saveStateToDisk();
   res.json({ message: "Notice removed" });
+});
+app.get("/api/student/honors", requireAuth, requireRole("student"), async (req, res) => {
+  try {
+    const honors = await syncAndGetStudentHonors(req.user.id);
+    return res.json(honors);
+  } catch (err) {
+    return sendPgRouteError(res, err);
+  }
+});
+app.get("/api/parent/children/:studentId/honors", requireAuth, requireRole("parent", "superadmin"), async (req, res) => {
+  try {
+    const { studentId } = req.params;
+    if (req.user.role === "parent") {
+      if (isPostgresMode()) {
+        const childIds = await runtimeStorage.getRepositories().userAuth.getLinkedChildIds(req.user.id);
+        if (!childIds.includes(studentId)) {
+          return res.status(403).json({ error: "Access denied: you are not authorized to view honors for this student." });
+        }
+      } else {
+        const linked = Array.isArray(req.user.childrenIds) && req.user.childrenIds.includes(studentId);
+        if (!linked) {
+          return res.status(403).json({ error: "Access denied: you are not authorized to view honors for this student." });
+        }
+      }
+    }
+    const honors = await syncAndGetStudentHonors(studentId);
+    return res.json(honors);
+  } catch (err) {
+    return sendPgRouteError(res, err);
+  }
+});
+app.get("/api/admin/honors-overview", requireAuth, requireRole("superadmin"), async (req, res) => {
+  try {
+    if (isPostgresMode()) {
+      await ensurePhase8Schema();
+      const [certsRes, badgesRes, auditsRes] = await Promise.all([
+        pool.query("SELECT * FROM completion_certificates ORDER BY issued_at DESC LIMIT 200"),
+        pool.query("SELECT * FROM student_badges ORDER BY awarded_at DESC LIMIT 500"),
+        pool.query("SELECT * FROM platform_audit_logs ORDER BY occurred_at DESC LIMIT 200")
+      ]);
+      return res.json({
+        certificates: certsRes.rows,
+        badges: badgesRes.rows,
+        auditLogs: auditsRes.rows,
+        courseCompletionCriteria: academicConfig.courseCompletionCriteria
+      });
+    }
+    return res.json({
+      certificates: issuedCertificatesStore,
+      badges: studentBadgesStore,
+      auditLogs: platformAuditLogsStore.slice(0, 200),
+      courseCompletionCriteria: academicConfig.courseCompletionCriteria
+    });
+  } catch (err) {
+    return sendPgRouteError(res, err);
+  }
 });
 app.get("/api/parent/recipients", requireAuth, requireRole("parent", "superadmin"), async (req, res) => {
   if (isPostgresMode()) {
@@ -15447,7 +15656,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
           return res.status(409).json({ error: `Username "${explicitStudUsername2}" is already taken.` });
         }
       }
-      const studUsername2 = explicitStudUsername2 || `stu.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const studUsername2 = explicitStudUsername2 || `stu.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
       const hasCustomStudPass2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const studPassword2 = hasCustomStudPass2 ? String(password2).trim() : generateSecureTemporaryPassword();
       const studEmail2 = (email2 || "").trim() || `${studUsername2}@student.nexusrana.edu`;
@@ -15455,7 +15664,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
       if (dupE && dupE.email?.toLowerCase() === studEmail2.toLowerCase()) {
         return res.status(409).json({ error: `A user with email ${studEmail2} already exists.` });
       }
-      const studentId2 = `usr-stu-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const studentId2 = `usr-stu-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const txResult = await runtimeStorage.withTransaction(async (tx) => {
         let linkedParentUser2 = null;
@@ -15474,10 +15683,10 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
             linkedParentUser2 = existingP;
           } else {
             parentTempPassword2 = generateSecureTemporaryPassword();
-            const pUsername = `par.${String(parentName2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+            const pUsername = `par.${String(parentName2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
             newParentUser2 = await repos.userAuth.createUser(
               {
-                id: `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+                id: `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
                 name: String(parentName2).trim(),
                 username: pUsername,
                 phone: pNorm,
@@ -15502,7 +15711,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
             role: "student",
             passwordHash: bcrypt2.hashSync(studPassword2, 12),
             mustChangePassword: !hasCustomStudPass2,
-            rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto2.randomInt(100, 999)}`,
+            rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto3.randomInt(100, 999)}`,
             classId: classId2,
             divisionId: divisionId2,
             bonusPoints: 100,
@@ -15709,11 +15918,11 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
         return res.status(409).json({ error: "A parent account with this mobile number already exists." });
       }
       const explicitUsername = (username2 || "").trim();
-      const parentUsername2 = explicitUsername || `par.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto2.randomBytes(2).toString("hex")}`;
+      const parentUsername2 = explicitUsername || `par.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
       const hasCustomPass = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const parentPassword2 = hasCustomPass ? String(password2).trim() : generateSecureTemporaryPassword();
       const parentEmail2 = (email2 || "").trim() || `${parentUsername2}@parent.nexusrana.edu`;
-      const parentId2 = `usr-par-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`;
+      const parentId2 = `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
       const createdParent = await runtimeStorage.withTransaction(async (tx) => {
         const p = await repos.userAuth.createUser(
           {
@@ -16077,7 +16286,7 @@ app.delete("/api/teacher/users/:id", requireAuth, requireRole("teacher", "supera
         }
       }
       await repos.userAuth.deleteUser(id2, {
-        id: `del-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `del-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         deletedUserName: user2.name,
         role: user2.role,
         identifier: user2.rollNo || user2.phone || user2.username || user2.email || user2.id,
@@ -16163,32 +16372,72 @@ app.post("/api/ai/study-tutor", requireAuth, async (req, res) => {
 app.post("/api/ai/generate-quiz", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   const {
     chapterName,
+    chapterNumber,
     subject,
     classGrade,
     language,
     educationalBoard,
     difficultyLevel,
-    totalQuestions
+    totalQuestions,
+    questionTypes,
+    totalMarks,
+    pdfBase64,
+    studyMaterialText
   } = req.body;
   if (!chapterName || !subject) {
     return res.status(400).json({ error: "Chapter Name and Subject are required for quiz generation" });
   }
+  let extractedMaterial = typeof studyMaterialText === "string" ? studyMaterialText.trim() : "";
+  if (typeof pdfBase64 === "string" && pdfBase64.trim().length > 0) {
+    try {
+      const cleanBase64 = pdfBase64.includes(",") ? pdfBase64.split(",").pop() : pdfBase64;
+      const pdfBuffer = Buffer.from(cleanBase64, "base64");
+      extractedMaterial = extractTextFromPdfBuffer(pdfBuffer);
+    } catch (pdfErr) {
+      return res.status(400).json({
+        error: pdfErr?.message || "Failed to parse uploaded PDF study material."
+      });
+    }
+  }
   try {
     const generatedQuiz = await geminiPool.generateQuiz({
       chapterName,
+      chapterNumber: chapterNumber ? String(chapterNumber).trim() : void 0,
       subject,
       classGrade: classGrade || "Standard 10",
       language: language || "English",
       educationalBoard: educationalBoard || "CBSE",
       difficultyLevel: difficultyLevel || "Medium",
-      totalQuestions: totalQuestions ? parseInt(totalQuestions, 10) : 5
+      totalQuestions: totalQuestions ? parseInt(totalQuestions, 10) : 5,
+      questionTypes: Array.isArray(questionTypes) ? questionTypes : void 0,
+      totalMarks: totalMarks ? parseInt(totalMarks, 10) : void 0,
+      studyMaterialText: extractedMaterial || void 0
     });
-    res.json({ quiz: generatedQuiz });
+    await recordPlatformAudit({
+      actorId: req.user?.id,
+      actorRole: req.user?.role,
+      action: "ai_quiz_generated",
+      targetType: "ai_quiz",
+      details: {
+        chapterName,
+        chapterNumber: chapterNumber || null,
+        subject,
+        groundedInMaterial: Boolean(extractedMaterial),
+        questionCount: generatedQuiz.questions.length
+      }
+    });
+    res.json({
+      quiz: generatedQuiz,
+      extractedMaterialLength: extractedMaterial.length,
+      aiProviderAvailable: true
+    });
   } catch (err) {
-    console.error("AI Quiz Generator Error:", err);
-    res.status(500).json({
-      error: "Failed to generate quiz",
-      details: err?.message || "AI service error"
+    console.error("AI Quiz Generator Error:", err?.message || err);
+    res.status(503).json({
+      error: "AI quiz provider is currently unavailable. Please configure GEMINI_API_KEY or create questions manually.",
+      aiUnavailable: true,
+      details: err?.message || "AI service unavailable",
+      extractedMaterialLength: extractedMaterial.length
     });
   }
 });
@@ -16788,7 +17037,7 @@ app.get("/api/admin/reports/school-analytics", requireAuth, requireRole("superad
     boardAffiliation: "Central Board of Secondary Education (CBSE)",
     affiliationCode: "41029",
     schoolCode: "10482",
-    academicYear: academicYears?.find((ay) => ay.isCurrent)?.name || "2025-2026"
+    academicYear: academicYears?.find((ay) => ay.isCurrent)?.name || "2026-2027"
   };
   res.json({
     generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -16984,7 +17233,7 @@ app.post("/api/notifications", requireAuth, requireRole("teacher", "superadmin")
         }
       }
       const newNotif2 = {
-        id: `notif-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `notif-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         title: title2,
         message: message2,
         category: category2 || "announcement",
@@ -17055,7 +17304,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
         return res.status(403).json({ error: "Examination window is not active.", locked: true });
       }
       const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         startedAt: now2.toISOString(),
@@ -17073,9 +17322,9 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
         return res.status(403).json({ error: "Examination timer has expired.", locked: true, expired: true });
       }
       const rawEventKey2 = eventId2 || req.headers["idempotency-key"] || req.body?.idempotencyKey;
-      const cleanEventId2 = typeof rawEventKey2 === "string" && rawEventKey2.trim().length > 0 ? rawEventKey2.trim() : `evt-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`;
+      const cleanEventId2 = typeof rawEventKey2 === "string" && rawEventKey2.trim().length > 0 ? rawEventKey2.trim() : `evt-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
       const result = await repos.attemptsAndSubmissions.recordProctoringEvent({
-        auditId: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        auditId: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         eventId: cleanEventId2,
@@ -17104,7 +17353,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
   let attempt = getActiveExamAttempt(exam.id, student.id);
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto2.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -17161,7 +17410,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
   }
   const action = nextViolationCount >= 3 ? "Flagged & Force-Submitted" : nextViolationCount === 2 ? "Warning 2" : "Warning 1";
   cheatingAudits.unshift({
-    id: `cht-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+    id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
     attemptId: attempt.id,
     superseded: false,
     eventId: cleanEventId || null,
@@ -17253,7 +17502,7 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), async
       const div2 = allDiv.find((d) => d.id === student2.divisionId);
       const created = await repos.communications.createSupportTicket(
         {
-          id: `tkt-${Date.now().toString().slice(-4)}-${crypto2.randomBytes(2).toString("hex")}`,
+          id: `tkt-${Date.now().toString().slice(-4)}-${crypto3.randomBytes(2).toString("hex")}`,
           parentId: parent2.id,
           studentId: student2.id,
           recipientId: recipient2.id,
@@ -17380,7 +17629,7 @@ app.post("/api/tickets/:id/reply", requireAuth, async (req, res) => {
       if (!message2) return res.status(400).json({ error: "Message cannot be empty" });
       const repos = runtimeStorage.getRepositories();
       const reply2 = {
-        id: `rep-${Date.now()}-${crypto2.randomBytes(2).toString("hex")}`,
+        id: `rep-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
         senderId: sender2.id,
         senderName: sender2.name,
         senderRole: sender2.role,
