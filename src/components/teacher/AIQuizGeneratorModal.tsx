@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Subject, SchoolClass } from '../../types';
 import { apiClient } from '../../lib/apiClient';
+import { formatFileSizeMb, MAX_PDF_BYTES, uploadPdfWithProgress } from '../../lib/pdfUpload';
 import { MathRenderer } from '../common/MathRenderer';
 
 interface AIQuizGeneratorModalProps {
@@ -79,7 +80,9 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
   const [windowEndTimeStr, setWindowEndTimeStr] = useState('23:59');
 
   const [pdfFileName, setPdfFileName] = useState<string>('');
-  const [pdfBase64, setPdfBase64] = useState<string>('');
+  const [uploadedPdfFilename, setUploadedPdfFilename] = useState<string>('');
+  const [pdfUploadProgress, setPdfUploadProgress] = useState<number>(0);
+  const [isUploadingPdf, setIsUploadingPdf] = useState<boolean>(false);
   const [studyMaterialText, setStudyMaterialText] = useState<string>('');
 
   const [isGenerating, setIsGenerating] = useState(false);
@@ -113,24 +116,33 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
     });
   };
 
-  const handlePdfUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
       setError('Please select a valid PDF file (.pdf).');
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setError('PDF file size must be 8 MB or smaller.');
+    if (file.size > MAX_PDF_BYTES) {
+      setError(`PDF "${file.name}" (${formatFileSizeMb(file.size)}) exceeds the 500 MB maximum limit (524,288,000 bytes).`);
       return;
     }
     setError(null);
     setPdfFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPdfBase64(typeof reader.result === 'string' ? reader.result : '');
-    };
-    reader.readAsDataURL(file);
+    setIsUploadingPdf(true);
+    setPdfUploadProgress(0);
+    try {
+      const uploaded = await uploadPdfWithProgress(file, {
+        visibility: 'private',
+        onProgress: (pct) => setPdfUploadProgress(pct),
+      });
+      setUploadedPdfFilename(uploaded.filename);
+    } catch (err: any) {
+      setUploadedPdfFilename('');
+      setError(err?.message || 'Failed to upload PDF study material.');
+    } finally {
+      setIsUploadingPdf(false);
+    }
   };
 
   const handleGenerate = async (e?: React.FormEvent) => {
@@ -157,7 +169,7 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
           totalQuestions,
           totalMarks,
           questionTypes: selectedTypes,
-          pdfBase64: pdfBase64 || undefined,
+          uploadedPdfFilename: uploadedPdfFilename || undefined,
           studyMaterialText: studyMaterialText.trim() || undefined,
         },
         { timeoutMs: 90000 }
@@ -393,7 +405,11 @@ export const AIQuizGeneratorModal: React.FC<AIQuizGeneratorModalProps> = ({
                 <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-dashed border-amber-500/50 bg-amber-500/5 hover:bg-amber-500/10 cursor-pointer text-xs text-slate-700 dark:text-slate-200">
                   <Upload className="w-4 h-4 text-amber-500 shrink-0" />
                   <span className="truncate">
-                    {pdfFileName ? pdfFileName : 'Choose PDF file (.pdf)...'}
+                    {isUploadingPdf
+                      ? `Uploading ${pdfFileName} (${pdfUploadProgress}%)...`
+                      : pdfFileName
+                      ? `${pdfFileName} (Ready)`
+                      : 'Choose PDF file (Max 500 MB)...'}
                   </span>
                   <input type="file" accept=".pdf,application/pdf" onChange={handlePdfUpload} className="hidden" />
                 </label>

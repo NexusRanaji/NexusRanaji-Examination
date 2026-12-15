@@ -1,9 +1,9 @@
 // server.ts
 import express from "express";
 import cors from "cors";
-import path3 from "path";
-import fs3 from "fs";
-import crypto3 from "crypto";
+import path4 from "path";
+import fs4 from "fs";
+import crypto4 from "crypto";
 import bcrypt2 from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { createServer as createViteServer, build as viteBuild } from "vite";
@@ -6387,8 +6387,223 @@ function extractTextFromPdfBuffer(pdfBuffer, maxChars = 24e3) {
   return combined.slice(0, maxChars);
 }
 
-// server/services/honors.ts
+// server/services/pdf-upload.ts
 import crypto2 from "node:crypto";
+import fs3 from "node:fs";
+import path3 from "node:path";
+var MAX_PDF_UPLOAD_BYTES = 524288e3;
+var PdfUploadError = class extends Error {
+  constructor(statusCode, message) {
+    super(message);
+    this.statusCode = statusCode;
+    this.name = "PdfUploadError";
+  }
+};
+function sanitizeBaseName(rawName) {
+  const base = path3.basename(rawName || "document.pdf", path3.extname(rawName || ""));
+  return base.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+/, "").slice(0, 40) || "document";
+}
+async function streamPdfUploadToDisk(req, uploadDir, options) {
+  const contentType = String(req.headers["content-type"] || "");
+  const contentLengthHeader = req.headers["content-length"];
+  if (contentLengthHeader) {
+    const declaredLen = Number(contentLengthHeader);
+    const overhead = contentType.includes("multipart/form-data") ? 65536 : 0;
+    if (Number.isFinite(declaredLen) && declaredLen > MAX_PDF_UPLOAD_BYTES + overhead) {
+      throw new PdfUploadError(
+        413,
+        `File exceeds maximum 500 MB PDF upload limit (${MAX_PDF_UPLOAD_BYTES.toLocaleString()} bytes).`
+      );
+    }
+  }
+  let visibility = options?.defaultVisibility || "private";
+  let originalFilename = options?.headerFilename || "document.pdf";
+  const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const isMultipart = contentType.toLowerCase().includes("multipart/form-data") && Boolean(boundaryMatch);
+  const boundary = boundaryMatch ? boundaryMatch[1] || boundaryMatch[2] : "";
+  const entropy = crypto2.randomBytes(12).toString("hex");
+  const tempFileName = `.tmp-pdf-${Date.now()}-${entropy}.pdf`;
+  const tempPath = path3.join(uploadDir, tempFileName);
+  await fs3.promises.mkdir(uploadDir, { recursive: true });
+  const writeStream = fs3.createWriteStream(tempPath, { flags: "wx", mode: 384 });
+  let totalFileBytes = 0;
+  let checkedMagicHeader = false;
+  let headerTail = Buffer.alloc(0);
+  const writeChunk = (chunk) => new Promise((resolve, reject) => {
+    if (chunk.length === 0) return resolve();
+    totalFileBytes += chunk.length;
+    if (totalFileBytes > MAX_PDF_UPLOAD_BYTES) {
+      return reject(
+        new PdfUploadError(
+          413,
+          `File exceeds maximum 500 MB PDF upload limit (${MAX_PDF_UPLOAD_BYTES.toLocaleString()} bytes).`
+        )
+      );
+    }
+    if (!checkedMagicHeader) {
+      headerTail = Buffer.concat([headerTail, chunk.subarray(0, 16)]);
+      if (headerTail.length >= 5) {
+        checkedMagicHeader = true;
+        if (!headerTail.subarray(0, 5).toString("latin1").startsWith("%PDF-")) {
+          return reject(new PdfUploadError(400, "Invalid file content: uploaded file must be a valid PDF (%PDF- header required)."));
+        }
+      }
+    }
+    if (!writeStream.write(chunk)) {
+      writeStream.once("drain", resolve);
+    } else {
+      resolve();
+    }
+  });
+  const cleanupTemp = async () => {
+    try {
+      writeStream.destroy();
+    } catch {
+    }
+    try {
+      if (fs3.existsSync(tempPath)) await fs3.promises.unlink(tempPath);
+    } catch {
+    }
+  };
+  try {
+    if (!isMultipart) {
+      for await (const rawChunk of req) {
+        const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        await writeChunk(buf);
+      }
+    } else {
+      const boundaryBuf = Buffer.from(`--${boundary}`, "latin1");
+      const endBoundaryBuf = Buffer.from(`\r
+--${boundary}`, "latin1");
+      let buffer = Buffer.alloc(0);
+      let state = "preamble";
+      let currentFieldName = "";
+      let fieldValueChunks = [];
+      let receivedFilePart = false;
+      for await (const rawChunk of req) {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        buffer = Buffer.concat([buffer, chunk]);
+        let progress = true;
+        while (progress && state !== "done") {
+          progress = false;
+          if (state === "preamble") {
+            const idx = buffer.indexOf(boundaryBuf);
+            if (idx !== -1) {
+              const afterBoundary = idx + boundaryBuf.length;
+              if (buffer.length >= afterBoundary + 2) {
+                const suffix = buffer.subarray(afterBoundary, afterBoundary + 2).toString("latin1");
+                if (suffix === "--") {
+                  state = "done";
+                  break;
+                }
+                if (suffix === "\r\n") {
+                  buffer = buffer.subarray(afterBoundary + 2);
+                  state = "headers";
+                  progress = true;
+                }
+              }
+            } else if (buffer.length > boundaryBuf.length * 2) {
+              buffer = buffer.subarray(buffer.length - boundaryBuf.length);
+            }
+          } else if (state === "headers") {
+            const headerEnd = buffer.indexOf("\r\n\r\n");
+            if (headerEnd !== -1) {
+              const headerText = buffer.subarray(0, headerEnd).toString("utf8");
+              buffer = buffer.subarray(headerEnd + 4);
+              const nameMatch = headerText.match(/name="([^"]+)"/i);
+              const fileMatch = headerText.match(/filename="([^"]*)"/i);
+              currentFieldName = nameMatch ? nameMatch[1] : "";
+              if (fileMatch) {
+                if (receivedFilePart) {
+                  throw new PdfUploadError(400, "Only one PDF file may be uploaded per request.");
+                }
+                receivedFilePart = true;
+                originalFilename = fileMatch[1] || originalFilename;
+                state = "file_body";
+              } else {
+                fieldValueChunks = [];
+                state = "field_body";
+              }
+              progress = true;
+            }
+          } else if (state === "field_body") {
+            const nextIdx = buffer.indexOf(endBoundaryBuf);
+            if (nextIdx !== -1) {
+              fieldValueChunks.push(buffer.subarray(0, nextIdx));
+              const fieldVal = Buffer.concat(fieldValueChunks).toString("utf8").trim();
+              if (currentFieldName === "visibility" && (fieldVal === "public" || fieldVal === "private")) {
+                visibility = fieldVal;
+              }
+              buffer = buffer.subarray(nextIdx + 2);
+              const afterBoundary = boundaryBuf.length;
+              if (buffer.length >= afterBoundary + 2) {
+                const suffix = buffer.subarray(afterBoundary, afterBoundary + 2).toString("latin1");
+                if (suffix === "--") {
+                  state = "done";
+                } else if (suffix === "\r\n") {
+                  buffer = buffer.subarray(afterBoundary + 2);
+                  state = "headers";
+                  progress = true;
+                }
+              }
+            }
+          } else if (state === "file_body") {
+            const nextIdx = buffer.indexOf(endBoundaryBuf);
+            if (nextIdx !== -1) {
+              await writeChunk(buffer.subarray(0, nextIdx));
+              buffer = buffer.subarray(nextIdx + 2);
+              const afterBoundary = boundaryBuf.length;
+              if (buffer.length >= afterBoundary + 2) {
+                const suffix = buffer.subarray(afterBoundary, afterBoundary + 2).toString("latin1");
+                if (suffix === "--") {
+                  state = "done";
+                } else if (suffix === "\r\n") {
+                  buffer = buffer.subarray(afterBoundary + 2);
+                  state = "headers";
+                  progress = true;
+                }
+              } else {
+                state = "preamble";
+              }
+            } else {
+              const safeFlushLen = buffer.length - (endBoundaryBuf.length + 4);
+              if (safeFlushLen > 0) {
+                await writeChunk(buffer.subarray(0, safeFlushLen));
+                buffer = buffer.subarray(safeFlushLen);
+              }
+            }
+          }
+        }
+      }
+      if (!receivedFilePart) {
+        throw new PdfUploadError(400, "No PDF file part found in multipart upload.");
+      }
+    }
+    if (totalFileBytes === 0 || !checkedMagicHeader) {
+      throw new PdfUploadError(400, "Uploaded PDF file is empty or invalid.");
+    }
+    await new Promise((resolve, reject) => {
+      writeStream.end(() => resolve());
+      writeStream.on("error", reject);
+    });
+    const prefix = visibility === "private" ? "private-" : "";
+    const finalFilename = `${prefix}${sanitizeBaseName(originalFilename)}-${entropy}.pdf`;
+    const finalPath = path3.join(uploadDir, finalFilename);
+    await fs3.promises.rename(tempPath, finalPath);
+    return {
+      filename: finalFilename,
+      filePath: finalPath,
+      size: totalFileBytes,
+      visibility
+    };
+  } catch (err) {
+    await cleanupTemp();
+    throw err;
+  }
+}
+
+// server/services/honors.ts
+import crypto3 from "node:crypto";
 var DEFAULT_COURSE_COMPLETION_CRITERIA = {
   minExamsPerSubject: 2,
   minAveragePercentage: 60,
@@ -6570,9 +6785,9 @@ function evaluateStudentHonors(params) {
     const existingCert = existingCertBySubject.get(subjectId);
     let issuedCert = existingCert;
     if (eligible && !existingCert) {
-      const certCode = `NRES-CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${subjectId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 6)}-${crypto2.randomBytes(3).toString("hex").toUpperCase()}`;
+      const certCode = `NRES-CERT-${(/* @__PURE__ */ new Date()).getFullYear()}-${subjectId.replace(/[^a-zA-Z0-9]/g, "").toUpperCase().slice(0, 6)}-${crypto3.randomBytes(3).toString("hex").toUpperCase()}`;
       issuedCert = {
-        id: `cert-${crypto2.randomUUID()}`,
+        id: `cert-${crypto3.randomUUID()}`,
         certificateCode: certCode,
         studentId: params.studentId,
         subjectId,
@@ -7401,7 +7616,7 @@ if (process.env.NODE_ENV === "production" && (!process.env.JWT_SECRET || process
   console.error("[FATAL] In production mode, JWT_SECRET environment variable must be set with at least 32 characters.");
   process.exit(1);
 }
-var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto3.randomBytes(32).toString("hex");
+var JWT_SECRET = process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length >= 32 ? process.env.JWT_SECRET.trim() : crypto4.randomBytes(32).toString("hex");
 var app = express();
 var PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3e3;
 app.disable("x-powered-by");
@@ -7534,10 +7749,10 @@ function paginateArray(items, req, defaultLimit = 50, maxLimit = 100) {
     }
   };
 }
-var UPLOAD_DIR = process.env.UPLOAD_DIR?.trim() ? path3.resolve(process.env.UPLOAD_DIR.trim()) : path3.join(process.cwd(), "uploads");
-if (!fs3.existsSync(UPLOAD_DIR)) {
+var UPLOAD_DIR = process.env.UPLOAD_DIR?.trim() ? path4.resolve(process.env.UPLOAD_DIR.trim()) : path4.join(process.cwd(), "uploads");
+if (!fs4.existsSync(UPLOAD_DIR)) {
   try {
-    fs3.mkdirSync(UPLOAD_DIR, { recursive: true });
+    fs4.mkdirSync(UPLOAD_DIR, { recursive: true });
   } catch (err) {
     console.error("Failed to create uploads directory:", err);
   }
@@ -7547,11 +7762,11 @@ function deleteStorageFileIfLocal(imageUrl) {
   if (imageUrl.includes("/api/storage/files/")) {
     const filename = imageUrl.split("/api/storage/files/")[1]?.split("?")[0];
     if (filename) {
-      const sanitized = path3.basename(filename);
-      const filepath = path3.join(UPLOAD_DIR, sanitized);
-      if (fs3.existsSync(filepath)) {
+      const sanitized = path4.basename(filename);
+      const filepath = path4.join(UPLOAD_DIR, sanitized);
+      if (fs4.existsSync(filepath)) {
         try {
-          fs3.unlinkSync(filepath);
+          fs4.unlinkSync(filepath);
           console.log(`[Storage] Automatically deleted linked image file: ${sanitized}`);
         } catch (e) {
           console.error("[Storage] Error deleting linked image file:", e);
@@ -8065,7 +8280,7 @@ async function ensurePhase8Schema() {
   }
 }
 async function recordPlatformAudit(entry) {
-  const id = `paud-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
+  const id = `paud-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`;
   const cleanDetails = entry.details ? { ...entry.details } : {};
   delete cleanDetails.password;
   delete cleanDetails.passwordHash;
@@ -8169,7 +8384,7 @@ async function syncAndGetStudentHonors(studentId) {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (dedupe_key) DO NOTHING`,
         [
-          `bdg-${crypto3.randomUUID()}`,
+          `bdg-${crypto4.randomUUID()}`,
           `${studentId}:${badge.dedupeKey}`,
           studentId,
           badge.badgeCode,
@@ -8248,7 +8463,7 @@ async function syncAndGetStudentHonors(studentId) {
   for (const badge of result.earnedBadges) {
     const key = `${studentId}:${badge.dedupeKey}`;
     if (!studentBadgesStore.some((b) => b.dedupeKey === key)) {
-      studentBadgesStore.push({ id: `bdg-${crypto3.randomUUID()}`, dedupeKey: key, studentId, ...badge });
+      studentBadgesStore.push({ id: `bdg-${crypto4.randomUUID()}`, dedupeKey: key, studentId, ...badge });
     }
   }
   for (const cert of result.newlyEligibleCertificates) {
@@ -9028,6 +9243,102 @@ var supportTickets = [
     ]
   }
 ];
+app.post("/api/storage/upload-pdf", requireAuth, async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
+  try {
+    const defaultVisibility = String(req.query.visibility || req.headers["x-visibility"] || "private").toLowerCase() === "public" ? "public" : "private";
+    const headerFilename = typeof req.headers["x-filename"] === "string" ? req.headers["x-filename"] : void 0;
+    const result = await streamPdfUploadToDisk(req, UPLOAD_DIR, {
+      defaultVisibility,
+      headerFilename
+    });
+    const fileIsPrivate = result.visibility === "private";
+    if (isPostgresMode()) {
+      await runtimeStorage.getRepositories().storageMetadata.upsertFileMetadata(
+        {
+          filename: result.filename,
+          uploadedBy: req.user.id,
+          uploaderRole: req.user.role,
+          isPrivate: fileIsPrivate,
+          createdAt: (/* @__PURE__ */ new Date()).toISOString()
+        },
+        void 0,
+        { id: req.user.id, role: req.user.role }
+      );
+    } else {
+      uploadedFiles = uploadedFiles.filter((f) => f.filename !== result.filename);
+      uploadedFiles.push({
+        filename: result.filename,
+        uploadedBy: req.user.id,
+        uploaderRole: req.user.role,
+        isPrivate: fileIsPrivate,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
+    }
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: req.user.role,
+      action: "pdf_uploaded",
+      targetType: "uploaded_file",
+      targetId: result.filename,
+      details: { size: result.size, visibility: result.visibility, maxBytes: MAX_PDF_UPLOAD_BYTES }
+    });
+    return res.status(201).json({
+      message: "PDF uploaded successfully",
+      url: `/api/storage/files/${result.filename}`,
+      filename: result.filename,
+      size: result.size,
+      contentType: "application/pdf",
+      visibility: result.visibility,
+      maxAllowedBytes: MAX_PDF_UPLOAD_BYTES
+    });
+  } catch (err) {
+    if (err instanceof PdfUploadError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    console.error("[Storage] Error during streaming PDF upload:", err);
+    return res.status(500).json({ error: "PDF upload failed: " + (err?.message || "Internal error") });
+  }
+});
+app.get("/api/storage/pdfs", requireAuth, async (req, res) => {
+  try {
+    let entries = [];
+    if (isPostgresMode()) {
+      const r = await pool.query(
+        `SELECT filename, uploaded_by, uploader_role, is_private, created_at
+         FROM uploaded_files
+         WHERE LOWER(filename) LIKE '%.pdf'
+         ORDER BY created_at DESC LIMIT 200`
+      );
+      entries = r.rows.map((row) => ({
+        filename: row.filename,
+        uploadedBy: row.uploaded_by,
+        uploaderRole: row.uploader_role,
+        isPrivate: Boolean(row.is_private),
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at)
+      }));
+    } else {
+      entries = uploadedFiles.filter((f) => String(f.filename || "").toLowerCase().endsWith(".pdf"));
+    }
+    const visible = entries.filter((f) => req.user.role === "superadmin" || f.uploadedBy === req.user.id || !f.isPrivate).map((f) => {
+      const fp = path4.join(UPLOAD_DIR, path4.basename(f.filename));
+      let size = 0;
+      try {
+        if (fs4.existsSync(fp)) size = fs4.statSync(fp).size;
+      } catch {
+      }
+      return {
+        ...f,
+        size,
+        url: `/api/storage/files/${f.filename}`
+      };
+    });
+    return res.json({ pdfs: visible, maxBytes: MAX_PDF_UPLOAD_BYTES });
+  } catch (err) {
+    return sendPgRouteError(res, err);
+  }
+});
 app.post("/api/storage/upload", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
   try {
     const { filename, contentType, visibility, isPrivate } = req.body;
@@ -9048,10 +9359,10 @@ app.post("/api/storage/upload", requireAuth, requireRole("teacher", "superadmin"
     const buffer = Buffer.from(cleanBase64, "base64");
     const ext = mime.includes("png") ? ".png" : mime.includes("webp") ? ".webp" : ".jpg";
     const rawClean = (filename || "asset").replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+/, "").slice(0, 32) || "asset";
-    const entropy = crypto3.randomBytes(12).toString("hex");
+    const entropy = crypto4.randomBytes(12).toString("hex");
     const uniqueFileName = `${rawClean}-${entropy}${ext}`;
-    const destination = path3.join(UPLOAD_DIR, uniqueFileName);
-    fs3.writeFileSync(destination, buffer);
+    const destination = path4.join(UPLOAD_DIR, uniqueFileName);
+    fs4.writeFileSync(destination, buffer);
     const fileIsPrivate = Boolean(isPrivate) || String(visibility || "").toLowerCase() === "private";
     if (isPostgresMode()) {
       await runtimeStorage.getRepositories().storageMetadata.upsertFileMetadata(
@@ -9095,8 +9406,8 @@ app.get("/api/storage/files/:filename", async (req, res) => {
   if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes("\0")) {
     return res.status(400).json({ error: "Invalid filename." });
   }
-  const sanitized = path3.basename(filename);
-  const filePath = path3.join(UPLOAD_DIR, sanitized);
+  const sanitized = path4.basename(filename);
+  const filePath = path4.join(UPLOAD_DIR, sanitized);
   const meta = isPostgresMode() ? await runtimeStorage.getRepositories().storageMetadata.findByFilename(sanitized) : uploadedFiles.find((f) => f.filename === sanitized);
   const requiresPrivateAuth = Boolean(meta?.isPrivate) || sanitized.startsWith("private_") || sanitized.startsWith("private-");
   if (requiresPrivateAuth) {
@@ -9110,13 +9421,17 @@ app.get("/api/storage/files/:filename", async (req, res) => {
       return res.status(403).json({ error: "Access denied: you are not authorized to access this private file." });
     }
   }
-  if (!fs3.existsSync(filePath)) {
+  if (!fs4.existsSync(filePath)) {
     return res.status(404).json({ error: "Requested file not found in storage bucket." });
   }
-  const ext = path3.extname(sanitized).toLowerCase();
+  const ext = path4.extname(sanitized).toLowerCase();
   let mime = "image/jpeg";
   if (ext === ".png") mime = "image/png";
   if (ext === ".webp") mime = "image/webp";
+  if (ext === ".pdf") {
+    mime = "application/pdf";
+    res.setHeader("Content-Disposition", `inline; filename="${sanitized}"`);
+  }
   res.setHeader("Content-Type", mime);
   return res.sendFile(filePath);
 });
@@ -9125,8 +9440,8 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
   if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes("\0")) {
     return res.status(400).json({ error: "Invalid filename." });
   }
-  const sanitized = path3.basename(filename);
-  const filePath = path3.join(UPLOAD_DIR, sanitized);
+  const sanitized = path4.basename(filename);
+  const filePath = path4.join(UPLOAD_DIR, sanitized);
   if (isPostgresMode()) {
     try {
       const repos = runtimeStorage.getRepositories();
@@ -9134,10 +9449,10 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
       if (req.user.role === "teacher" && (!meta || meta.uploadedBy !== req.user.id)) {
         return res.status(403).json({ error: "Unauthorized: you can only delete files you uploaded." });
       }
-      if (!fs3.existsSync(filePath)) {
+      if (!fs4.existsSync(filePath)) {
         return res.status(404).json({ error: "File not found in storage" });
       }
-      fs3.unlinkSync(filePath);
+      fs4.unlinkSync(filePath);
       await repos.storageMetadata.deleteFileMetadata(sanitized, void 0, { id: req.user.id, role: req.user.role });
       return res.json({ message: "File deleted from storage" });
     } catch (err) {
@@ -9154,9 +9469,9 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
       return res.status(403).json({ error: "Unauthorized: you can only delete files you uploaded." });
     }
   }
-  if (fs3.existsSync(filePath)) {
+  if (fs4.existsSync(filePath)) {
     try {
-      fs3.unlinkSync(filePath);
+      fs4.unlinkSync(filePath);
       uploadedFiles = uploadedFiles.filter((f) => f.filename !== sanitized);
       return res.json({ message: "File deleted from storage" });
     } catch (err) {
@@ -9165,8 +9480,8 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
   }
   return res.status(404).json({ error: "File not found in storage" });
 });
-var DATA_DIR = path3.join(process.cwd(), "data");
-var STATE_FILE = process.env.DB_FILE ? path3.resolve(process.env.DB_FILE) : path3.join(DATA_DIR, "nexus_school_db.json");
+var DATA_DIR = path4.join(process.cwd(), "data");
+var STATE_FILE = process.env.DB_FILE ? path4.resolve(process.env.DB_FILE) : path4.join(DATA_DIR, "nexus_school_db.json");
 var examAttempts = [];
 var submissionAudits = [];
 var uploadedFiles = [];
@@ -9227,16 +9542,16 @@ function saveStateToDisk() {
   const payload = getSystemStatePayload();
   const serialized = JSON.stringify(payload);
   try {
-    const targetDir = path3.dirname(STATE_FILE);
-    if (!fs3.existsSync(targetDir)) {
-      fs3.mkdirSync(targetDir, { recursive: true });
+    const targetDir = path4.dirname(STATE_FILE);
+    if (!fs4.existsSync(targetDir)) {
+      fs4.mkdirSync(targetDir, { recursive: true });
     }
     const tempFile = `${STATE_FILE}.tmp.${process.pid}`;
-    fs3.writeFileSync(tempFile, serialized, "utf-8");
-    fs3.renameSync(tempFile, STATE_FILE);
+    fs4.writeFileSync(tempFile, serialized, "utf-8");
+    fs4.renameSync(tempFile, STATE_FILE);
   } catch (err) {
     try {
-      fs3.writeFileSync(STATE_FILE, serialized, "utf-8");
+      fs4.writeFileSync(STATE_FILE, serialized, "utf-8");
     } catch (fallbackErr) {
       console.error("Failed to save state to disk:", fallbackErr.message || err.message);
     }
@@ -9248,8 +9563,8 @@ function loadStateFromDisk() {
     return;
   }
   try {
-    if (fs3.existsSync(STATE_FILE)) {
-      const raw = fs3.readFileSync(STATE_FILE, "utf-8");
+    if (fs4.existsSync(STATE_FILE)) {
+      const raw = fs4.readFileSync(STATE_FILE, "utf-8");
       const loaded = JSON.parse(raw);
       applyLoadedState(loaded);
       console.log("\u2705 Loaded state from local disk cache.");
@@ -9271,10 +9586,10 @@ function ensureHashedPasswords() {
       break;
     }
   }
-  if (hasRawStored && fs3.existsSync(STATE_FILE)) {
+  if (hasRawStored && fs4.existsSync(STATE_FILE)) {
     try {
-      const purgeBackup = path3.join(path3.dirname(STATE_FILE), `nexus_school_db.pre-plaintext-purge-${Date.now()}.json`);
-      fs3.copyFileSync(STATE_FILE, purgeBackup);
+      const purgeBackup = path4.join(path4.dirname(STATE_FILE), `nexus_school_db.pre-plaintext-purge-${Date.now()}.json`);
+      fs4.copyFileSync(STATE_FILE, purgeBackup);
       console.log(`[Security] Safe backup before purging plaintext passwords created at: ${purgeBackup}`);
     } catch (e) {
       console.warn("[Security] Could not create pre-plaintext-purge backup:", e.message);
@@ -9318,7 +9633,7 @@ function publicUser(u) {
 }
 function generateSecureTemporaryPassword() {
   const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*";
-  const bytes = crypto3.randomBytes(16);
+  const bytes = crypto4.randomBytes(16);
   let result = "";
   for (let i = 0; i < 16; i++) {
     result += chars[bytes[i] % chars.length];
@@ -9353,7 +9668,7 @@ function findParentByExactPhone(rawPhone) {
 }
 function generateUniqueUserId(prefix, extraUsers = []) {
   for (let attempt = 0; attempt < 25; attempt++) {
-    const suffix = crypto3.randomUUID().replace(/-/g, "").slice(0, 12);
+    const suffix = crypto4.randomUUID().replace(/-/g, "").slice(0, 12);
     const candidate = `usr-${prefix}-${suffix}`;
     const taken = users.some((u) => u.id === candidate) || extraUsers.some((u) => u.id === candidate);
     if (!taken) return candidate;
@@ -9377,12 +9692,12 @@ function generateUniqueUsername(prefix, fullName, extraUsers = []) {
     return base;
   }
   for (let attempt = 0; attempt < 20; attempt++) {
-    const rand = crypto3.randomInt(100, 1e3);
+    const rand = crypto4.randomInt(100, 1e3);
     const candidate = `${base}${rand}`;
     if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
   }
   for (let attempt = 0; attempt < 15; attempt++) {
-    const hex = crypto3.randomBytes(4).toString("hex");
+    const hex = crypto4.randomBytes(4).toString("hex");
     const candidate = `${base}_${hex}`;
     if (!isUsernameTaken(candidate, void 0, extraUsers)) return candidate;
   }
@@ -9815,7 +10130,7 @@ function createNotificationSafe(params) {
       if (exists) return false;
     }
     const newNotif = {
-      id: `notif-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `notif-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
       title: params.title,
       message: params.message,
       category: params.category || "exam",
@@ -10192,7 +10507,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
           status: 401
         });
         await userAuth.recordLoginAudit({
-          id: `log-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `log-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
           userId: creds?.id ?? null,
           userName: creds?.username ?? lookup,
           role: creds ? creds.role : "unauthenticated",
@@ -10210,7 +10525,7 @@ var handleLoginCore = async (req, res, forcedRole) => {
       if (!pgUser) return res.status(401).json({ error: genericError });
       const hydrated = await hydratePgUserForAuth(pgUser);
       await userAuth.recordLoginAudit({
-        id: `log-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `log-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         userId: hydrated.id,
         userName: hydrated.name,
         role: hydrated.role,
@@ -10598,12 +10913,12 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
           return res.status(409).json({ error: `A user with email ${finalEmail2} already exists` });
         }
       }
-      const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+      const cleanUsername2 = explicitUsername2 || `${role2.slice(0, 3)}.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
       const hasCustomPassword2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const rawPassword2 = hasCustomPassword2 ? String(password2).trim() : generateSecureTemporaryPassword();
       const hashedPassword2 = bcrypt2.hashSync(rawPassword2, 12);
-      const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
-      const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
+      const finalEmployeeId2 = employeeId2 && String(employeeId2).trim() ? String(employeeId2).trim() : role2 === "teacher" || role2 === "superadmin" ? `NRES-${role2 === "superadmin" ? "ADM" : "FAC"}-${crypto4.randomInt(100, 1e3)}` : void 0;
+      const newId2 = `usr-${role2.slice(0, 3)}-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const txResult = await runtimeStorage.withTransaction(async (tx) => {
         let linkedParent2 = null;
@@ -10635,10 +10950,10 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
               linkedParent2 = existingParent;
             } else {
               parentTempPassword2 = generateSecureTemporaryPassword();
-              const parentUsername = `par.${pName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+              const parentUsername = `par.${pName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
               createdParent2 = await repos.userAuth.createUser(
                 {
-                  id: `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+                  id: `usr-par-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
                   name: pName,
                   username: parentUsername,
                   phone: pNorm,
@@ -10742,7 +11057,7 @@ app.post(["/api/admin/create-credential", "/api/auth/users", "/api/admin/credent
       return res.status(400).json({ error: "Class, Division, and Roll Number are compulsory for students." });
     }
   }
-  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
+  const finalEmployeeId = employeeId && String(employeeId).trim() ? String(employeeId).trim() : role === "teacher" || role === "superadmin" ? `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto4.randomInt(100, 1e3)}` : void 0;
   const finalEmail = (email || "").trim();
   if (finalEmail) {
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -10955,7 +11270,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
             }
           }
         }
-        const employeeId = role === "superadmin" || role === "teacher" ? (u.employeeId || u["Employee ID"] || "").toString().trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}` : void 0;
+        const employeeId = role === "superadmin" || role === "teacher" ? (u.employeeId || u["Employee ID"] || "").toString().trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto4.randomInt(100, 1e3)}` : void 0;
         const cleanEmail = (u.email || "").trim();
         if (cleanEmail) {
           const lowerEmail = cleanEmail.toLowerCase();
@@ -10966,7 +11281,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
           }
         }
         const preferredU = (u.username || "").trim();
-        const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+        const cleanUsername = preferredU || `${role.slice(0, 3)}.${cleanName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
         const lowerUsername = cleanUsername.toLowerCase();
         const dupUser = seenBatchUsernames.has(lowerUsername) ? { username: cleanUsername } : await repos.userAuth.findByIdentifier(cleanUsername);
         if (dupUser && dupUser.username.toLowerCase() === lowerUsername) {
@@ -10985,7 +11300,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
         const hasCustomPass = rawCustomPassword.length >= 8;
         const rawPass = hasCustomPass ? rawCustomPassword : generateSecureTemporaryPassword();
         const passwordHash = await hashPasswordAsync(rawPass, 12);
-        const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
+        const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`;
         seenBatchUsernames.add(lowerUsername);
         if (cleanEmail) seenBatchEmails.add(cleanEmail.toLowerCase());
         stagedUsers.push({
@@ -11245,7 +11560,7 @@ app.post("/api/admin/credentials/bulk", requireAuth, requireRole("superadmin"), 
       }
     }
     if (role === "teacher" || role === "superadmin") {
-      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto3.randomInt(100, 1e3)}`;
+      employeeId = (u.employeeId || u["Employee ID"] || "").trim() || `NRES-${role === "superadmin" ? "ADM" : "FAC"}-${crypto4.randomInt(100, 1e3)}`;
     }
     const prefix = role === "superadmin" ? "admin" : role === "teacher" ? "teach" : role === "student" ? "stud" : "parent";
     const newId = generateUniqueUserId(prefix, batchUsers);
@@ -11569,7 +11884,7 @@ app.delete(["/api/admin/credentials/:id", "/api/auth/users/:id"], requireAuth, r
         }
       }
       await repos.userAuth.deleteUser(id2, {
-        id: `del-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `del-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         deletedUserName: target.name,
         role: target.role,
         identifier: target.rollNo || target.employeeId || target.phone || target.username || target.email || target.id,
@@ -12204,7 +12519,7 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
   const resolvedDivisionId = rawDivId !== void 0 ? rawDivId : targetDivisionId;
   if (isPostgresMode()) {
     try {
-      const examId = `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
+      const examId = `exam-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`;
       const startIso = startTime || (/* @__PURE__ */ new Date()).toISOString();
       const dur = Number(durationMinutes ?? 30);
       const endIso = endTime || new Date(Date.now() + Math.max((Number.isFinite(dur) ? dur : 30) + 120, 120) * 60 * 1e3).toISOString();
@@ -12300,7 +12615,7 @@ app.post(["/api/teacher/exams", "/api/exams"], requireAuth, requireRole("teacher
   const questionList = normalizedQ.questions;
   const totalMarks = computeQuestionsTotalMarks(questionList, 10);
   const newExam = {
-    id: `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+    id: `exam-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
     title: validated.examTitle,
     description: description || "",
     subjectId: validated.subjectId,
@@ -12620,7 +12935,7 @@ app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "supe
       const actor = req.user.role === "teacher" ? { id: req.user.id, role: "teacher" } : { id: req.user.id, role: "superadmin" };
       const created = await runtimeStorage.getRepositories().questionBank.createQuestion(
         {
-          id: `qb-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+          id: `qb-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
           text,
           type,
           options,
@@ -12673,7 +12988,7 @@ app.post("/api/teacher/question-bank", requireAuth, requireRole("teacher", "supe
   }
   const newQ = {
     ...normalizedRes.question,
-    id: `qb-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+    id: `qb-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
     subjectId: targetSubjectId,
     classId: targetClassId,
     chapterName: typeof chapterName === "string" && chapterName.trim() ? chapterName.trim() : "General Chapter",
@@ -12839,7 +13154,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
         }
         normalizedBulkQuestions2.push({
           ...validatedQ.question,
-          id: `qb-${Date.now()}-${i}-${crypto3.randomBytes(3).toString("hex")}`,
+          id: `qb-${Date.now()}-${i}-${crypto4.randomBytes(3).toString("hex")}`,
           subjectId: qSubjectId || "sub-phy",
           classId: qClassId,
           chapterName: q.chapterName || "Uploaded Chapter",
@@ -12862,7 +13177,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
           const totalMarks = computeQuestionsTotalMarks(addedQuestions2, 1);
           newExam = await repos.exams.createExamWithQuestions(
             {
-              id: `exm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+              id: `exm-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
               title: String(examDetails2.title || "Bulk Imported Exam").trim(),
               description: String(examDetails2.description || ""),
               subjectId: String(examDetails2.subjectId || addedQuestions2[0].subjectId),
@@ -12957,7 +13272,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
   normalizedBulkQuestions.forEach((normQ, idx) => {
     const newQ = {
       ...normQ,
-      id: `qb-${Date.now()}-${idx}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `qb-${Date.now()}-${idx}-${crypto4.randomBytes(3).toString("hex")}`,
       teacherId: teacher.id,
       inQuestionBank: true,
       createdAt: (/* @__PURE__ */ new Date()).toISOString()
@@ -12969,7 +13284,7 @@ app.post("/api/teacher/bulk-questions", requireAuth, requireRole("teacher", "sup
   if (autoScheduleExam && validatedExamConfig && "ok" in validatedExamConfig) {
     const totalMarks = computeQuestionsTotalMarks(addedQuestions, 1);
     createdExam = {
-      id: `exam-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+      id: `exam-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
       title: validatedExamConfig.examTitle,
       description: examDetails.description || "Examination generated from uploaded curriculum question sheet.",
       subjectId: validatedExamConfig.subjectId,
@@ -13388,7 +13703,7 @@ app.post("/api/teacher/reschedule", requireAuth, requireRole("teacher", "superad
       }
       if (linkedExam2 && targetStudent2) {
         await repos.notifications.createIfNotExists({
-          id: `notif-resch-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `notif-resch-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
           title: `Exam Rescheduled: ${linkedExam2.title}`,
           message: `Your attempt for "${linkedExam2.title}" has been reset by faculty. You may retake the exam.`,
           category: "exam_rescheduled",
@@ -13767,7 +14082,7 @@ app.post("/api/teacher/materials", requireAuth, requireRole("teacher", "superadm
       const div2 = allDiv.find((d) => d.id === divisionId2);
       const newMat2 = await repos.communications.createStudyMaterial(
         {
-          id: `mat-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `mat-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
           title: title2,
           description: description2 || "",
           subjectId: subjectId2,
@@ -14185,7 +14500,7 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), async (req, 
         return res.status(403).json({ error: "The examination window has closed.", locked: true });
       }
       let attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         startedAt: now3.toISOString(),
@@ -14272,7 +14587,7 @@ app.get("/api/exams/:id/take", requireAuth, requireRole("student"), async (req, 
   const now2 = /* @__PURE__ */ new Date();
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: now2.toISOString(),
@@ -14371,7 +14686,7 @@ app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), a
         return res.status(403).json({ error: "You have already submitted this examination.", locked: true });
       }
       const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
         examId: id2,
         studentId: student2.id,
         startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14423,7 +14738,7 @@ app.put("/api/exams/:id/attempt/answers", requireAuth, requireRole("student"), a
   let attempt = getActiveExamAttempt(id, student.id);
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
       examId: id,
       studentId: student.id,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14530,7 +14845,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
       const submittedIso2 = (/* @__PURE__ */ new Date()).toISOString();
       const created = await repos.attemptsAndSubmissions.createSubmission(
         {
-          id: `subm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `subm-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
           examId: exam2.id,
           studentId: student2.id,
           classId: exam2.classId,
@@ -14563,7 +14878,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
       );
       if (cheatingFlagged2 || violationCount2 > 0) {
         await repos.attemptsAndSubmissions.recordCheatingAudit({
-          id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `cht-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
           attemptId: attempt2?.id || null,
           superseded: false,
           timestamp: submittedIso2,
@@ -14732,7 +15047,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
   const cheatingFlagged = violationCount >= 3 || cheatingLog?.cheatingFlagged === true;
   if (clientViolationCount > serverMaxViolation && violationCount > 0) {
     cheatingAudits.unshift({
-      id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+      id: `cht-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
       attemptId: attempt?.id || null,
       superseded: false,
       timestamp: (/* @__PURE__ */ new Date()).toISOString(),
@@ -14749,7 +15064,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
   }
   const submittedIso = (/* @__PURE__ */ new Date()).toISOString();
   const newSubmission = {
-    id: `subm-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+    id: `subm-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
     attemptId: attempt?.id || null,
     examId: exam.id,
     examTitle: exam.title,
@@ -14788,7 +15103,7 @@ app.post("/api/exams/:id/submit", requireAuth, requireRole("student"), async (re
     attempt.serverViolationCount = violationCount;
   } else {
     examAttempts.push({
-      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: submittedIso,
@@ -15227,7 +15542,7 @@ app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), asyn
         return res.status(400).json({ error: "Title and content are required for notice publication" });
       }
       const created = await runtimeStorage.getRepositories().communications.createNotice({
-        id: `ntc-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `ntc-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         title: String(title2).trim(),
         content: String(content2).trim(),
         category: category2 || "General Announcement",
@@ -15656,7 +15971,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
           return res.status(409).json({ error: `Username "${explicitStudUsername2}" is already taken.` });
         }
       }
-      const studUsername2 = explicitStudUsername2 || `stu.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+      const studUsername2 = explicitStudUsername2 || `stu.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
       const hasCustomStudPass2 = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const studPassword2 = hasCustomStudPass2 ? String(password2).trim() : generateSecureTemporaryPassword();
       const studEmail2 = (email2 || "").trim() || `${studUsername2}@student.nexusrana.edu`;
@@ -15664,7 +15979,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
       if (dupE && dupE.email?.toLowerCase() === studEmail2.toLowerCase()) {
         return res.status(409).json({ error: `A user with email ${studEmail2} already exists.` });
       }
-      const studentId2 = `usr-stu-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
+      const studentId2 = `usr-stu-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`;
       const nowIso = (/* @__PURE__ */ new Date()).toISOString();
       const txResult = await runtimeStorage.withTransaction(async (tx) => {
         let linkedParentUser2 = null;
@@ -15683,10 +15998,10 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
             linkedParentUser2 = existingP;
           } else {
             parentTempPassword2 = generateSecureTemporaryPassword();
-            const pUsername = `par.${String(parentName2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+            const pUsername = `par.${String(parentName2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
             newParentUser2 = await repos.userAuth.createUser(
               {
-                id: `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+                id: `usr-par-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
                 name: String(parentName2).trim(),
                 username: pUsername,
                 phone: pNorm,
@@ -15711,7 +16026,7 @@ app.post("/api/teacher/students", requireAuth, requireRole("teacher", "superadmi
             role: "student",
             passwordHash: bcrypt2.hashSync(studPassword2, 12),
             mustChangePassword: !hasCustomStudPass2,
-            rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto3.randomInt(100, 999)}`,
+            rollNo: rollNo2 ? String(rollNo2).trim() : `NRES-ST-${crypto4.randomInt(100, 999)}`,
             classId: classId2,
             divisionId: divisionId2,
             bonusPoints: 100,
@@ -15918,11 +16233,11 @@ app.post("/api/teacher/parents", requireAuth, requireRole("teacher", "superadmin
         return res.status(409).json({ error: "A parent account with this mobile number already exists." });
       }
       const explicitUsername = (username2 || "").trim();
-      const parentUsername2 = explicitUsername || `par.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto3.randomBytes(2).toString("hex")}`;
+      const parentUsername2 = explicitUsername || `par.${String(name2).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${crypto4.randomBytes(2).toString("hex")}`;
       const hasCustomPass = Boolean(password2 && typeof password2 === "string" && password2.trim().length > 0);
       const parentPassword2 = hasCustomPass ? String(password2).trim() : generateSecureTemporaryPassword();
       const parentEmail2 = (email2 || "").trim() || `${parentUsername2}@parent.nexusrana.edu`;
-      const parentId2 = `usr-par-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`;
+      const parentId2 = `usr-par-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`;
       const createdParent = await runtimeStorage.withTransaction(async (tx) => {
         const p = await repos.userAuth.createUser(
           {
@@ -16286,7 +16601,7 @@ app.delete("/api/teacher/users/:id", requireAuth, requireRole("teacher", "supera
         }
       }
       await repos.userAuth.deleteUser(id2, {
-        id: `del-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `del-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         deletedUserName: user2.name,
         role: user2.role,
         identifier: user2.rollNo || user2.phone || user2.username || user2.email || user2.id,
@@ -16382,13 +16697,36 @@ app.post("/api/ai/generate-quiz", requireAuth, requireRole("teacher", "superadmi
     questionTypes,
     totalMarks,
     pdfBase64,
+    uploadedPdfFilename,
     studyMaterialText
   } = req.body;
   if (!chapterName || !subject) {
     return res.status(400).json({ error: "Chapter Name and Subject are required for quiz generation" });
   }
   let extractedMaterial = typeof studyMaterialText === "string" ? studyMaterialText.trim() : "";
-  if (typeof pdfBase64 === "string" && pdfBase64.trim().length > 0) {
+  if (typeof uploadedPdfFilename === "string" && uploadedPdfFilename.trim().length > 0) {
+    try {
+      const sanitized = path4.basename(uploadedPdfFilename.trim());
+      const filePath = path4.join(UPLOAD_DIR, sanitized);
+      if (!fs4.existsSync(filePath)) {
+        return res.status(404).json({ error: "Uploaded PDF file not found in storage." });
+      }
+      const fd = fs4.openSync(filePath, "r");
+      try {
+        const stat = fs4.statSync(filePath);
+        const readLen = Math.min(stat.size, 12 * 1024 * 1024);
+        const sliceBuf = Buffer.allocUnsafe(readLen);
+        fs4.readSync(fd, sliceBuf, 0, readLen, 0);
+        extractedMaterial = extractTextFromPdfBuffer(sliceBuf);
+      } finally {
+        fs4.closeSync(fd);
+      }
+    } catch (pdfErr) {
+      return res.status(400).json({
+        error: pdfErr?.message || "Failed to parse uploaded PDF study material."
+      });
+    }
+  } else if (typeof pdfBase64 === "string" && pdfBase64.trim().length > 0) {
     try {
       const cleanBase64 = pdfBase64.includes(",") ? pdfBase64.split(",").pop() : pdfBase64;
       const pdfBuffer = Buffer.from(cleanBase64, "base64");
@@ -17233,7 +17571,7 @@ app.post("/api/notifications", requireAuth, requireRole("teacher", "superadmin")
         }
       }
       const newNotif2 = {
-        id: `notif-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `notif-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         title: title2,
         message: message2,
         category: category2 || "announcement",
@@ -17304,7 +17642,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
         return res.status(403).json({ error: "Examination window is not active.", locked: true });
       }
       const attempt2 = await repos.attemptsAndSubmissions.createOrGetAttempt({
-        id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+        id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         startedAt: now2.toISOString(),
@@ -17322,9 +17660,9 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
         return res.status(403).json({ error: "Examination timer has expired.", locked: true, expired: true });
       }
       const rawEventKey2 = eventId2 || req.headers["idempotency-key"] || req.body?.idempotencyKey;
-      const cleanEventId2 = typeof rawEventKey2 === "string" && rawEventKey2.trim().length > 0 ? rawEventKey2.trim() : `evt-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`;
+      const cleanEventId2 = typeof rawEventKey2 === "string" && rawEventKey2.trim().length > 0 ? rawEventKey2.trim() : `evt-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`;
       const result = await repos.attemptsAndSubmissions.recordProctoringEvent({
-        auditId: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        auditId: `cht-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         examId: exam2.id,
         studentId: student2.id,
         eventId: cleanEventId2,
@@ -17353,7 +17691,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
   let attempt = getActiveExamAttempt(exam.id, student.id);
   if (!attempt) {
     attempt = {
-      id: `att-${Date.now()}-${crypto3.randomBytes(3).toString("hex")}`,
+      id: `att-${Date.now()}-${crypto4.randomBytes(3).toString("hex")}`,
       examId: exam.id,
       studentId: student.id,
       startedAt: (/* @__PURE__ */ new Date()).toISOString(),
@@ -17410,7 +17748,7 @@ app.post("/api/student/cheating-event", requireAuth, requireRole("student"), asy
   }
   const action = nextViolationCount >= 3 ? "Flagged & Force-Submitted" : nextViolationCount === 2 ? "Warning 2" : "Warning 1";
   cheatingAudits.unshift({
-    id: `cht-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+    id: `cht-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
     attemptId: attempt.id,
     superseded: false,
     eventId: cleanEventId || null,
@@ -17502,7 +17840,7 @@ app.post("/api/tickets", requireAuth, requireRole("parent", "superadmin"), async
       const div2 = allDiv.find((d) => d.id === student2.divisionId);
       const created = await repos.communications.createSupportTicket(
         {
-          id: `tkt-${Date.now().toString().slice(-4)}-${crypto3.randomBytes(2).toString("hex")}`,
+          id: `tkt-${Date.now().toString().slice(-4)}-${crypto4.randomBytes(2).toString("hex")}`,
           parentId: parent2.id,
           studentId: student2.id,
           recipientId: recipient2.id,
@@ -17629,7 +17967,7 @@ app.post("/api/tickets/:id/reply", requireAuth, async (req, res) => {
       if (!message2) return res.status(400).json({ error: "Message cannot be empty" });
       const repos = runtimeStorage.getRepositories();
       const reply2 = {
-        id: `rep-${Date.now()}-${crypto3.randomBytes(2).toString("hex")}`,
+        id: `rep-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
         senderId: sender2.id,
         senderName: sender2.name,
         senderRole: sender2.role,
@@ -17790,10 +18128,10 @@ app.get("/api/admin/ops/metrics", requireAuth, requireRole("superadmin"), async 
     let fileCount = 0;
     let totalBytes = 0;
     try {
-      if (fs3.existsSync(UPLOAD_DIR)) {
-        for (const entry of fs3.readdirSync(UPLOAD_DIR)) {
-          const full = path3.join(UPLOAD_DIR, entry);
-          const st = fs3.statSync(full);
+      if (fs4.existsSync(UPLOAD_DIR)) {
+        for (const entry of fs4.readdirSync(UPLOAD_DIR)) {
+          const full = path4.join(UPLOAD_DIR, entry);
+          const st = fs4.statSync(full);
           if (st.isFile()) {
             fileCount += 1;
             totalBytes += st.size;
@@ -17808,9 +18146,9 @@ app.get("/api/admin/ops/metrics", requireAuth, requireRole("superadmin"), async 
       status: "not_recorded"
     };
     try {
-      const statusFile = path3.resolve(process.cwd(), "backups", "last-backup-status.json");
-      if (fs3.existsSync(statusFile)) {
-        const parsed = JSON.parse(fs3.readFileSync(statusFile, "utf-8"));
+      const statusFile = path4.resolve(process.cwd(), "backups", "last-backup-status.json");
+      if (fs4.existsSync(statusFile)) {
+        const parsed = JSON.parse(fs4.readFileSync(statusFile, "utf-8"));
         backupStatus = {
           configured: true,
           lastBackupAt: parsed.lastBackupAt ?? parsed.createdAt ?? null,
@@ -17941,14 +18279,14 @@ async function startServer() {
     }));
     process.exit(1);
   }
-  const distPath = path3.join(process.cwd(), "dist");
-  const distIndexPath = path3.join(distPath, "index.html");
-  let distExists = fs3.existsSync(distIndexPath);
+  const distPath = path4.join(process.cwd(), "dist");
+  const distIndexPath = path4.join(distPath, "index.html");
+  let distExists = fs4.existsSync(distIndexPath);
   if (!distExists && process.env.NODE_ENV === "production") {
     console.log("[Server] Production environment detected but dist/index.html not found. Building with Vite...");
     try {
       await viteBuild();
-      distExists = fs3.existsSync(distIndexPath);
+      distExists = fs4.existsSync(distIndexPath);
       console.log(`[Server] Vite build completed. distExists: ${distExists}`);
     } catch (buildErr) {
       console.error("[Server] On-startup Vite build failed:", buildErr);
@@ -17961,7 +18299,7 @@ async function startServer() {
       if (req.path.startsWith("/api")) {
         return next();
       }
-      if (fs3.existsSync(distIndexPath)) {
+      if (fs4.existsSync(distIndexPath)) {
         res.sendFile(distIndexPath, (err) => {
           if (err && !res.headersSent) {
             console.error("[Server] Failed to send index.html:", err);
@@ -17987,9 +18325,9 @@ async function startServer() {
       storageMode: runtimeStorage.isInitialized() ? runtimeStorage.getMode() : "uninitialized"
     });
   });
-  server.requestTimeout = 6e4;
-  server.headersTimeout = 3e4;
-  server.keepAliveTimeout = 5e3;
+  server.requestTimeout = 0;
+  server.headersTimeout = 12e4;
+  server.keepAliveTimeout = 65e3;
   const gracefulShutdown = (signal) => {
     if (isShuttingDown) return;
     isShuttingDown = true;

@@ -39,6 +39,7 @@ import { StudentProgressChart } from '../analytics/StudentProgressChart';
 import { MathRenderer } from '../common/MathRenderer';
 import { ExamReviewModal } from '../student/ExamReviewModal';
 import { AcademicBadgesSection, HonorsPayload } from '../student/AcademicBadgesSection';
+import { PdfUploadManager } from '../common/PdfUploadManager';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
@@ -726,6 +727,8 @@ export const ParentDashboard: React.FC<ParentDashboardProps> = ({
               readOnly
             />
           </div>
+
+          <PdfUploadManager title="Parent PDF Document Upload (Max 500 MB)" defaultVisibility="private" />
         </div>
       )}
 

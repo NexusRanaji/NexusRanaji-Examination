@@ -50,6 +50,7 @@ import { NoticeBoardAdmin } from './NoticeBoardAdmin';
 import { SchoolReportModal } from './SchoolReportModal';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
 import { BulkCredentialUploadModal } from './BulkCredentialUploadModal';
+import { PdfUploadManager } from '../common/PdfUploadManager';
 
 interface AdminDashboardProps {
   currentUser: UserCredential;
@@ -828,6 +829,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               })}
             </div>
           </div>
+
+          <PdfUploadManager title="Institutional PDF Documents (Max 500 MB)" defaultVisibility="public" />
         </div>
       )}
 

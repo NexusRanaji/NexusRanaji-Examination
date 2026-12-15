@@ -45,6 +45,7 @@ import { NoticeBoardWidget } from '../common/NoticeBoardWidget';
 import { useSwipeTabs } from '../../hooks/useSwipeTabs';
 import { CompoundIcon, FolderWithFileIcon } from '../common/CompoundIcon';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
+import { PdfUploadManager } from '../common/PdfUploadManager';
 import { formatExamDateTime, formatExamTime } from '../../lib/dateTime';
 
 const STUDENT_TABS: ('home' | 'exams' | 'materials' | 'achievements' | 'chatbot' | 'notices')[] = [
@@ -834,6 +835,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 />
               </div>
             </div>
+
+            <PdfUploadManager title="Student PDF Assignment & Notes Upload (Max 500 MB)" defaultVisibility="private" />
 
             {/* Subject Filter Pills */}
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar touch-pan-x pb-1">

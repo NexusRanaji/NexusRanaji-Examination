@@ -32,6 +32,11 @@ import { comparePasswordAsync, hashPasswordAsync } from './server/ops/bcrypt-wor
 import { opsMetrics } from './server/ops/metrics.ts';
 import { extractTextFromPdfBuffer } from './server/services/pdf-extractor.ts';
 import {
+  MAX_PDF_UPLOAD_BYTES,
+  PdfUploadError,
+  streamPdfUploadToDisk,
+} from './server/services/pdf-upload.ts';
+import {
   DEFAULT_COURSE_COMPLETION_CRITERIA,
   evaluateStudentHonors,
   IssuedCertificateRecord,
@@ -2704,6 +2709,119 @@ let supportTickets: any[] = [
 // STORAGE & BUCKET INTEGRATIONS
 // ==========================================
 
+// Streaming PDF Upload Endpoint (All 4 authenticated portals, up to 500 MB / 524,288,000 bytes)
+app.post('/api/storage/upload-pdf', requireAuth, async (req, res) => {
+  req.setTimeout(0);
+  res.setTimeout(0);
+  try {
+    const defaultVisibility =
+      String(req.query.visibility || req.headers['x-visibility'] || 'private').toLowerCase() === 'public'
+        ? 'public'
+        : 'private';
+    const headerFilename =
+      typeof req.headers['x-filename'] === 'string' ? req.headers['x-filename'] : undefined;
+
+    const result = await streamPdfUploadToDisk(req, UPLOAD_DIR, {
+      defaultVisibility,
+      headerFilename,
+    });
+
+    const fileIsPrivate = result.visibility === 'private';
+    if (isPostgresMode()) {
+      await runtimeStorage.getRepositories().storageMetadata.upsertFileMetadata(
+        {
+          filename: result.filename,
+          uploadedBy: req.user.id,
+          uploaderRole: req.user.role,
+          isPrivate: fileIsPrivate,
+          createdAt: new Date().toISOString(),
+        },
+        undefined,
+        { id: req.user.id, role: req.user.role }
+      );
+    } else {
+      uploadedFiles = uploadedFiles.filter((f) => f.filename !== result.filename);
+      uploadedFiles.push({
+        filename: result.filename,
+        uploadedBy: req.user.id,
+        uploaderRole: req.user.role,
+        isPrivate: fileIsPrivate,
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: req.user.role,
+      action: 'pdf_uploaded',
+      targetType: 'uploaded_file',
+      targetId: result.filename,
+      details: { size: result.size, visibility: result.visibility, maxBytes: MAX_PDF_UPLOAD_BYTES },
+    });
+
+    return res.status(201).json({
+      message: 'PDF uploaded successfully',
+      url: `/api/storage/files/${result.filename}`,
+      filename: result.filename,
+      size: result.size,
+      contentType: 'application/pdf',
+      visibility: result.visibility,
+      maxAllowedBytes: MAX_PDF_UPLOAD_BYTES,
+    });
+  } catch (err: any) {
+    if (err instanceof PdfUploadError) {
+      return res.status(err.statusCode).json({ error: err.message });
+    }
+    console.error('[Storage] Error during streaming PDF upload:', err);
+    return res.status(500).json({ error: 'PDF upload failed: ' + (err?.message || 'Internal error') });
+  }
+});
+
+// List uploaded PDFs visible to caller (own files, public files, or all for superadmin)
+app.get('/api/storage/pdfs', requireAuth, async (req, res) => {
+  try {
+    let entries: any[] = [];
+    if (isPostgresMode()) {
+      const r = await pool.query(
+        `SELECT filename, uploaded_by, uploader_role, is_private, created_at
+         FROM uploaded_files
+         WHERE LOWER(filename) LIKE '%.pdf'
+         ORDER BY created_at DESC LIMIT 200`
+      );
+      entries = r.rows.map((row: any) => ({
+        filename: row.filename,
+        uploadedBy: row.uploaded_by,
+        uploaderRole: row.uploader_role,
+        isPrivate: Boolean(row.is_private),
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+      }));
+    } else {
+      entries = uploadedFiles.filter((f) => String(f.filename || '').toLowerCase().endsWith('.pdf'));
+    }
+
+    const visible = entries
+      .filter((f) => req.user.role === 'superadmin' || f.uploadedBy === req.user.id || !f.isPrivate)
+      .map((f) => {
+        const fp = path.join(UPLOAD_DIR, path.basename(f.filename));
+        let size = 0;
+        try {
+          if (fs.existsSync(fp)) size = fs.statSync(fp).size;
+        } catch {
+          // ignore
+        }
+        return {
+          ...f,
+          size,
+          url: `/api/storage/files/${f.filename}`,
+        };
+      });
+
+    return res.json({ pdfs: visible, maxBytes: MAX_PDF_UPLOAD_BYTES });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
 // Upload Image Endpoint (File upload up to 1MB, stores locally in uploads/)
 app.post('/api/storage/upload', requireAuth, requireRole('teacher', 'superadmin'), async (req, res) => {
   try {
@@ -2814,6 +2932,10 @@ app.get('/api/storage/files/:filename', async (req, res) => {
   let mime = 'image/jpeg';
   if (ext === '.png') mime = 'image/png';
   if (ext === '.webp') mime = 'image/webp';
+  if (ext === '.pdf') {
+    mime = 'application/pdf';
+    res.setHeader('Content-Disposition', `inline; filename="${sanitized}"`);
+  }
 
   res.setHeader('Content-Type', mime);
   return res.sendFile(filePath);
@@ -11163,6 +11285,7 @@ app.post('/api/ai/generate-quiz', requireAuth, requireRole('teacher', 'superadmi
     questionTypes,
     totalMarks,
     pdfBase64,
+    uploadedPdfFilename,
     studyMaterialText,
   } = req.body;
 
@@ -11171,7 +11294,30 @@ app.post('/api/ai/generate-quiz', requireAuth, requireRole('teacher', 'superadmi
   }
 
   let extractedMaterial = typeof studyMaterialText === 'string' ? studyMaterialText.trim() : '';
-  if (typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0) {
+  if (typeof uploadedPdfFilename === 'string' && uploadedPdfFilename.trim().length > 0) {
+    try {
+      const sanitized = path.basename(uploadedPdfFilename.trim());
+      const filePath = path.join(UPLOAD_DIR, sanitized);
+      if (!fs.existsSync(filePath)) {
+        return res.status(404).json({ error: 'Uploaded PDF file not found in storage.' });
+      }
+      // Read up to 12 MB slice for text extraction so 500 MB PDFs never exhaust memory
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const stat = fs.statSync(filePath);
+        const readLen = Math.min(stat.size, 12 * 1024 * 1024);
+        const sliceBuf = Buffer.allocUnsafe(readLen);
+        fs.readSync(fd, sliceBuf, 0, readLen, 0);
+        extractedMaterial = extractTextFromPdfBuffer(sliceBuf);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (pdfErr: any) {
+      return res.status(400).json({
+        error: pdfErr?.message || 'Failed to parse uploaded PDF study material.',
+      });
+    }
+  } else if (typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0) {
     try {
       const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',').pop()! : pdfBase64;
       const pdfBuffer = Buffer.from(cleanBase64, 'base64');
@@ -13030,9 +13176,9 @@ async function startServer() {
       storageMode: runtimeStorage.isInitialized() ? runtimeStorage.getMode() : 'uninitialized',
     });
   });
-  server.requestTimeout = 60000;
-  server.headersTimeout = 30000;
-  server.keepAliveTimeout = 5000;
+  server.requestTimeout = 0; // Allow multi-minute streaming uploads up to 500 MB
+  server.headersTimeout = 120000;
+  server.keepAliveTimeout = 65000;
 
   // Graceful SIGTERM & SIGINT Termination
   const gracefulShutdown = (signal: string) => {

@@ -57,6 +57,7 @@ import { AIQuizGeneratorModal } from './AIQuizGeneratorModal';
 import { StudentProgressChart } from '../analytics/StudentProgressChart';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
 import { BulkQuestionUploadModal } from './BulkQuestionUploadModal';
+import { PdfUploadManager } from '../common/PdfUploadManager';
 import { formatExamTime } from '../../lib/dateTime';
 
 interface TeacherDashboardProps {
@@ -1103,6 +1104,8 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
               Upload Study Material
             </button>
           </div>
+
+          <PdfUploadManager title="Faculty PDF Reference Upload (Max 500 MB)" defaultVisibility="public" />
 
           {/* Upload Form */}
           {showAddMaterial && (
