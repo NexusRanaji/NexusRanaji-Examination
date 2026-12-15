@@ -51,6 +51,7 @@ import { SchoolReportModal } from './SchoolReportModal';
 import { UnifiedBackButton } from '../common/UnifiedBackButton';
 import { BulkCredentialUploadModal } from './BulkCredentialUploadModal';
 import { PdfUploadManager } from '../common/PdfUploadManager';
+import { AdminAccountManagement } from './AdminAccountManagement';
 
 interface AdminDashboardProps {
   currentUser: UserCredential;
@@ -2208,6 +2209,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span>Bulk Upload Excel Credentials</span>
             </button>
           </div>
+          <AdminAccountManagement onAccountChanged={fetchData} />
           <CredentialsDirectory
             users={usersList}
             classes={classesList}

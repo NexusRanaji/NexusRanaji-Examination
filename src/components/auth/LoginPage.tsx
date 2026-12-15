@@ -24,6 +24,7 @@ import { useTheme } from '../../context/ThemeContext';
 import { setAuthSession } from '../../services/auth';
 import { apiClient } from '../../lib/apiClient';
 import { InstallAppButton } from '../common/InstallAppButton';
+import { SignUpModal } from './SignUpModal';
 
 interface LoginPageProps {
   onLoginSuccess: (user: UserCredential, token?: string) => void;
@@ -41,6 +42,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
   const [error, setError] = useState<string | null>(null);
   const [forgotPasswordModalOpen, setForgotPasswordModalOpen] = useState(false);
   const [needHelpModalOpen, setNeedHelpModalOpen] = useState(false);
+  const [signUpModalOpen, setSignUpModalOpen] = useState(false);
 
   const roleHeadings: Record<string, string> = {
     student: 'Student Sign In',
@@ -354,6 +356,15 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 >
                   Forgot Password?
                 </button>
+                {selectedRole !== 'superadmin' && (
+                  <button
+                    type="button"
+                    onClick={() => setSignUpModalOpen(true)}
+                    className="text-emerald-600 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300 font-bold transition-colors cursor-pointer focus-visible:outline-none focus-visible:underline"
+                  >
+                    Create Account / Sign Up
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setNeedHelpModalOpen(true)}
@@ -363,6 +374,12 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                 </button>
               </div>
             </form>
+
+            <SignUpModal
+              isOpen={signUpModalOpen}
+              initialRole={selectedRole === 'superadmin' ? 'student' : selectedRole}
+              onClose={() => setSignUpModalOpen(false)}
+            />
 
 
 

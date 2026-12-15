@@ -77,6 +77,16 @@ async function request<T = any>(endpoint: string, options: RequestOptions = {}):
       data = text;
     }
 
+    if (
+      !options.skipAuth &&
+      res.status === 401 &&
+      data &&
+      (data.code === 'SESSION_REVOKED' || data.code === 'ACCOUNT_INACTIVE') &&
+      typeof window !== 'undefined'
+    ) {
+      window.dispatchEvent(new CustomEvent('nexus:unauthorized', { detail: data }));
+    }
+
     return {
       ok: res.ok,
       status: res.status,

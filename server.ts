@@ -1655,6 +1655,119 @@ let studentBadgesStore: any[] = [];
 let platformAuditLogsStore: any[] = [];
 let examChapterMetaStore: Record<string, { chapterNumber?: string; chapterName?: string; allowedAttempts?: number; aiGenerated?: boolean }> = {};
 let phase8SchemaEnsured = false;
+let phase9SchemaEnsured = false;
+let authorizedSchoolRecordsStore: Array<{
+  id: string;
+  recordType: 'student' | 'teacher';
+  identifier: string;
+  expectedName?: string | null;
+  classId?: string | null;
+  divisionId?: string | null;
+  verificationHint?: string | null;
+  createdAt: string;
+}> = [];
+let userControlMetaStore: Record<string, { accountStatus: 'active' | 'pending' | 'rejected' | 'suspended' | 'inactive'; statusReason?: string | null; tokenVersion: number }> = {};
+
+async function ensurePhase9Schema(): Promise<void> {
+  if (!isPostgresMode() || phase9SchemaEnsured) return;
+  try {
+    await pool.query(`
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS account_status TEXT NOT NULL DEFAULT 'active',
+        ADD COLUMN IF NOT EXISTS status_reason TEXT,
+        ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1;
+      CREATE TABLE IF NOT EXISTS authorized_school_records (
+        id TEXT PRIMARY KEY,
+        record_type TEXT NOT NULL CHECK (record_type IN ('student', 'teacher')),
+        identifier TEXT NOT NULL,
+        expected_name TEXT,
+        class_id TEXT REFERENCES classes(id) ON DELETE SET NULL,
+        division_id TEXT REFERENCES divisions(id) ON DELETE SET NULL,
+        verification_hint TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE (record_type, identifier)
+      );
+    `);
+    phase9SchemaEnsured = true;
+  } catch (err) {
+    console.warn('[Phase9 Schema] Warning ensuring Phase 9 tables:', err);
+  }
+}
+
+async function getUserControlMeta(userId: string): Promise<{
+  accountStatus: 'active' | 'pending' | 'rejected' | 'suspended' | 'inactive';
+  statusReason: string | null;
+  tokenVersion: number;
+}> {
+  if (isPostgresMode()) {
+    await ensurePhase9Schema();
+    const res = await pool.query<{ account_status: string; status_reason: string | null; token_version: number }>(
+      `SELECT COALESCE(account_status, 'active') AS account_status, status_reason, COALESCE(token_version, 1) AS token_version
+       FROM users WHERE id = $1 LIMIT 1`,
+      [userId]
+    );
+    const row = res.rows[0];
+    if (row) {
+      return {
+        accountStatus: (row.account_status as any) || 'active',
+        statusReason: row.status_reason ?? null,
+        tokenVersion: Number(row.token_version ?? 1) || 1,
+      };
+    }
+  }
+  const u = users.find((x) => x.id === userId);
+  const mem = userControlMetaStore[userId];
+  return {
+    accountStatus: (u?.accountStatus || mem?.accountStatus || 'active') as any,
+    statusReason: u?.statusReason ?? mem?.statusReason ?? null,
+    tokenVersion: Number(u?.tokenVersion ?? mem?.tokenVersion ?? 1) || 1,
+  };
+}
+
+async function updateUserControlMeta(
+  userId: string,
+  patch: {
+    accountStatus?: 'active' | 'pending' | 'rejected' | 'suspended' | 'inactive';
+    statusReason?: string | null;
+    incrementTokenVersion?: boolean;
+  }
+): Promise<{ accountStatus: string; statusReason: string | null; tokenVersion: number }> {
+  if (isPostgresMode()) {
+    await ensurePhase9Schema();
+    const cur = await getUserControlMeta(userId);
+    const nextStatus = patch.accountStatus ?? cur.accountStatus;
+    const nextReason = patch.statusReason !== undefined ? patch.statusReason : cur.statusReason;
+    const res = await pool.query<{ account_status: string; status_reason: string | null; token_version: number }>(
+      `UPDATE users
+       SET account_status = $1,
+           status_reason = $2,
+           token_version = COALESCE(token_version, 1) + $3,
+           updated_at = NOW()
+       WHERE id = $4
+       RETURNING account_status, status_reason, token_version`,
+      [nextStatus, nextReason, patch.incrementTokenVersion ? 1 : 0, userId]
+    );
+    const row = res.rows[0];
+    return {
+      accountStatus: row?.account_status || nextStatus,
+      statusReason: row?.status_reason ?? nextReason,
+      tokenVersion: Number(row?.token_version ?? cur.tokenVersion) || 1,
+    };
+  }
+  const u = users.find((x) => x.id === userId);
+  const cur = await getUserControlMeta(userId);
+  const nextStatus = patch.accountStatus ?? cur.accountStatus;
+  const nextReason = patch.statusReason !== undefined ? patch.statusReason : cur.statusReason;
+  const nextTv = cur.tokenVersion + (patch.incrementTokenVersion ? 1 : 0);
+  userControlMetaStore[userId] = { accountStatus: nextStatus as any, statusReason: nextReason, tokenVersion: nextTv };
+  if (u) {
+    u.accountStatus = nextStatus;
+    u.statusReason = nextReason;
+    u.tokenVersion = nextTv;
+    saveStateToDisk();
+  }
+  return { accountStatus: nextStatus, statusReason: nextReason, tokenVersion: nextTv };
+}
 
 async function ensurePhase8Schema(): Promise<void> {
   if (!isPostgresMode() || phase8SchemaEnsured) return;
@@ -3299,7 +3412,7 @@ async function authenticateBearerRequest(req: express.Request): Promise<{ ok: tr
     return { ok: false, status: 401, body: { error: 'Authentication required' } };
   }
   try {
-    const payload = jwt.verify(token, JWT_SECRET) as { sub?: string; role?: string };
+    const payload = jwt.verify(token, JWT_SECRET) as { sub?: string; role?: string; tv?: number };
     if (!payload || typeof payload.sub !== 'string' || payload.sub.length === 0) {
       return { ok: false, status: 401, body: { error: 'Authentication required' } };
     }
@@ -3315,6 +3428,28 @@ async function authenticateBearerRequest(req: express.Request): Promise<{ ok: tr
     }
     if (typeof payload.role !== 'string' || payload.role.length === 0 || payload.role !== user.role) {
       return { ok: false, status: 401, body: { error: 'Authentication required' } };
+    }
+    const ctrl = await getUserControlMeta(user.id);
+    if (ctrl.accountStatus !== 'active') {
+      return {
+        ok: false,
+        status: 401,
+        body: {
+          error: `Account is currently ${ctrl.accountStatus}. Please contact school administration.`,
+          code: 'ACCOUNT_INACTIVE',
+        },
+      };
+    }
+    const tokenTv = typeof payload.tv === 'number' ? payload.tv : 1;
+    if (tokenTv < ctrl.tokenVersion) {
+      return {
+        ok: false,
+        status: 401,
+        body: {
+          error: 'Your session was terminated by an administrator. Please sign in again.',
+          code: 'SESSION_REVOKED',
+        },
+      };
     }
     if (user.mustChangePassword === true && !PASSWORD_CHANGE_EXEMPT_PATHS.has(req.path)) {
       return {
@@ -4265,6 +4400,16 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
       if (canonicalUserRateKey) clearLoginRateLimit(canonicalUserRateKey);
       const pgUser = await userAuth.findById(creds.id);
       if (!pgUser) return res.status(401).json({ error: genericError });
+      const ctrl = await getUserControlMeta(pgUser.id);
+      if (ctrl.accountStatus !== 'active') {
+        const statusMsg =
+          ctrl.accountStatus === 'pending'
+            ? 'Your account registration is pending Admin approval.'
+            : ctrl.accountStatus === 'rejected'
+            ? 'Your account registration was rejected by school administration.'
+            : `Your account is currently ${ctrl.accountStatus}. Please contact school administration.`;
+        return res.status(403).json({ error: statusMsg, accountStatus: ctrl.accountStatus });
+      }
       const hydrated = await hydratePgUserForAuth(pgUser);
       await userAuth.recordLoginAudit({
         id: `log-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
@@ -4276,7 +4421,7 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
         userAgent: String(req.headers['user-agent'] || 'Browser Client'),
         status: 'Success',
       });
-      const token = jwt.sign({ sub: hydrated.id, role: hydrated.role }, JWT_SECRET, { expiresIn: '8h' });
+      const token = jwt.sign({ sub: hydrated.id, role: hydrated.role, tv: ctrl.tokenVersion }, JWT_SECRET, { expiresIn: '8h' });
       return res.json({
         success: true,
         token,
@@ -4387,6 +4532,17 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
     clearLoginRateLimit(canonicalUserRateKey);
   }
 
+  const jsonCtrl = await getUserControlMeta(matchedUser.id);
+  if (jsonCtrl.accountStatus !== 'active') {
+    const statusMsg =
+      jsonCtrl.accountStatus === 'pending'
+        ? 'Your account registration is pending Admin approval.'
+        : jsonCtrl.accountStatus === 'rejected'
+        ? 'Your account registration was rejected by school administration.'
+        : `Your account is currently ${jsonCtrl.accountStatus}. Please contact school administration.`;
+    return res.status(403).json({ error: statusMsg, accountStatus: jsonCtrl.accountStatus });
+  }
+
   loginAudits.unshift({
     id: `log-${Date.now()}`,
     timestamp: new Date().toISOString(),
@@ -4399,7 +4555,7 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
     status: 'Success',
   });
 
-  const token = jwt.sign({ sub: matchedUser.id, role: matchedUser.role }, JWT_SECRET, { expiresIn: '8h' });
+  const token = jwt.sign({ sub: matchedUser.id, role: matchedUser.role, tv: jsonCtrl.tokenVersion }, JWT_SECRET, { expiresIn: '8h' });
 
   return res.json({
     success: true,
@@ -4417,6 +4573,590 @@ const handleLoginCore = async (req: express.Request, res: express.Response, forc
 app.post('/api/auth/login', (req, res) => handleLoginCore(req, res));
 app.post('/api/auth/student/login', (req, res) => handleLoginCore(req, res, 'student'));
 app.post('/api/auth/faculty/login', (req, res) => handleLoginCore(req, res, 'teacher'));
+
+// ==========================================
+// SELF-REGISTRATION & ADMIN ACCOUNT CONTROL
+// ==========================================
+app.get('/api/auth/registration-options', async (req, res) => {
+  try {
+    if (isPostgresMode()) {
+      const ac = runtimeStorage.getRepositories().academicStructure;
+      const [pgClasses, pgDivisions] = await Promise.all([ac.listClasses(), ac.listDivisions()]);
+      return res.json({ classes: pgClasses, divisions: pgDivisions });
+    }
+    return res.json({ classes, divisions });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+async function handleSelfRegistration(req: express.Request, res: express.Response, forcedRole?: 'student' | 'teacher' | 'parent') {
+  try {
+    const rawRole = String(forcedRole || req.body?.role || '').trim().toLowerCase();
+    const role = rawRole === 'faculty' ? 'teacher' : rawRole;
+    if (!['student', 'teacher', 'parent'].includes(role)) {
+      return res.status(403).json({
+        error: 'Only Student, Faculty, and Parent accounts can be self-registered. Privileged roles are forbidden.',
+      });
+    }
+
+    const name = String(req.body?.name || '').trim();
+    const email = req.body?.email ? String(req.body.email).trim().toLowerCase() : null;
+    const phone = req.body?.phone ? String(req.body.phone).trim() : null;
+    const password = String(req.body?.password || '');
+    const verificationCode = String(req.body?.verificationCode || '').trim();
+
+    if (!name || name.length < 2) {
+      return res.status(400).json({ error: 'Full name is required.' });
+    }
+    if (!email && !phone) {
+      return res.status(400).json({ error: 'Email or mobile number is required.' });
+    }
+    if (!password || password.length < 8) {
+      return res.status(400).json({ error: 'Password must be at least 8 characters long.' });
+    }
+
+    const admissionNumber = req.body?.admissionNumber ? String(req.body.admissionNumber).trim() : '';
+    const employeeId = req.body?.employeeId ? String(req.body.employeeId).trim() : '';
+    const classId = req.body?.classId ? String(req.body.classId).trim() : null;
+    const divisionId = req.body?.divisionId ? String(req.body.divisionId).trim() : null;
+    const rawChildAdm = req.body?.childAdmissionNumbers ?? req.body?.childAdmissionNumber;
+    const childAdmissionNumbers: string[] = Array.isArray(rawChildAdm)
+      ? rawChildAdm.map((s) => String(s).trim()).filter(Boolean)
+      : typeof rawChildAdm === 'string'
+      ? rawChildAdm.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+
+    const usernameBase = String(
+      req.body?.username ||
+        (role === 'student'
+          ? admissionNumber.toLowerCase()
+          : role === 'teacher'
+          ? employeeId.toLowerCase()
+          : (email || phone || name).toLowerCase())
+    )
+      .replace(/[^a-z0-9._-]/g, '')
+      .slice(0, 40);
+    if (!usernameBase || usernameBase.length < 3) {
+      return res.status(400).json({ error: 'Valid username or institutional identifier is required.' });
+    }
+
+    // Load existing users and authorized school records
+    let existingUsers: any[] = [];
+    let authRecords: any[] = [];
+    if (isPostgresMode()) {
+      await ensurePhase9Schema();
+      const [uRes, recRes] = await Promise.all([
+        runtimeStorage.getRepositories().userAuth.listUsers({}, { page: 1, limit: 5000 }),
+        pool.query(
+          `SELECT id, record_type, identifier, expected_name, class_id, division_id, verification_hint, created_at
+           FROM authorized_school_records`
+        ),
+      ]);
+      existingUsers = uRes.items;
+      authRecords = recRes.rows.map((r: any) => ({
+        id: r.id,
+        recordType: r.record_type,
+        identifier: r.identifier,
+        expectedName: r.expected_name,
+        classId: r.class_id,
+        divisionId: r.division_id,
+        verificationHint: r.verification_hint,
+      }));
+    } else {
+      existingUsers = users;
+      authRecords = authorizedSchoolRecordsStore;
+    }
+
+    // Duplicate prevention across username, email, phone, rollNo, employeeId
+    const dupUser = existingUsers.find(
+      (u) =>
+        (u.username && u.username.toLowerCase() === usernameBase.toLowerCase()) ||
+        (email && u.email && u.email.toLowerCase() === email) ||
+        (phone && u.phone && u.phone.replace(/\D/g, '') === phone.replace(/\D/g, '') && phone.replace(/\D/g, '').length >= 8) ||
+        (role === 'student' && admissionNumber && u.rollNo && u.rollNo.toLowerCase() === admissionNumber.toLowerCase()) ||
+        (role === 'teacher' && employeeId && u.employeeId && u.employeeId.toLowerCase() === employeeId.toLowerCase())
+    );
+    if (dupUser) {
+      return res.status(409).json({
+        error: 'Duplicate account detected: an account with this username, contact, admission number, or employee ID already exists.',
+      });
+    }
+
+    let linkedChildrenIds: string[] = [];
+
+    if (role === 'student') {
+      if (!admissionNumber || !classId || !divisionId) {
+        return res.status(400).json({ error: 'Student registration requires admission number, class, and division.' });
+      }
+      const matchedRecord = authRecords.find(
+        (r) => r.recordType === 'student' && r.identifier.toLowerCase() === admissionNumber.toLowerCase()
+      );
+      if (!matchedRecord) {
+        return res.status(403).json({
+          error: 'Admission number not found in authorized school student records. Contact school administration.',
+        });
+      }
+      if (matchedRecord.classId && matchedRecord.classId !== classId) {
+        return res.status(403).json({ error: 'Student class does not match authorized school records.' });
+      }
+      if (matchedRecord.divisionId && matchedRecord.divisionId !== divisionId) {
+        return res.status(403).json({ error: 'Student division does not match authorized school records.' });
+      }
+      if (matchedRecord.verificationHint && matchedRecord.verificationHint !== verificationCode) {
+        return res.status(403).json({ error: 'Student verification details do not match school records.' });
+      }
+    } else if (role === 'teacher') {
+      if (!employeeId) {
+        return res.status(400).json({ error: 'Faculty registration requires an authorized employee ID.' });
+      }
+      const matchedRecord = authRecords.find(
+        (r) => r.recordType === 'teacher' && r.identifier.toLowerCase() === employeeId.toLowerCase()
+      );
+      if (!matchedRecord) {
+        return res.status(403).json({
+          error: 'Employee ID not found in authorized school faculty records. Unknown persons cannot register as faculty.',
+        });
+      }
+      if (matchedRecord.verificationHint && matchedRecord.verificationHint !== verificationCode) {
+        return res.status(403).json({ error: 'Faculty verification code does not match school records.' });
+      }
+    } else if (role === 'parent') {
+      if (childAdmissionNumbers.length === 0) {
+        return res.status(400).json({ error: 'Parent registration requires at least one student admission number.' });
+      }
+      for (const adm of childAdmissionNumbers) {
+        const studentMatch = existingUsers.find(
+          (u) => u.role === 'student' && u.rollNo && u.rollNo.toLowerCase() === adm.toLowerCase()
+        );
+        const recMatch = authRecords.find(
+          (r) => r.recordType === 'student' && r.identifier.toLowerCase() === adm.toLowerCase()
+        );
+        if (!studentMatch && !recMatch) {
+          return res.status(403).json({
+            error: `Student admission number "${adm}" could not be verified for parent linking.`,
+          });
+        }
+        if (recMatch?.verificationHint && recMatch.verificationHint !== verificationCode) {
+          return res.status(403).json({
+            error: `Verification details for student "${adm}" do not match school records.`,
+          });
+        }
+        if (studentMatch) {
+          linkedChildrenIds.push(studentMatch.id);
+        }
+      }
+    }
+
+    const newId = `usr-${role.slice(0, 3)}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    const passwordHash = bcrypt.hashSync(password, 12);
+    const createdAt = new Date().toISOString();
+
+    if (isPostgresMode()) {
+      const repos = runtimeStorage.getRepositories();
+      await repos.userAuth.createUser({
+        id: newId,
+        name,
+        username: usernameBase,
+        email,
+        phone,
+        role: role as any,
+        passwordHash,
+        mustChangePassword: false,
+        rollNo: role === 'student' ? admissionNumber : null,
+        employeeId: role === 'teacher' ? employeeId : null,
+        classId: role === 'student' ? classId : null,
+        divisionId: role === 'student' ? divisionId : null,
+        bonusPoints: 0,
+        createdAt,
+      });
+      if (role === 'parent' && linkedChildrenIds.length > 0) {
+        await repos.userAuth.replaceParentChildren(newId, linkedChildrenIds);
+      }
+      await updateUserControlMeta(newId, {
+        accountStatus: 'pending',
+        statusReason: 'Self-registered; pending Admin approval',
+      });
+    } else {
+      const newUser: any = {
+        id: newId,
+        name,
+        username: usernameBase,
+        email,
+        phone,
+        role,
+        password: passwordHash,
+        mustChangePassword: false,
+        accountStatus: 'pending',
+        statusReason: 'Self-registered; pending Admin approval',
+        tokenVersion: 1,
+        rollNo: role === 'student' ? admissionNumber : undefined,
+        employeeId: role === 'teacher' ? employeeId : undefined,
+        classId: role === 'student' ? classId : undefined,
+        divisionId: role === 'student' ? divisionId : undefined,
+        childrenIds: role === 'parent' ? linkedChildrenIds : undefined,
+        assignedSubjects: role === 'teacher' ? [] : undefined,
+        bonusPoints: 0,
+        createdAt,
+      };
+      users.push(newUser);
+      if (role === 'parent' && linkedChildrenIds.length > 0) {
+        for (const cid of linkedChildrenIds) {
+          const child = users.find((u) => u.id === cid);
+          if (child) child.parentId = newId;
+        }
+      }
+      saveStateToDisk();
+    }
+
+    await recordPlatformAudit({
+      actorId: newId,
+      actorRole: role,
+      action: 'self_registration_submitted',
+      targetType: 'user',
+      targetId: newId,
+      details: { role, username: usernameBase, accountStatus: 'pending', linkedChildrenCount: linkedChildrenIds.length },
+    });
+
+    return res.status(201).json({
+      message: 'Registration submitted successfully and is Pending Admin Approval.',
+      account: {
+        id: newId,
+        name,
+        username: usernameBase,
+        role,
+        accountStatus: 'pending',
+      },
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+}
+
+app.post('/api/auth/register', (req, res) => handleSelfRegistration(req, res));
+app.post('/api/auth/register/student', (req, res) => handleSelfRegistration(req, res, 'student'));
+app.post('/api/auth/register/faculty', (req, res) => handleSelfRegistration(req, res, 'teacher'));
+app.post('/api/auth/register/parent', (req, res) => handleSelfRegistration(req, res, 'parent'));
+
+// Admin: Manage authorized school records for self-registration verification
+app.get('/api/admin/authorized-records', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    if (isPostgresMode()) {
+      await ensurePhase9Schema();
+      const r = await pool.query(
+        `SELECT id, record_type, identifier, expected_name, class_id, division_id, verification_hint, created_at
+         FROM authorized_school_records ORDER BY created_at DESC LIMIT 500`
+      );
+      return res.json({
+        records: r.rows.map((row: any) => ({
+          id: row.id,
+          recordType: row.record_type,
+          identifier: row.identifier,
+          expectedName: row.expected_name,
+          classId: row.class_id,
+          divisionId: row.division_id,
+          verificationHint: row.verification_hint,
+          createdAt: row.created_at,
+        })),
+      });
+    }
+    return res.json({ records: authorizedSchoolRecordsStore });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+app.post('/api/admin/authorized-records', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const recordType = String(req.body?.recordType || '').trim();
+    const identifier = String(req.body?.identifier || '').trim();
+    const expectedName = req.body?.expectedName ? String(req.body.expectedName).trim() : null;
+    const classId = req.body?.classId ? String(req.body.classId).trim() : null;
+    const divisionId = req.body?.divisionId ? String(req.body.divisionId).trim() : null;
+    const verificationHint = req.body?.verificationHint ? String(req.body.verificationHint).trim() : null;
+
+    if (!['student', 'teacher'].includes(recordType) || !identifier) {
+      return res.status(400).json({ error: 'recordType ("student" or "teacher") and identifier are required.' });
+    }
+    const id = `authrec-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    if (isPostgresMode()) {
+      await ensurePhase9Schema();
+      await pool.query(
+        `INSERT INTO authorized_school_records (id, record_type, identifier, expected_name, class_id, division_id, verification_hint)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (record_type, identifier) DO UPDATE
+         SET expected_name = EXCLUDED.expected_name, class_id = EXCLUDED.class_id, division_id = EXCLUDED.division_id, verification_hint = EXCLUDED.verification_hint`,
+        [id, recordType, identifier, expectedName, classId, divisionId, verificationHint]
+      );
+    } else {
+      authorizedSchoolRecordsStore = authorizedSchoolRecordsStore.filter(
+        (r) => !(r.recordType === recordType && r.identifier.toLowerCase() === identifier.toLowerCase())
+      );
+      authorizedSchoolRecordsStore.push({
+        id,
+        recordType: recordType as any,
+        identifier,
+        expectedName,
+        classId,
+        divisionId,
+        verificationHint,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return res.status(201).json({ message: 'Authorized school record saved', record: { id, recordType, identifier, classId, divisionId } });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Unified Account Management List (never exposes passwords)
+app.get('/api/admin/accounts', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const roleFilter = typeof req.query.role === 'string' ? req.query.role.trim() : '';
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+    let allUsersList: any[] = [];
+    let recentLogins: any[] = [];
+    if (isPostgresMode()) {
+      await ensurePhase9Schema();
+      const repos = runtimeStorage.getRepositories();
+      const [uRes, lRes] = await Promise.all([
+        repos.userAuth.listUsers({}, { page: 1, limit: 5000 }),
+        repos.audits.listLoginAudits({}, { page: 1, limit: 200 }, { id: req.user.id, role: 'superadmin' }),
+      ]);
+      const hydrated = await Promise.all(uRes.items.map((u) => hydratePgUserForAuth(u)));
+      const metaRes = await pool.query(
+        `SELECT id, COALESCE(account_status, 'active') AS account_status, status_reason, COALESCE(token_version, 1) AS token_version FROM users`
+      );
+      const metaMap = new Map(metaRes.rows.map((r: any) => [r.id, r]));
+      allUsersList = hydrated.map((u) => {
+        const m: any = metaMap.get(u.id);
+        return {
+          ...u,
+          accountStatus: m?.account_status || 'active',
+          statusReason: m?.status_reason || null,
+          tokenVersion: Number(m?.token_version ?? 1) || 1,
+        };
+      });
+      recentLogins = lRes.items;
+    } else {
+      allUsersList = users.map((u) => ({
+        ...publicUser(u),
+        accountStatus: u.accountStatus || userControlMetaStore[u.id]?.accountStatus || 'active',
+        statusReason: u.statusReason ?? userControlMetaStore[u.id]?.statusReason ?? null,
+        tokenVersion: Number(u.tokenVersion ?? userControlMetaStore[u.id]?.tokenVersion ?? 1) || 1,
+      }));
+      recentLogins = loginAudits.slice(0, 200);
+    }
+
+    const filtered = allUsersList
+      .filter((u) => u.role !== 'superadmin')
+      .filter((u) => !roleFilter || roleFilter === 'all' || u.role === roleFilter)
+      .filter((u) => !statusFilter || statusFilter === 'all' || u.accountStatus === statusFilter)
+      .filter((u) => {
+        if (!search) return true;
+        return (
+          String(u.name || '').toLowerCase().includes(search) ||
+          String(u.username || '').toLowerCase().includes(search) ||
+          String(u.rollNo || '').toLowerCase().includes(search) ||
+          String(u.employeeId || '').toLowerCase().includes(search) ||
+          String(u.classId || '').toLowerCase().includes(search) ||
+          String(u.role || '').toLowerCase().includes(search)
+        );
+      })
+      .map((u) => {
+        const lastLogin = recentLogins.find((l) => l.userId === u.id && l.status === 'Success');
+        return {
+          ...u,
+          lastLoginAt: lastLogin?.occurredAt || lastLogin?.timestamp || null,
+        };
+      });
+
+    return res.json({ accounts: filtered, total: filtered.length });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Approve pending account (and optionally assign faculty subjects or link parent children)
+app.post('/api/admin/accounts/:id/approve', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const reason = String(req.body?.reason || 'Approved by school administrator').trim();
+    const { assignedSubjects, childrenIds } = req.body || {};
+
+    let target: any = null;
+    if (isPostgresMode()) {
+      const repos = runtimeStorage.getRepositories();
+      target = await repos.userAuth.findById(id);
+      if (!target) return res.status(404).json({ error: 'Account not found.' });
+      if (target.role === 'superadmin') return res.status(403).json({ error: 'Cannot alter Superadmin status.' });
+      if (target.role === 'teacher' && Array.isArray(assignedSubjects)) {
+        await repos.userAuth.replaceTeacherAssignments(id, assignedSubjects);
+      }
+      if (target.role === 'parent' && Array.isArray(childrenIds)) {
+        await repos.userAuth.replaceParentChildren(id, childrenIds);
+      }
+    } else {
+      target = users.find((u) => u.id === id);
+      if (!target) return res.status(404).json({ error: 'Account not found.' });
+      if (target.role === 'superadmin') return res.status(403).json({ error: 'Cannot alter Superadmin status.' });
+      if (target.role === 'teacher' && Array.isArray(assignedSubjects)) {
+        target.assignedSubjects = assignedSubjects;
+      }
+      if (target.role === 'parent' && Array.isArray(childrenIds)) {
+        target.childrenIds = childrenIds;
+        for (const cid of childrenIds) {
+          const child = users.find((u) => u.id === cid);
+          if (child) child.parentId = id;
+        }
+      }
+    }
+
+    const updatedCtrl = await updateUserControlMeta(id, { accountStatus: 'active', statusReason: reason });
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: 'account_approved',
+      targetType: 'user',
+      targetId: id,
+      details: { targetRole: target.role, reason },
+    });
+
+    return res.json({ message: 'Account approved and activated.', accountStatus: updatedCtrl.accountStatus, reason });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Reject pending account
+app.post('/api/admin/accounts/:id/reject', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) return res.status(400).json({ error: 'A reason is required to reject an account.' });
+
+    const target = isPostgresMode()
+      ? await runtimeStorage.getRepositories().userAuth.findById(id)
+      : users.find((u) => u.id === id);
+    if (!target) return res.status(404).json({ error: 'Account not found.' });
+    if (target.role === 'superadmin') return res.status(403).json({ error: 'Cannot reject Superadmin.' });
+
+    const updatedCtrl = await updateUserControlMeta(id, {
+      accountStatus: 'rejected',
+      statusReason: reason,
+      incrementTokenVersion: true,
+    });
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: 'account_rejected',
+      targetType: 'user',
+      targetId: id,
+      details: { targetRole: target.role, reason },
+    });
+    return res.json({ message: 'Account registration rejected.', accountStatus: updatedCtrl.accountStatus, reason });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Activate, Deactivate, or Suspend individual account
+app.post('/api/admin/accounts/:id/status', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const status = String(req.body?.status || '').trim() as 'active' | 'suspended' | 'inactive';
+    const reason = String(req.body?.reason || '').trim();
+    if (!['active', 'suspended', 'inactive'].includes(status)) {
+      return res.status(400).json({ error: 'status must be active, suspended, or inactive.' });
+    }
+    if (!reason) {
+      return res.status(400).json({ error: 'A reason is required for every account status change.' });
+    }
+
+    const target = isPostgresMode()
+      ? await runtimeStorage.getRepositories().userAuth.findById(id)
+      : users.find((u) => u.id === id);
+    if (!target) return res.status(404).json({ error: 'Account not found.' });
+    if (target.role === 'superadmin') return res.status(403).json({ error: 'Cannot suspend or deactivate Superadmin.' });
+
+    const updatedCtrl = await updateUserControlMeta(id, {
+      accountStatus: status,
+      statusReason: reason,
+      incrementTokenVersion: status !== 'active',
+    });
+
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: `account_status_${status}`,
+      targetType: 'user',
+      targetId: id,
+      details: { targetRole: target.role, status, reason },
+    });
+
+    return res.json({
+      message: `Account status updated to ${status}.`,
+      accountStatus: updatedCtrl.accountStatus,
+      tokenVersion: updatedCtrl.tokenVersion,
+      reason,
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Individual Force Logout (revokes ALL active sessions for that account ONLY)
+app.post('/api/admin/accounts/:id/force-logout', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: 'A reason is required for Force Logout.' });
+    }
+    if (id === req.user.id) {
+      return res.status(400).json({ error: 'Use standard Sign Out to end your own Admin session.' });
+    }
+
+    const target = isPostgresMode()
+      ? await runtimeStorage.getRepositories().userAuth.findById(id)
+      : users.find((u) => u.id === id);
+    if (!target) return res.status(404).json({ error: 'Account not found.' });
+    if (target.role === 'superadmin') {
+      return res.status(403).json({ error: 'Force Logout is restricted to Student, Faculty, and Parent accounts.' });
+    }
+
+    const updatedCtrl = await updateUserControlMeta(id, {
+      incrementTokenVersion: true,
+      statusReason: `Force Logout: ${reason}`,
+    });
+
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: 'individual_force_logout',
+      targetType: 'user',
+      targetId: id,
+      details: {
+        adminId: req.user.id,
+        affectedAccountId: id,
+        affectedRole: target.role,
+        newTokenVersion: updatedCtrl.tokenVersion,
+        reason,
+      },
+    });
+
+    return res.json({
+      message: 'All active sessions for the selected account have been revoked.',
+      affectedAccountId: id,
+      tokenVersion: updatedCtrl.tokenVersion,
+      reason,
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   return res.json({ user: publicUser(req.user) });
