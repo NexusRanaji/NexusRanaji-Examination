@@ -10860,23 +10860,6 @@ async function handleSelfRegistration(req, res, forcedRole) {
       if (!admissionNumber || !classId || !divisionId) {
         return res.status(400).json({ error: "Student registration requires admission number, class, and division." });
       }
-      const matchedRecord = authRecords.find(
-        (r) => r.recordType === "student" && r.identifier.toLowerCase() === admissionNumber.toLowerCase()
-      );
-      if (!matchedRecord) {
-        return res.status(403).json({
-          error: "Admission number not found in authorized school student records. Contact school administration."
-        });
-      }
-      if (matchedRecord.classId && matchedRecord.classId !== classId) {
-        return res.status(403).json({ error: "Student class does not match authorized school records." });
-      }
-      if (matchedRecord.divisionId && matchedRecord.divisionId !== divisionId) {
-        return res.status(403).json({ error: "Student division does not match authorized school records." });
-      }
-      if (matchedRecord.verificationHint && matchedRecord.verificationHint !== verificationCode) {
-        return res.status(403).json({ error: "Student verification details do not match school records." });
-      }
     } else if (role === "teacher") {
       if (!employeeId) {
         return res.status(400).json({ error: "Faculty registration requires an authorized employee ID." });
@@ -10986,7 +10969,7 @@ async function handleSelfRegistration(req, res, forcedRole) {
       details: { role, username: usernameBase, accountStatus: "pending", linkedChildrenCount: linkedChildrenIds.length }
     });
     return res.status(201).json({
-      message: "Registration submitted successfully and is Pending Admin Approval.",
+      message: role === "student" ? "Registration submitted successfully. Your account is waiting for Admin verification." : "Registration submitted successfully and is Pending Admin Approval.",
       account: {
         id: newId,
         name,
@@ -11077,12 +11060,17 @@ app.get("/api/admin/accounts", requireAuth, requireRole("superadmin"), async (re
     const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
     let allUsersList = [];
     let recentLogins = [];
+    let schoolRecords = [];
     if (isPostgresMode()) {
       await ensurePhase9Schema();
       const repos = runtimeStorage.getRepositories();
-      const [uRes, lRes] = await Promise.all([
+      const [uRes, lRes, recRes] = await Promise.all([
         repos.userAuth.listUsers({}, { page: 1, limit: 5e3 }),
-        repos.audits.listLoginAudits({}, { page: 1, limit: 200 }, { id: req.user.id, role: "superadmin" })
+        repos.audits.listLoginAudits({}, { page: 1, limit: 200 }, { id: req.user.id, role: "superadmin" }),
+        pool.query(
+          `SELECT id, record_type, identifier, expected_name, class_id, division_id
+           FROM authorized_school_records`
+        )
       ]);
       const hydrated = await Promise.all(uRes.items.map((u) => hydratePgUserForAuth(u)));
       const metaRes = await pool.query(
@@ -11099,6 +11087,14 @@ app.get("/api/admin/accounts", requireAuth, requireRole("superadmin"), async (re
         };
       });
       recentLogins = lRes.items;
+      schoolRecords = recRes.rows.map((r) => ({
+        id: r.id,
+        recordType: r.record_type,
+        identifier: r.identifier,
+        expectedName: r.expected_name,
+        classId: r.class_id,
+        divisionId: r.division_id
+      }));
     } else {
       allUsersList = users.map((u) => ({
         ...publicUser(u),
@@ -11107,15 +11103,38 @@ app.get("/api/admin/accounts", requireAuth, requireRole("superadmin"), async (re
         tokenVersion: Number(u.tokenVersion ?? userControlMetaStore[u.id]?.tokenVersion ?? 1) || 1
       }));
       recentLogins = loginAudits.slice(0, 200);
+      schoolRecords = authorizedSchoolRecordsStore;
     }
     const filtered = allUsersList.filter((u) => u.role !== "superadmin").filter((u) => !roleFilter || roleFilter === "all" || u.role === roleFilter).filter((u) => !statusFilter || statusFilter === "all" || u.accountStatus === statusFilter).filter((u) => {
       if (!search) return true;
       return String(u.name || "").toLowerCase().includes(search) || String(u.username || "").toLowerCase().includes(search) || String(u.rollNo || "").toLowerCase().includes(search) || String(u.employeeId || "").toLowerCase().includes(search) || String(u.classId || "").toLowerCase().includes(search) || String(u.role || "").toLowerCase().includes(search);
     }).map((u) => {
       const lastLogin = recentLogins.find((l) => l.userId === u.id && l.status === "Success");
+      let officialRecord = null;
+      let officialRecordMatch = null;
+      if (u.role === "student" && u.rollNo) {
+        const rec = schoolRecords.find(
+          (r) => r.recordType === "student" && String(r.identifier || "").toLowerCase() === String(u.rollNo).toLowerCase()
+        );
+        if (!rec) {
+          officialRecordMatch = "not_in_records";
+        } else {
+          officialRecord = {
+            identifier: rec.identifier,
+            expectedName: rec.expectedName,
+            classId: rec.classId,
+            divisionId: rec.divisionId
+          };
+          const classMatches = !rec.classId || rec.classId === u.classId;
+          const divMatches = !rec.divisionId || rec.divisionId === u.divisionId;
+          officialRecordMatch = classMatches && divMatches ? "matched" : "mismatch";
+        }
+      }
       return {
         ...u,
-        lastLoginAt: lastLogin?.occurredAt || lastLogin?.timestamp || null
+        lastLoginAt: lastLogin?.occurredAt || lastLogin?.timestamp || null,
+        officialRecord,
+        officialRecordMatch
       };
     });
     return res.json({ accounts: filtered, total: filtered.length });

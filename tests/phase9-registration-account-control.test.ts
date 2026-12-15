@@ -49,12 +49,14 @@ test('Phase 9 E2E: Student/Faculty/Parent self-registration, verification, appro
     });
     assert.equal(adminReg.status, 403);
 
-    // 2. Unknown / mismatched student & faculty identities rejected (403)
-    const badStu = await srv.request('/api/auth/register/student', {
+    // 2. Unknown student admission number allowed as PENDING_APPROVAL (no blocking),
+    //    while unknown faculty identity is still rejected (403)
+    const unknownStu = await srv.request('/api/auth/register/student', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: 'Unknown Kid',
+        username: 'unknown.kid.999',
         admissionNumber: 'UNKNOWN-999',
         classId: 'cls-10',
         divisionId: 'div-10a',
@@ -62,7 +64,44 @@ test('Phase 9 E2E: Student/Faculty/Parent self-registration, verification, appro
         password: 'Password@123',
       }),
     });
-    assert.equal(badStu.status, 403);
+    assert.equal(unknownStu.status, 201);
+    assert.equal(unknownStu.body.account.accountStatus, 'pending');
+    assert.equal(
+      unknownStu.body.message,
+      'Registration submitted successfully. Your account is waiting for Admin verification.'
+    );
+    const unknownStuId = unknownStu.body.account.id;
+
+    // Pending student cannot log in before Admin verification
+    const unknownPendingLogin = await srv.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'unknown.kid.999', password: 'Password@123', expectedRole: 'student' }),
+    });
+    assert.equal(unknownPendingLogin.status, 403);
+
+    // Admin sees pending student with officialRecordMatch === 'not_in_records' and can reject it
+    const pendingList = await srv.request('/api/admin/accounts?role=student&status=pending', {
+      headers: srv.authHeaders(admin.token),
+    });
+    assert.equal(pendingList.status, 200);
+    const listedUnknown = pendingList.body.accounts.find((a: any) => a.id === unknownStuId);
+    assert.ok(listedUnknown);
+    assert.equal(listedUnknown.officialRecordMatch, 'not_in_records');
+
+    const rejectUnknown = await srv.request(`/api/admin/accounts/${unknownStuId}/reject`, {
+      method: 'POST',
+      headers: srv.authHeaders(admin.token),
+      body: JSON.stringify({ reason: 'Admission number not verified by office' }),
+    });
+    assert.equal(rejectUnknown.status, 200);
+
+    const rejectedLogin = await srv.request('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: 'unknown.kid.999', password: 'Password@123', expectedRole: 'student' }),
+    });
+    assert.equal(rejectedLogin.status, 403);
 
     const badFac = await srv.request('/api/auth/register/faculty', {
       method: 'POST',

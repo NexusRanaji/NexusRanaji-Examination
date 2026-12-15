@@ -88,14 +88,30 @@ export const AdminAccountManagement: React.FC<AdminAccountManagementProps> = ({ 
             Approve/reject registrations, suspend or activate Student/Faculty/Parent accounts, and force logout individual sessions.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadAccounts}
-          className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer self-start"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2 self-start flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              setRoleFilter('student');
+              setStatusFilter('pending');
+            }}
+            className={`px-3 py-1.5 rounded-xl border text-xs font-semibold cursor-pointer ${
+              roleFilter === 'student' && statusFilter === 'pending'
+                ? 'bg-amber-500 text-slate-950 border-amber-500'
+                : 'border-amber-500/40 text-amber-700 dark:text-amber-300 bg-amber-500/10'
+            }`}
+          >
+            Pending Student Registrations
+          </button>
+          <button
+            type="button"
+            onClick={loadAccounts}
+            className="px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -170,7 +186,29 @@ export const AdminAccountManagement: React.FC<AdminAccountManagementProps> = ({ 
                 </td>
                 <td className="py-3 px-3 font-mono text-[11px]">
                   {acc.rollNo || acc.employeeId || acc.phone || acc.email || '—'}
-                  {acc.classId && <span className="block text-slate-400">Class: {acc.classId}</span>}
+                  {acc.classId && (
+                    <span className="block text-slate-400">
+                      Class: {acc.classId}
+                      {acc.divisionId ? ` (${acc.divisionId})` : ''}
+                    </span>
+                  )}
+                  {acc.role === 'student' && acc.officialRecordMatch && (
+                    <span
+                      className={`mt-1 inline-block px-2 py-0.5 rounded-full text-[10px] font-sans font-semibold ${
+                        acc.officialRecordMatch === 'matched'
+                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                          : acc.officialRecordMatch === 'mismatch'
+                          ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                          : 'bg-slate-500/15 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {acc.officialRecordMatch === 'matched'
+                        ? 'Matches Official Record'
+                        : acc.officialRecordMatch === 'mismatch'
+                        ? `Mismatch (Official: ${acc.officialRecord?.expectedName || acc.officialRecord?.identifier || ''} / ${acc.officialRecord?.classId || ''})`
+                        : 'Not in Official Records'}
+                    </span>
+                  )}
                 </td>
                 <td className="py-3 px-3">
                   <span
@@ -240,6 +278,20 @@ export const AdminAccountManagement: React.FC<AdminAccountManagementProps> = ({ 
                           className="px-2.5 py-1 rounded-lg border border-amber-500/50 text-amber-700 dark:text-amber-300 font-semibold flex items-center gap-1 cursor-pointer"
                         >
                           <PauseCircle className="w-3 h-3" /> Suspend
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleAction(
+                              acc,
+                              `/api/admin/accounts/${acc.id}/status`,
+                              { status: 'inactive' },
+                              `Enter deactivation reason for ${acc.name}:`
+                            )
+                          }
+                          className="px-2.5 py-1 rounded-lg border border-slate-400/50 text-slate-700 dark:text-slate-300 font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <XCircle className="w-3 h-3" /> Deactivate
                         </button>
                         <button
                           type="button"

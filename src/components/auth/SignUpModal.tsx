@@ -84,7 +84,9 @@ export const SignUpModal: React.FC<SignUpModalProps> = ({ isOpen, initialRole, o
       }
       setSuccessMsg(
         res.data?.message ||
-          'Registration submitted successfully and is Pending Admin Approval.'
+          (role === 'student'
+            ? 'Registration submitted successfully. Your account is waiting for Admin verification.'
+            : 'Registration submitted successfully and is Pending Admin Approval.')
       );
     } catch (err: any) {
       setError(err?.message || 'Unable to submit registration.');
