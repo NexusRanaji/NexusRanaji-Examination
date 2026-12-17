@@ -1,5 +1,5 @@
-const CACHE_NAME = 'nexus-ranaji-shell-v1';
-const SHELL_URLS = ['/', '/index.html', '/manifest.json', '/icon-192.png', '/icon-512.png'];
+const CACHE_NAME = 'nexus-ranaji-shell-v2';
+const SHELL_URLS = ['/', '/index.html', '/manifest.json', '/school-logo.jpg', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
