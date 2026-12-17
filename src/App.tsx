@@ -10,6 +10,7 @@ import { getAuthUser, setAuthSession, clearAuthSession, getAuthToken } from './s
 import { apiClient } from './lib/apiClient';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { DashboardSkeleton } from './components/common/DashboardSkeleton';
+import { NotificationHistoryView } from './components/common/NotificationHistoryView';
 
 // Role Dashboards Lazy-Loaded for Code-Splitting Optimization
 const AdminDashboard = lazy(() =>
@@ -349,6 +350,32 @@ export default function App() {
 
   const activeTab = roleTabs[currentUser.role] || 'home';
 
+  const handleNotificationNavigate = (tab: string, linkId?: string, item?: any) => {
+    if (tab === 'notifications') {
+      handleTabChange('notifications');
+      return;
+    }
+    let resolvedTab = tab;
+    if (currentUser.role === 'superadmin') {
+      if (tab === 'accounts') resolvedTab = 'credentials';
+    } else if (currentUser.role === 'teacher') {
+      if (tab === 'submissions') resolvedTab = 'exams';
+    } else if (currentUser.role === 'parent') {
+      if (tab === 'results') resolvedTab = 'submissions';
+      else if (tab === 'exams') resolvedTab = 'overview';
+    }
+    handleTabChange(resolvedTab);
+    if (currentUser.role === 'student' && resolvedTab === 'exams' && linkId) {
+      setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('nexus:open-student-exam', {
+            detail: { examId: linkId, action: item?.metadata?.action },
+          })
+        );
+      }, 150);
+    }
+  };
+
   return (
     <ErrorBoundary fallbackTitle="Nexus School Application Error">
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-row selection:bg-amber-500 selection:text-slate-950 transition-colors duration-200 w-full max-w-full">
@@ -394,17 +421,25 @@ export default function App() {
           {/* Top Header Bar */}
           <TopBar
             currentUser={currentUser}
-            activeTabTitle={getActiveTabTitle()}
+            activeTabTitle={activeTab === 'notifications' ? 'All Notifications' : getActiveTabTitle()}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
             onOpenGeminiChat={() => setIsChatOpen((prev) => !prev)}
             onLogout={handleLogout}
             onSwitchUser={handleSwitchUser}
             onOpenChangePassword={() => setIsChangePasswordOpen(true)}
+            onNavigateTab={handleNotificationNavigate}
             allUsers={allUsers}
           />
 
           {/* Dynamic Role Workspaces */}
           <main id="main-content" tabIndex={-1} className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 md:pb-8 focus:outline-none">
+            {activeTab === 'notifications' ? (
+              <NotificationHistoryView
+                currentUser={currentUser}
+                onNavigateTab={handleNotificationNavigate}
+              />
+            ) : (
+            <>
             {currentUser.role === 'superadmin' && (
               <ErrorBoundary fallbackTitle="Admin Workspace Error" resetKey={`superadmin:${roleTabs.superadmin || ''}`}>
                 <Suspense fallback={<DashboardSkeleton roleName="Admin Portal" />}>
@@ -453,6 +488,8 @@ export default function App() {
                   />
                 </Suspense>
               </ErrorBoundary>
+            )}
+            </>
             )}
           </main>
 

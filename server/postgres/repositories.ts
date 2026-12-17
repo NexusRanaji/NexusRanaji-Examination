@@ -603,10 +603,22 @@ export interface SchoolNoticeRecord {
   content: string;
   category: string;
   targetAudience: string;
+  status?: 'pending_approval' | 'approved' | 'rejected' | 'withdrawn';
+  priority?: 'normal' | 'urgent';
+  isPinned?: boolean;
+  classId?: string | null;
+  divisionId?: string | null;
+  subjectId?: string | null;
+  expiresAt?: string | null;
+  attachmentName?: string | null;
+  attachmentUrl?: string | null;
+  reviewedBy?: string | null;
+  reviewNote?: string | null;
   authorId?: string | null;
   authorName: string;
   authorRole: string;
   createdAt: string;
+  updatedAt?: string | null;
 }
 
 export interface StorageMetadataRepo {

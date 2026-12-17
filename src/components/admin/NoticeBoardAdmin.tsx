@@ -23,6 +23,7 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
   const [content, setContent] = useState('');
   const [category, setCategory] = useState('Examination Announcement');
   const [targetAudience, setTargetAudience] = useState<'All' | 'Students' | 'Parents' | 'Faculty'>('All');
+  const [urgent, setUrgent] = useState(false);
   const [isPublishing, setIsPublishing] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -54,6 +55,7 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
         content: content.trim(),
         category,
         targetAudience,
+        priority: urgent ? 'urgent' : 'normal',
       });
 
       const data = res.data;
@@ -64,7 +66,8 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
 
       setTitle('');
       setContent('');
-      setMessage('Notice published! Older entries automatically archived to retain latest 4 announcements.');
+      setUrgent(false);
+      setMessage('Notice published and notifications sent to target audience.');
       setTimeout(() => setMessage(null), 5000);
     } catch (err: any) {
       setMessage(err.message || 'Error publishing notice');
@@ -90,6 +93,24 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
       console.error('Failed to delete notice:', err);
       setMessage(err.message || 'Network error while deleting notice.');
       setTimeout(() => setMessage(null), 5000);
+    }
+  };
+
+  const handleReview = async (id: string, action: 'approve' | 'reject' | 'withdraw') => {
+    const reviewNote = action === 'reject' ? window.prompt('Enter rejection reason:', '') || '' : '';
+    try {
+      const res = await apiClient.request(`/api/notices/${id}/review`, {
+        method: 'PATCH',
+        body: JSON.stringify({ action, reviewNote }),
+      });
+      if (res.ok) {
+        await fetchNotices();
+        setMessage(`Notice ${action}d successfully.`);
+      } else {
+        setMessage(res.data?.error || `Failed to ${action} notice.`);
+      }
+    } catch (err: any) {
+      setMessage(err?.message || `Failed to ${action} notice.`);
     }
   };
 
@@ -191,6 +212,11 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
             />
           </div>
 
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+            <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} />
+            <span>Mark as Urgent Notice</span>
+          </label>
+
           <button
             type="submit"
             disabled={isPublishing}
@@ -246,16 +272,41 @@ export const NoticeBoardAdmin: React.FC<NoticeBoardAdminProps> = ({ currentUserN
                       <Users className="w-3 h-3" />
                       Audience: {n.targetAudience}
                     </span>
+                    {n.status && n.status !== 'approved' && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 uppercase">
+                        {n.status.replace('_', ' ')}
+                      </span>
+                    )}
                   </div>
 
-                  <button
-                    onClick={() => handleDelete(n.id, n.title)}
-                    title="Delete Notice"
-                    aria-label="Delete Notice"
-                    className="text-rose-500 hover:text-rose-700 p-1 rounded hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {n.status === 'pending_approval' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleReview(n.id, 'approve')}
+                          className="px-2 py-1 rounded bg-emerald-600 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Approve
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReview(n.id, 'reject')}
+                          className="px-2 py-1 rounded bg-rose-600 text-white text-[10px] font-bold cursor-pointer"
+                        >
+                          Reject
+                        </button>
+                      </>
+                    )}
+                    <button
+                      onClick={() => handleDelete(n.id, n.title)}
+                      title="Delete Notice"
+                      aria-label="Delete Notice"
+                      className="text-rose-500 hover:text-rose-700 p-1 rounded hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
 
                 <h4 className="text-sm font-bold text-slate-900 dark:text-slate-100 mb-1">

@@ -156,6 +156,19 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     fetchStudentData();
   }, [currentUser.id]);
 
+  useEffect(() => {
+    const onOpenExamFromNotif = (e: any) => {
+      const targetId = e?.detail?.examId;
+      if (!targetId) return;
+      const found = exams.find((ex) => ex.id === targetId && ex.status === 'published');
+      if (found) {
+        setBriefingExam(found);
+      }
+    };
+    window.addEventListener('nexus:open-student-exam', onOpenExamFromNotif);
+    return () => window.removeEventListener('nexus:open-student-exam', onOpenExamFromNotif);
+  }, [exams]);
+
   const handleStartExam = (exam: any) => {
     setBriefingExam(exam);
   };

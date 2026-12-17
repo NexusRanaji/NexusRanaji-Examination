@@ -1694,6 +1694,58 @@ async function ensurePhase9Schema(): Promise<void> {
   }
 }
 
+let phase10SchemaEnsured = false;
+const SCHOOL_TIMEZONE = process.env.SCHOOL_TIMEZONE || 'Asia/Kolkata';
+
+function formatSchoolDateTime(isoOrDate?: string | Date | null): string {
+  if (!isoOrDate) return 'scheduled window';
+  try {
+    const d = typeof isoOrDate === 'string' ? new Date(isoOrDate) : isoOrDate;
+    if (Number.isNaN(d.getTime())) return 'scheduled window';
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: SCHOOL_TIMEZONE,
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(d);
+  } catch {
+    return new Date(isoOrDate).toUTCString();
+  }
+}
+
+async function ensurePhase10Schema(): Promise<void> {
+  if (!isPostgresMode() || phase10SchemaEnsured) return;
+  try {
+    await pool.query(`
+      ALTER TABLE school_notices
+        ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'approved',
+        ADD COLUMN IF NOT EXISTS priority TEXT NOT NULL DEFAULT 'normal',
+        ADD COLUMN IF NOT EXISTS is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS class_id TEXT,
+        ADD COLUMN IF NOT EXISTS division_id TEXT,
+        ADD COLUMN IF NOT EXISTS subject_id TEXT,
+        ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS attachment_name TEXT,
+        ADD COLUMN IF NOT EXISTS attachment_url TEXT,
+        ADD COLUMN IF NOT EXISTS reviewed_by TEXT,
+        ADD COLUMN IF NOT EXISTS review_note TEXT,
+        ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ;
+      ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS can_publish_school_notices BOOLEAN NOT NULL DEFAULT FALSE;
+      CREATE TABLE IF NOT EXISTS notice_reads (
+        notice_id TEXT NOT NULL REFERENCES school_notices(id) ON DELETE CASCADE,
+        user_id   TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        read_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (notice_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_school_notices_status ON school_notices(status);
+      CREATE INDEX IF NOT EXISTS idx_notice_reads_user ON notice_reads(user_id);
+    `);
+    phase10SchemaEnsured = true;
+  } catch (err) {
+    console.warn('[Phase10 Schema] Warning ensuring Phase 10 tables:', err);
+  }
+}
+
 async function getUserControlMeta(userId: string): Promise<{
   accountStatus: 'active' | 'pending' | 'rejected' | 'suspended' | 'inactive';
   statusReason: string | null;
@@ -3904,6 +3956,9 @@ function markNotificationReadForUser(n: any, userId: string) {
   }
 }
 
+const noticeReadsStore: Record<string, string[]> = {};
+const facultySchoolNoticePermissionStore: Record<string, boolean> = {};
+
 function createNotificationSafe(params: {
   title: string;
   message: string;
@@ -3953,126 +4008,263 @@ function createNotificationSafe(params: {
   }
 }
 
-function getEligibleStudentsForExam(exam: any): any[] {
+async function persistNotification(params: {
+  title: string;
+  message: string;
+  category?: string;
+  targetRole: string;
+  targetUserId?: string;
+  linkTab?: string;
+  linkId?: string;
+  metadata?: Record<string, any>;
+  eventKey?: string;
+}): Promise<boolean> {
+  try {
+    if (!params.title || !params.message) return false;
+    if (isPostgresMode()) {
+      const repos = runtimeStorage.getRepositories();
+      return await repos.notifications.createIfNotExists({
+        id: `notif-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+        title: params.title,
+        message: params.message,
+        category: params.category || 'announcement',
+        targetRole: params.targetRole || 'all',
+        targetUserId: params.targetUserId || null,
+        linkTab: params.linkTab || 'exams',
+        linkId: params.linkId || null,
+        metadata: params.metadata || {},
+        eventKey: params.eventKey || null,
+        legacyReadAll: false,
+        createdAt: new Date().toISOString(),
+      });
+    }
+    return createNotificationSafe(params);
+  } catch (err) {
+    console.error('Notification persistence error (non-fatal):', err);
+    return false;
+  }
+}
+
+async function loadAllUsersForNotifications(): Promise<any[]> {
+  if (isPostgresMode()) {
+    const repos = runtimeStorage.getRepositories();
+    const res = await repos.userAuth.listUsers({}, { page: 1, limit: 5000 });
+    const hydrated = await Promise.all(res.items.map((u) => hydratePgUserForAuth(u)));
+    const statusRes = await pool.query(`SELECT id, COALESCE(account_status, 'active') AS account_status FROM users`).catch(() => ({ rows: [] }));
+    const statusMap = new Map((statusRes.rows || []).map((r: any) => [r.id, r.account_status]));
+    return hydrated.map((u) => ({
+      ...u,
+      accountStatus: statusMap.get(u.id) || 'active',
+    }));
+  }
+  return (users || []).map((u) => ({
+    ...u,
+    accountStatus: u.accountStatus || userControlMetaStore[u.id]?.accountStatus || 'active',
+  }));
+}
+
+function getLinkedParentsForStudentFromList(studentId: string, allUsers: any[]): any[] {
+  return allUsers.filter((u) => {
+    if (!u || u.role !== 'parent') return false;
+    if (u.accountStatus && u.accountStatus !== 'active') return false;
+    const childIds = Array.isArray(u.childrenIds) ? u.childrenIds : [];
+    const stu = allUsers.find((s) => s.id === studentId);
+    return childIds.includes(studentId) || (stu && stu.parentId === u.id);
+  });
+}
+
+function getEligibleStudentsFromList(exam: any, allUsers: any[]): any[] {
   if (!exam) return [];
-  return (users || []).filter((u) => {
+  return allUsers.filter((u) => {
     if (!u || u.role !== 'student') return false;
+    if (u.accountStatus && u.accountStatus !== 'active') return false;
     const { matchesClass, matchesDiv } = doesExamMatchStudent(exam, u);
     return matchesClass && matchesDiv;
   });
 }
 
-function notifyExamLifecycleEvent(
+function getEligibleStudentsForExam(exam: any): any[] {
+  return getEligibleStudentsFromList(exam, users || []);
+}
+
+async function notifyExamLifecycleEvent(
   exam: any,
-  eventType: 'published' | 'schedule_changed' | 'cancelled' | 'deleted' | 'approaching'
-): number {
+  eventType: 'published' | 'schedule_changed' | 'cancelled' | 'deleted' | 'approaching' | 'reminder_24h' | 'reminder_15m' | 'starting_now'
+): Promise<number> {
   if (!exam || !exam.id) return 0;
   let created = 0;
   const safeTitle = String(exam.title || 'Examination').trim();
   const scheduleSig = `${exam.startTime || ''}|${exam.endTime || ''}|${exam.durationMinutes || ''}`;
-  const startLabel = exam.startTime ? new Date(exam.startTime).toUTCString() : 'scheduled window';
+  const startLabel = formatSchoolDateTime(exam.startTime);
 
   let title = '';
   let message = '';
   let keyPrefix = '';
+  let category = 'exam';
+  let actionHint: string | undefined;
 
   if (eventType === 'published') {
-    title = `New Exam Published: ${safeTitle}`;
-    message = `The examination "${safeTitle}" is now published (${startLabel}).`;
+    title = `New Exam Scheduled: ${safeTitle}`;
+    message = `New ${safeTitle} has been scheduled (${startLabel}).`;
     keyPrefix = `exam_published:${exam.id}`;
   } else if (eventType === 'schedule_changed') {
     title = `Exam Schedule Updated: ${safeTitle}`;
-    message = `The schedule for "${safeTitle}" has been updated (${startLabel}).`;
+    message = `Your examination schedule for "${safeTitle}" has been updated (${startLabel}).`;
     keyPrefix = `exam_schedule:${exam.id}:${scheduleSig}`;
   } else if (eventType === 'cancelled') {
     title = `Exam Cancelled: ${safeTitle}`;
-    message = `The examination "${safeTitle}" has been cancelled.`;
+    message = `The examination "${safeTitle}" has been cancelled or postponed.`;
     keyPrefix = `exam_cancelled:${exam.id}`;
   } else if (eventType === 'deleted') {
     title = `Exam Removed: ${safeTitle}`;
     message = `The examination "${safeTitle}" has been removed from the schedule.`;
     keyPrefix = `exam_deleted:${exam.id}`;
-  } else if (eventType === 'approaching') {
-    title = `Exam Approaching: ${safeTitle}`;
-    message = `Reminder: "${safeTitle}" is scheduled to open at ${startLabel}.`;
-    keyPrefix = `exam_approaching:${exam.id}`;
+  } else if (eventType === 'reminder_24h' || eventType === 'approaching') {
+    title = `Upcoming Exam Reminder: ${safeTitle}`;
+    message = `Reminder: "${safeTitle}" is scheduled within 24 hours (${startLabel}).`;
+    keyPrefix = `exam_reminder_24h:${exam.id}`;
+    category = 'deadline';
+  } else if (eventType === 'reminder_15m') {
+    title = `Exam Starts in 15 Minutes: ${safeTitle}`;
+    message = `Your ${safeTitle} starts in 15 minutes (${startLabel}).`;
+    keyPrefix = `exam_reminder_15m:${exam.id}`;
+    category = 'deadline';
+  } else if (eventType === 'starting_now') {
+    title = `Test Starting Now: ${safeTitle}`;
+    message = `Your examination "${safeTitle}" is starting now. Click here to begin.`;
+    keyPrefix = `exam_starting_now:${exam.id}`;
+    category = 'exam';
+    actionHint = 'start_test';
   }
 
-  const eligibleStudents = getEligibleStudentsForExam(exam);
+  const allUsers = await loadAllUsersForNotifications();
+  const eligibleStudents = getEligibleStudentsFromList(exam, allUsers);
+
   for (const stu of eligibleStudents) {
     if (
-      createNotificationSafe({
+      await persistNotification({
         title,
         message,
-        category: 'exam',
+        category,
         targetRole: 'student',
         targetUserId: stu.id,
         linkTab: 'exams',
         linkId: exam.id,
-        metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+        metadata: {
+          examId: exam.id,
+          eventType,
+          classId: exam.classId,
+          divisionId: exam.divisionId,
+          ...(actionHint ? { action: actionHint } : {}),
+        },
         eventKey: `${keyPrefix}:${stu.id}`,
       })
     ) {
       created++;
     }
-  }
 
-  if (exam.teacherId) {
-    const teacherUser = (users || []).find((u) => u.id === exam.teacherId && u.role === 'teacher');
-    if (
-      teacherUser &&
-      createNotificationSafe({
-        title,
-        message,
-        category: 'exam',
-        targetRole: 'teacher',
-        targetUserId: teacherUser.id,
-        linkTab: 'exams',
-        linkId: exam.id,
-        metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
-        eventKey: `${keyPrefix}:${teacherUser.id}`,
-      })
-    ) {
-      created++;
+    // Parents receive scheduled, reminder, updated, and cancelled exam notifications (not Start Test button)
+    if (eventType !== 'starting_now') {
+      const parents = getLinkedParentsForStudentFromList(stu.id, allUsers);
+      for (const par of parents) {
+        const parentMsg =
+          eventType === 'published'
+            ? `New examination scheduled for ${stu.name}: ${safeTitle} (${startLabel}).`
+            : eventType === 'reminder_15m'
+            ? `${stu.name}'s "${safeTitle}" starts in 15 minutes (${startLabel}).`
+            : eventType === 'reminder_24h' || eventType === 'approaching'
+            ? `Reminder for ${stu.name}: "${safeTitle}" is scheduled at ${startLabel}.`
+            : eventType === 'schedule_changed'
+            ? `Schedule updated for ${stu.name}'s "${safeTitle}" (${startLabel}).`
+            : `${stu.name}'s "${safeTitle}" has been cancelled or removed.`;
+        if (
+          await persistNotification({
+            title: `${title} (${stu.name})`,
+            message: parentMsg,
+            category,
+            targetRole: 'parent',
+            targetUserId: par.id,
+            linkTab: 'exams',
+            linkId: exam.id,
+            metadata: {
+              examId: exam.id,
+              eventType,
+              childId: stu.id,
+              childName: stu.name,
+              classId: exam.classId,
+              divisionId: exam.divisionId,
+            },
+            eventKey: `${keyPrefix}:parent:${par.id}:child:${stu.id}`,
+          })
+        ) {
+          created++;
+        }
+      }
     }
   }
 
-  const admins = (users || []).filter((u) => u && u.role === 'superadmin');
-  for (const adm of admins) {
-    if (
-      createNotificationSafe({
-        title,
-        message,
-        category: 'exam',
-        targetRole: 'superadmin',
-        targetUserId: adm.id,
-        linkTab: 'exams',
-        linkId: exam.id,
-        metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
-        eventKey: `${keyPrefix}:${adm.id}`,
-      })
-    ) {
-      created++;
+  // Faculty & Admin receive lifecycle changes (published, schedule_changed, cancelled, deleted)
+  if (eventType === 'published' || eventType === 'schedule_changed' || eventType === 'cancelled' || eventType === 'deleted') {
+    if (exam.teacherId) {
+      const teacherUser = allUsers.find((u) => u.id === exam.teacherId && u.role === 'teacher');
+      if (
+        teacherUser &&
+        (await persistNotification({
+          title,
+          message,
+          category,
+          targetRole: 'teacher',
+          targetUserId: teacherUser.id,
+          linkTab: 'exams',
+          linkId: exam.id,
+          metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+          eventKey: `${keyPrefix}:${teacherUser.id}`,
+        }))
+      ) {
+        created++;
+      }
+    }
+
+    const admins = allUsers.filter((u) => u && u.role === 'superadmin');
+    for (const adm of admins) {
+      if (
+        await persistNotification({
+          title,
+          message,
+          category,
+          targetRole: 'superadmin',
+          targetUserId: adm.id,
+          linkTab: 'exams',
+          linkId: exam.id,
+          metadata: { examId: exam.id, eventType, classId: exam.classId, divisionId: exam.divisionId },
+          eventKey: `${keyPrefix}:${adm.id}`,
+        })
+      ) {
+        created++;
+      }
     }
   }
 
+  if (!isPostgresMode() && created > 0) saveStateToDisk();
   return created;
 }
 
-function notifyStudentExamEvent(
+async function notifyStudentExamEvent(
   exam: any,
   student: any,
   eventType: 'rescheduled' | 'submitted' | 'results_published',
   uniqueRef?: string
-): number {
+): Promise<number> {
   if (!exam || !student) return 0;
   let created = 0;
   const safeTitle = String(exam.title || 'Examination').trim();
   const ref = uniqueRef || `${Date.now()}`;
+  const allUsers = await loadAllUsersForNotifications();
+  const linkedParents = getLinkedParentsForStudentFromList(student.id, allUsers);
 
   if (eventType === 'rescheduled') {
     if (
-      createNotificationSafe({
+      await persistNotification({
         title: `Exam Rescheduled: ${safeTitle}`,
         message: `Your attempt for "${safeTitle}" has been rescheduled. You may retake the examination within the active window.`,
         category: 'exam',
@@ -4088,15 +4280,15 @@ function notifyStudentExamEvent(
     }
     if (exam.teacherId) {
       if (
-        createNotificationSafe({
+        await persistNotification({
           title: `Exam Rescheduled: ${safeTitle}`,
-          message: `A student reschedule was completed for "${safeTitle}".`,
+          message: `${student.name}'s attempt for "${safeTitle}" was rescheduled.`,
           category: 'exam',
           targetRole: 'teacher',
           targetUserId: exam.teacherId,
           linkTab: 'submissions',
           linkId: exam.id,
-          metadata: { examId: exam.id, eventType },
+          metadata: { examId: exam.id, eventType, studentId: student.id },
           eventKey: `exam_rescheduled:${exam.id}:${student.id}:${ref}:${exam.teacherId}`,
         })
       ) {
@@ -4105,7 +4297,7 @@ function notifyStudentExamEvent(
     }
   } else if (eventType === 'submitted') {
     if (
-      createNotificationSafe({
+      await persistNotification({
         title: `Exam Submitted: ${safeTitle}`,
         message: `Your submission for "${safeTitle}" has been recorded successfully.`,
         category: 'exam',
@@ -4121,16 +4313,33 @@ function notifyStudentExamEvent(
     }
     if (exam.teacherId) {
       if (
-        createNotificationSafe({
-          title: `New Submission: ${safeTitle}`,
-          message: `A student submission was received for "${safeTitle}".`,
+        await persistNotification({
+          title: `New Submission / Evaluation Pending: ${safeTitle}`,
+          message: `${student.name} submitted "${safeTitle}". Review or evaluate the submission.`,
           category: 'exam',
           targetRole: 'teacher',
           targetUserId: exam.teacherId,
           linkTab: 'submissions',
           linkId: exam.id,
-          metadata: { examId: exam.id, eventType },
+          metadata: { examId: exam.id, eventType, studentId: student.id },
           eventKey: `exam_submitted:${exam.id}:${student.id}:${ref}:${exam.teacherId}`,
+        })
+      ) {
+        created++;
+      }
+    }
+    for (const par of linkedParents) {
+      if (
+        await persistNotification({
+          title: `Exam Completed: ${safeTitle} (${student.name})`,
+          message: `${student.name} has completed and submitted "${safeTitle}".`,
+          category: 'exam',
+          targetRole: 'parent',
+          targetUserId: par.id,
+          linkTab: 'exams',
+          linkId: exam.id,
+          metadata: { examId: exam.id, eventType, childId: student.id, childName: student.name },
+          eventKey: `exam_submitted:${exam.id}:${student.id}:${ref}:parent:${par.id}`,
         })
       ) {
         created++;
@@ -4138,9 +4347,9 @@ function notifyStudentExamEvent(
     }
   } else if (eventType === 'results_published') {
     if (
-      createNotificationSafe({
+      await persistNotification({
         title: `Results Available: ${safeTitle}`,
-        message: `Results for "${safeTitle}" are now available to review.`,
+        message: `Your examination result for "${safeTitle}" is now available.`,
         category: 'result',
         targetRole: 'student',
         targetUserId: student.id,
@@ -4152,21 +4361,56 @@ function notifyStudentExamEvent(
     ) {
       created++;
     }
+    for (const par of linkedParents) {
+      if (
+        await persistNotification({
+          title: `Result Published: ${safeTitle} (${student.name})`,
+          message: `${student.name}'s examination result for "${safeTitle}" is now available.`,
+          category: 'result',
+          targetRole: 'parent',
+          targetUserId: par.id,
+          linkTab: 'results',
+          linkId: exam.id,
+          metadata: { examId: exam.id, eventType, childId: student.id, childName: student.name },
+          eventKey: `exam_results:${exam.id}:${student.id}:${ref}:parent:${par.id}`,
+        })
+      ) {
+        created++;
+      }
+    }
   }
 
+  if (!isPostgresMode() && created > 0) saveStateToDisk();
   return created;
 }
 
-function emitApproachingExamNotifications(): number {
+async function emitApproachingExamNotifications(): Promise<number> {
   try {
     const nowMs = Date.now();
-    const horizonMs = nowMs + 24 * 60 * 60 * 1000;
+    const horizon24hMs = nowMs + 24 * 60 * 60 * 1000;
+    const horizon15mMs = nowMs + 15 * 60 * 1000;
     let totalCreated = 0;
-    for (const exam of exams || []) {
+
+    let allExamsList: any[] = [];
+    if (isPostgresMode()) {
+      const exRes = await runtimeStorage.getRepositories().exams.listExams({ status: 'published' }, { page: 1, limit: 1000 });
+      allExamsList = exRes.items || [];
+    } else {
+      allExamsList = (exams || []).filter((e) => e && e.status === 'published');
+    }
+
+    for (const exam of allExamsList) {
       if (!exam || exam.status !== 'published' || !exam.startTime) continue;
       const startMs = new Date(exam.startTime).getTime();
-      if (Number.isFinite(startMs) && startMs > nowMs && startMs <= horizonMs) {
-        totalCreated += notifyExamLifecycleEvent(exam, 'approaching');
+      const endMs = exam.endTime ? new Date(exam.endTime).getTime() : startMs + (Number(exam.durationMinutes) || 60) * 60 * 1000;
+      if (!Number.isFinite(startMs)) continue;
+
+      if (startMs <= nowMs && (!Number.isFinite(endMs) || nowMs <= endMs)) {
+        totalCreated += await notifyExamLifecycleEvent(exam, 'starting_now');
+      } else if (startMs > nowMs && startMs <= horizon15mMs) {
+        totalCreated += await notifyExamLifecycleEvent(exam, 'reminder_15m');
+      } else if (startMs > nowMs && startMs <= horizon24hMs) {
+        totalCreated += await notifyExamLifecycleEvent(exam, 'reminder_24h');
       }
     }
     return totalCreated;
@@ -4176,20 +4420,185 @@ function emitApproachingExamNotifications(): number {
   }
 }
 
-function isNoticeVisibleToUser(user: any, notice: any): boolean {
+async function notifyNoticeLifecycleEvent(
+  notice: any,
+  eventType: 'published' | 'pending_approval' | 'approved' | 'rejected' | 'updated' | 'withdrawn'
+): Promise<number> {
+  if (!notice || !notice.id) return 0;
+  let created = 0;
+  const allUsers = await loadAllUsersForNotifications();
+  const safeTitle = String(notice.title || 'School Notice').trim();
+  const isUrgent = notice.priority === 'urgent' || notice.category === 'Urgent Alert';
+
+  if (eventType === 'pending_approval') {
+    const admins = allUsers.filter((u) => u && u.role === 'superadmin');
+    for (const adm of admins) {
+      if (
+        await persistNotification({
+          title: `Faculty Notice Pending Approval: ${safeTitle}`,
+          message: `${notice.authorName || 'Faculty'} submitted a class notice "${safeTitle}" for Admin review.`,
+          category: 'announcement',
+          targetRole: 'superadmin',
+          targetUserId: adm.id,
+          linkTab: 'notices',
+          linkId: notice.id,
+          metadata: { noticeId: notice.id, eventType, classId: notice.classId, divisionId: notice.divisionId },
+          eventKey: `notice_pending:${notice.id}:${adm.id}`,
+        })
+      ) {
+        created++;
+      }
+    }
+    return created;
+  }
+
+  if (eventType === 'rejected') {
+    if (notice.authorId) {
+      if (
+        await persistNotification({
+          title: `Notice Not Approved: ${safeTitle}`,
+          message: `Your notice "${safeTitle}" was rejected by Admin.${notice.reviewNote ? ` Note: ${notice.reviewNote}` : ''}`,
+          category: 'announcement',
+          targetRole: 'teacher',
+          targetUserId: notice.authorId,
+          linkTab: 'notices',
+          linkId: notice.id,
+          metadata: { noticeId: notice.id, eventType },
+          eventKey: `notice_rejected:${notice.id}:${notice.authorId}`,
+        })
+      ) {
+        created++;
+      }
+    }
+    return created;
+  }
+
+  if (eventType === 'approved' && notice.authorId) {
+    if (
+      await persistNotification({
+        title: `Notice Approved & Published: ${safeTitle}`,
+        message: `Your notice "${safeTitle}" has been approved by Admin and published to the target audience.`,
+        category: 'announcement',
+        targetRole: 'teacher',
+        targetUserId: notice.authorId,
+        linkTab: 'notices',
+        linkId: notice.id,
+        metadata: { noticeId: notice.id, eventType },
+        eventKey: `notice_approved_author:${notice.id}:${notice.authorId}`,
+      })
+    ) {
+      created++;
+    }
+  }
+
+  const aud = String(notice.targetAudience || 'All').toLowerCase();
+  const targetClassId = notice.classId || '';
+  const targetDivId = notice.divisionId || '';
+  const actionLabel =
+    eventType === 'withdrawn'
+      ? `Notice Withdrawn: ${safeTitle}`
+      : eventType === 'updated'
+      ? `Notice Updated: ${safeTitle}`
+      : isUrgent
+      ? `Urgent Notice: ${safeTitle}`
+      : `New Notice: ${safeTitle}`;
+  const bodyMsg =
+    eventType === 'withdrawn'
+      ? `The notice "${safeTitle}" has been withdrawn.`
+      : eventType === 'updated'
+      ? `The notice "${safeTitle}" has been updated.`
+      : String(notice.content || '').slice(0, 160);
+  const sig = eventType === 'updated' ? `${Date.now()}` : eventType;
+
+  for (const u of allUsers) {
+    if (!u || u.role === 'superadmin') continue;
+    if (u.accountStatus && u.accountStatus !== 'active') continue;
+    if (u.id === notice.authorId) continue;
+
+    let matches = false;
+    if (u.role === 'teacher') {
+      if (aud === 'all' || aud.includes('faculty') || aud.includes('teacher') || aud.includes('staff')) {
+        matches = !targetClassId || canTeacherAccessClass(u, targetClassId);
+      }
+    } else if (u.role === 'student') {
+      if (aud === 'all' || aud.includes('student')) {
+        matches =
+          (!targetClassId || u.classId === targetClassId) &&
+          (!targetDivId || targetDivId === 'all' || u.divisionId === targetDivId);
+      }
+    } else if (u.role === 'parent') {
+      if (aud === 'all' || aud.includes('parent')) {
+        if (!targetClassId) {
+          matches = true;
+        } else {
+          const children = allUsers.filter(
+            (c) => c.role === 'student' && ((Array.isArray(u.childrenIds) && u.childrenIds.includes(c.id)) || c.parentId === u.id)
+          );
+          matches = children.some(
+            (c) => c.classId === targetClassId && (!targetDivId || targetDivId === 'all' || c.divisionId === targetDivId)
+          );
+        }
+      }
+    }
+
+    if (matches) {
+      if (
+        await persistNotification({
+          title: actionLabel,
+          message: bodyMsg,
+          category: 'announcement',
+          targetRole: u.role,
+          targetUserId: u.id,
+          linkTab: 'notices',
+          linkId: notice.id,
+          metadata: { noticeId: notice.id, eventType, urgent: isUrgent, classId: targetClassId || undefined },
+          eventKey: `notice_${sig}:${notice.id}:${u.id}`,
+        })
+      ) {
+        created++;
+      }
+    }
+  }
+  return created;
+}
+
+function isNoticeVisibleToUser(user: any, notice: any, allUsersList?: any[]): boolean {
   if (!user || !notice) return false;
   if (user.role === 'superadmin') return true;
+  const status = notice.status || 'approved';
+  if (notice.authorId && notice.authorId === user.id) return true;
+  if (status !== 'approved') return false;
+  if (notice.expiresAt) {
+    const expMs = new Date(notice.expiresAt).getTime();
+    if (Number.isFinite(expMs) && expMs < Date.now()) return false;
+  }
+
   const rawAud = String(notice.targetAudience || 'All').trim().toLowerCase();
-  if (!rawAud || rawAud === 'all') return true;
+  const targetClassId = notice.classId || '';
+  const targetDivId = notice.divisionId || '';
+
   if (user.role === 'teacher') {
-    if (notice.authorId && notice.authorId === user.id) return true;
-    return rawAud.includes('faculty') || rawAud.includes('teacher') || rawAud.includes('staff');
+    const roleMatch = !rawAud || rawAud === 'all' || rawAud.includes('faculty') || rawAud.includes('teacher') || rawAud.includes('staff');
+    if (!roleMatch) return false;
+    return !targetClassId || canTeacherAccessClass(user, targetClassId);
   }
   if (user.role === 'student') {
-    return rawAud.includes('student');
+    const roleMatch = !rawAud || rawAud === 'all' || rawAud.includes('student');
+    if (!roleMatch) return false;
+    if (targetClassId && user.classId !== targetClassId) return false;
+    if (targetDivId && targetDivId !== 'all' && user.divisionId !== targetDivId) return false;
+    return true;
   }
   if (user.role === 'parent') {
-    return rawAud.includes('parent');
+    const roleMatch = !rawAud || rawAud === 'all' || rawAud.includes('parent');
+    if (!roleMatch) return false;
+    if (!targetClassId) return true;
+    const poolUsers = allUsersList || users || [];
+    const childIds = Array.isArray(user.childrenIds) ? user.childrenIds : [];
+    const children = poolUsers.filter((c) => c.role === 'student' && (childIds.includes(c.id) || c.parentId === user.id));
+    return children.some(
+      (c) => c.classId === targetClassId && (!targetDivId || targetDivId === 'all' || c.divisionId === targetDivId)
+    );
   }
   return false;
 }
@@ -4803,6 +5212,21 @@ async function handleSelfRegistration(req: express.Request, res: express.Respons
       details: { role, username: usernameBase, accountStatus: 'pending', linkedChildrenCount: linkedChildrenIds.length },
     });
 
+    const allAdmins = (await loadAllUsersForNotifications()).filter((u) => u && u.role === 'superadmin');
+    for (const adm of allAdmins) {
+      await persistNotification({
+        title: `New ${role === 'teacher' ? 'Faculty' : role === 'parent' ? 'Parent' : 'Student'} Registration Pending`,
+        message: `${name} (${usernameBase}) submitted a ${role} registration awaiting Admin verification.`,
+        category: 'admin',
+        targetRole: 'superadmin',
+        targetUserId: adm.id,
+        linkTab: 'accounts',
+        linkId: newId,
+        metadata: { userId: newId, role, eventType: 'registration_submitted' },
+        eventKey: `reg_submitted:${newId}:${adm.id}`,
+      });
+    }
+
     return res.status(201).json({
       message:
         role === 'student'
@@ -5039,6 +5463,30 @@ app.post('/api/admin/accounts/:id/approve', requireAuth, requireRole('superadmin
     }
 
     const updatedCtrl = await updateUserControlMeta(id, { accountStatus: 'active', statusReason: reason });
+    await persistNotification({
+      title: 'Account Registration Approved',
+      message: `Your ${target.role} account has been approved by Admin. Welcome to Nexus Ranaji Examination System.`,
+      category: 'admin',
+      targetRole: target.role,
+      targetUserId: id,
+      linkTab: 'exams',
+      linkId: id,
+      metadata: { userId: id, eventType: 'account_approved' },
+      eventKey: `account_approved:${id}`,
+    });
+    if (target.role === 'teacher' && Array.isArray(assignedSubjects) && assignedSubjects.length > 0) {
+      await persistNotification({
+        title: 'Assigned Classes & Subjects Updated',
+        message: `Admin assigned ${assignedSubjects.length} class/subject allocation(s) to your faculty account.`,
+        category: 'admin',
+        targetRole: 'teacher',
+        targetUserId: id,
+        linkTab: 'exams',
+        linkId: id,
+        metadata: { userId: id, eventType: 'faculty_assignment_changed', count: assignedSubjects.length },
+        eventKey: `faculty_assign_approve:${id}:${Date.now()}`,
+      });
+    }
     await recordPlatformAudit({
       actorId: req.user.id,
       actorRole: 'superadmin',
@@ -7178,6 +7626,17 @@ app.post('/api/admin/teachers/assign', requireAuth, requireRole('superadmin'), a
   }
 
   teacher.assignedSubjects = validatedAssignments;
+  await persistNotification({
+    title: 'Class & Subject Assignments Updated',
+    message: `Admin updated your assigned classes and subjects (${validatedAssignments.length} active allocation(s)).`,
+    category: 'admin',
+    targetRole: 'teacher',
+    targetUserId: teacher.id,
+    linkTab: 'exams',
+    linkId: teacher.id,
+    metadata: { userId: teacher.id, eventType: 'faculty_assignment_changed', count: validatedAssignments.length },
+    eventKey: `faculty_assign:${teacher.id}:${Date.now()}`,
+  });
   res.json({
     message: `Teacher assignments updated for ${teacher.name} (${validatedAssignments.length} active allocation(s)).`,
     teacher: publicUser(teacher),
@@ -7365,6 +7824,9 @@ app.post(['/api/teacher/exams', '/api/exams'], requireAuth, requireRole('teacher
         targetId: examId,
         details: { title, chapterNumber: chapterNumber || null, chapterName: chapterName || null, status: status || 'draft' },
       });
+      if ((created?.status || status) === 'published') {
+        await notifyExamLifecycleEvent(created, 'published');
+      }
       return res.status(201).json({
         message: 'Exam created successfully',
         exam: {
@@ -7429,7 +7891,7 @@ app.post(['/api/teacher/exams', '/api/exams'], requireAuth, requireRole('teacher
 
   exams.unshift(newExam);
   if (newExam.status === 'published') {
-    notifyExamLifecycleEvent(newExam, 'published');
+    await notifyExamLifecycleEvent(newExam, 'published');
   }
   saveStateToDisk();
   res.status(201).json({ message: 'Exam created successfully', exam: newExam });
@@ -7499,6 +7961,21 @@ app.put('/api/teacher/exams/:id', requireAuth, requireRole('teacher', 'superadmi
         undefined,
         { id: req.user.id, role: req.user.role as 'teacher' | 'superadmin' }
       );
+      if (updated) {
+        const wasPublished = current.status === 'published';
+        const isNowPublished = updated.status === 'published';
+        const scheduleChanged =
+          current.startTime !== updated.startTime ||
+          current.endTime !== updated.endTime ||
+          Number(current.durationMinutes) !== Number(updated.durationMinutes);
+        if (updated.status === 'cancelled' && current.status !== 'cancelled') {
+          await notifyExamLifecycleEvent(updated, 'cancelled');
+        } else if (!wasPublished && isNowPublished) {
+          await notifyExamLifecycleEvent(updated, 'published');
+        } else if (isNowPublished && scheduleChanged) {
+          await notifyExamLifecycleEvent(updated, 'schedule_changed');
+        }
+      }
       return res.json({ message: 'Exam updated successfully', exam: updated });
     } catch (err) {
       return sendPgRouteError(res, err);
@@ -7609,11 +8086,11 @@ app.put('/api/teacher/exams/:id', requireAuth, requireRole('teacher', 'superadmi
     current.endTime !== updatedExam.endTime ||
     Number(current.durationMinutes) !== Number(updatedExam.durationMinutes);
   if (updatedExam.status === 'cancelled' && current.status !== 'cancelled') {
-    notifyExamLifecycleEvent(updatedExam, 'cancelled');
+    await notifyExamLifecycleEvent(updatedExam, 'cancelled');
   } else if (!wasPublished && isNowPublished) {
-    notifyExamLifecycleEvent(updatedExam, 'published');
+    await notifyExamLifecycleEvent(updatedExam, 'published');
   } else if (isNowPublished && scheduleChanged) {
-    notifyExamLifecycleEvent(updatedExam, 'schedule_changed');
+    await notifyExamLifecycleEvent(updatedExam, 'schedule_changed');
   }
   saveStateToDisk();
   res.json({ message: 'Exam updated successfully', exam: updatedExam });
@@ -7624,8 +8101,12 @@ app.delete('/api/teacher/exams/:id', requireAuth, requireRole('teacher', 'supera
   if (isPostgresMode()) {
     try {
       const actor = req.user.role === 'teacher' ? { id: req.user.id, role: 'teacher' as const } : { id: req.user.id, role: 'superadmin' as const };
+      const existingExam = await runtimeStorage.getRepositories().exams.findById(id).catch(() => null);
       const deleted = await runtimeStorage.getRepositories().exams.deleteExam(id, undefined, actor);
       if (!deleted) return res.status(404).json({ error: 'Exam not found' });
+      if (existingExam && existingExam.status === 'published') {
+        await notifyExamLifecycleEvent(existingExam, 'deleted');
+      }
       return res.json({ message: 'Exam, active attempts/submissions, and linked storage assets cleaned up' });
     } catch (err) {
       return sendPgRouteError(res, err);
@@ -7692,8 +8173,12 @@ app.post('/api/teacher/exams/:id/publish', requireAuth, requireRole('teacher', '
   if (isPostgresMode()) {
     try {
       const actor = req.user.role === 'teacher' ? { id: req.user.id, role: 'teacher' as const } : { id: req.user.id, role: 'superadmin' as const };
+      const prevExam = await runtimeStorage.getRepositories().exams.findById(id).catch(() => null);
       const updated = await runtimeStorage.getRepositories().exams.updateExamStatus(id, 'published', undefined, actor);
       if (!updated) return res.status(404).json({ error: 'Exam not found' });
+      if (!prevExam || prevExam.status !== 'published') {
+        await notifyExamLifecycleEvent(updated, 'published');
+      }
       return res.json({ message: 'Exam published to students', exam: updated });
     } catch (err) {
       return sendPgRouteError(res, err);
@@ -8486,6 +8971,13 @@ app.patch('/api/teacher/submissions/:submissionId/evaluate', requireAuth, requir
         { id: req.user.id, role: req.user.role as 'teacher' | 'superadmin' }
       );
       const [hydratedUpdated] = updated ? await hydratePgSubmissions([updated]) : [null];
+      if (allGraded && hydratedUpdated) {
+        const linkedEx = await repos.exams.findById(hydratedUpdated.examId).catch(() => null);
+        const targetStu = await repos.userAuth.findById(hydratedUpdated.studentId).catch(() => null);
+        if (linkedEx && targetStu) {
+          await notifyStudentExamEvent(linkedEx, targetStu, 'results_published', hydratedUpdated.id);
+        }
+      }
       return res.json({
         message: allGraded ? 'Manual evaluation saved and final result finalized.' : 'Partial manual evaluation saved.',
         submission: hydratedUpdated,
@@ -10006,6 +10498,10 @@ app.post('/api/exams/:id/submit', requireAuth, requireRole('student'), async (re
         targetId: created.id,
         details: { examId: exam.id, percentage: created.percentage, passed: created.passed },
       });
+      await notifyStudentExamEvent(exam, student, 'submitted', created.id);
+      if (created.evaluationStatus === 'evaluated') {
+        await notifyStudentExamEvent(exam, student, 'results_published', created.id);
+      }
       return res.status(201).json({
         message: 'Examination submitted and graded',
         score: created.score,
@@ -10256,9 +10752,9 @@ app.post('/api/exams/:id/submit', requireAuth, requireRole('student'), async (re
       status: 'completed',
     });
   }
-  notifyStudentExamEvent(exam, student, 'submitted', newSubmission.id);
+  await notifyStudentExamEvent(exam, student, 'submitted', newSubmission.id);
   if (!hasSubjectiveQuestions) {
-    notifyStudentExamEvent(exam, student, 'results_published', newSubmission.id);
+    await notifyStudentExamEvent(exam, student, 'results_published', newSubmission.id);
   }
   saveStateToDisk();
 
@@ -10705,94 +11201,289 @@ app.get('/api/parent/children/:studentId/details', requireAuth, async (req, res)
   });
 });
 
-// Notice Board Endpoints (Supports audience filtering and displays up to 50 active circulars)
+// Notice Board Endpoints (Shared across Admin, Faculty, Student, and Parent portals)
 app.get('/api/notices', requireAuth, async (req, res) => {
-  if (isPostgresMode()) {
-    try {
-      const audience = typeof req.query.audience === 'string' ? req.query.audience : undefined;
-      const allNotices = await runtimeStorage.getRepositories().communications.listNotices(audience);
-      const filtered = allNotices.filter((n) => isNoticeVisibleToUser(req.user, n));
-      const { items, pagination } = paginateArray(filtered, req);
-      return res.json({ notices: items, pagination, total: pagination.total });
-    } catch (err) {
-      return sendPgRouteError(res, err);
+  try {
+    const audience = typeof req.query.audience === 'string' ? req.query.audience : undefined;
+    const allUsersList = await loadAllUsersForNotifications();
+    const callerFull = allUsersList.find((u) => u.id === req.user.id) || req.user;
+
+    let rawNotices: any[] = [];
+    let readNoticeIds = new Set<string>();
+
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      rawNotices = await runtimeStorage.getRepositories().communications.listNotices(audience);
+      const readsRes = await pool.query(`SELECT notice_id FROM notice_reads WHERE user_id = $1`, [req.user.id]).catch(() => ({ rows: [] }));
+      readNoticeIds = new Set((readsRes.rows || []).map((r: any) => String(r.notice_id)));
+    } else {
+      rawNotices = [...schoolNotices];
+      if (audience && typeof audience === 'string') {
+        const target = audience.toLowerCase();
+        rawNotices = rawNotices.filter((n) => {
+          const a = (n.targetAudience || 'All').toLowerCase();
+          return a === 'all' || a === target || a.includes(target);
+        });
+      }
+      for (const [nid, uids] of Object.entries(noticeReadsStore)) {
+        if (Array.isArray(uids) && uids.includes(req.user.id)) {
+          readNoticeIds.add(nid);
+        }
+      }
     }
-  }
-  const { audience } = req.query;
-  let filtered = schoolNotices.filter((n) => isNoticeVisibleToUser(req.user, n));
 
-  if (audience && typeof audience === 'string') {
-    const target = audience.toLowerCase();
-    filtered = filtered.filter((n) => {
-      const a = (n.targetAudience || 'All').toLowerCase();
-      return a === 'all' || a === target || a.includes(target);
-    });
-  }
+    const filtered = rawNotices
+      .filter((n) => isNoticeVisibleToUser(callerFull, n, allUsersList))
+      .map((n) => ({
+        ...n,
+        status: n.status || 'approved',
+        priority: n.priority || 'normal',
+        read: readNoticeIds.has(n.id) || (n.authorId && n.authorId === req.user.id),
+      }));
 
-  const { items, pagination } = paginateArray(filtered, req);
-  res.json({ notices: items, pagination, total: pagination.total });
+    const { items, pagination } = paginateArray(filtered, req);
+    return res.json({ notices: items, pagination, total: pagination.total });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
 });
 
 app.post('/api/notices', requireAuth, requireRole('teacher', 'superadmin'), async (req, res) => {
-  if (isPostgresMode()) {
-    try {
-      const { title, content, category, targetAudience, isPinned, priority } = req.body;
-      const author = req.user;
-      if (!title || !content) {
-        return res.status(400).json({ error: 'Title and content are required for notice publication' });
-      }
-      const created = await runtimeStorage.getRepositories().communications.createNotice({
-        id: `ntc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
-        title: String(title).trim(),
-        content: String(content).trim(),
-        category: category || 'General Announcement',
-        targetAudience: targetAudience || 'All',
-        isPinned: Boolean(isPinned),
-        priority: priority || 'normal',
-        authorId: author.id,
-        authorName: author.name,
-        authorRole: author.role,
-        createdAt: new Date().toISOString(),
-      });
-      return res.status(201).json({ message: 'Notice published and broadcasted successfully', notice: created });
-    } catch (err) {
-      return sendPgRouteError(res, err);
+  try {
+    const {
+      title,
+      content,
+      category,
+      targetAudience,
+      isPinned,
+      priority,
+      classId,
+      divisionId,
+      subjectId,
+      expiresAt,
+      attachmentName,
+      attachmentUrl,
+    } = req.body || {};
+    const author = req.user;
+
+    if (!title || !content) {
+      return res.status(400).json({ error: 'Title and content are required for notice publication' });
     }
+
+    const cleanAud = String(targetAudience || 'All').trim() || 'All';
+    const cleanClassId = typeof classId === 'string' && classId.trim() ? classId.trim() : null;
+    const cleanDivId = typeof divisionId === 'string' && divisionId.trim() ? divisionId.trim() : null;
+    const cleanSubjId = typeof subjectId === 'string' && subjectId.trim() ? subjectId.trim() : null;
+    const cleanPriority = priority === 'urgent' || category === 'Urgent Alert' ? 'urgent' : 'normal';
+
+    let canPublishSchoolWide = author.role === 'superadmin';
+    if (author.role === 'teacher') {
+      if (isPostgresMode()) {
+        await ensurePhase10Schema();
+        const permRes = await pool.query(`SELECT COALESCE(can_publish_school_notices, FALSE) AS can_pub FROM users WHERE id = $1`, [author.id]).catch(() => ({ rows: [] }));
+        canPublishSchoolWide = Boolean(permRes.rows[0]?.can_pub);
+      } else {
+        canPublishSchoolWide = Boolean(facultySchoolNoticePermissionStore[author.id]);
+      }
+
+      const isSchoolWide = cleanAud.toLowerCase() === 'all' || !cleanClassId;
+      if (isSchoolWide && !canPublishSchoolWide) {
+        return res.status(403).json({
+          error: 'Unauthorized: Faculty cannot publish school-wide notices without Admin permission. Select an assigned class.',
+        });
+      }
+      if (cleanClassId && !canTeacherAccessClass(author, cleanClassId)) {
+        return res.status(403).json({
+          error: 'Unauthorized: You can only publish notices for your assigned classes.',
+        });
+      }
+    }
+
+    const initialStatus = author.role === 'superadmin' ? 'approved' : 'pending_approval';
+    const noticeObj: any = {
+      id: `ntc-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+      title: String(title).trim(),
+      content: String(content).trim(),
+      category: category || 'General Announcement',
+      targetAudience: author.role === 'teacher' && cleanAud.toLowerCase() === 'all' && !canPublishSchoolWide ? 'Students and Parents' : cleanAud,
+      status: initialStatus,
+      isPinned: Boolean(isPinned),
+      priority: cleanPriority,
+      classId: cleanClassId,
+      divisionId: cleanDivId,
+      subjectId: cleanSubjId,
+      expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null,
+      attachmentName: attachmentName ? String(attachmentName).trim() : null,
+      attachmentUrl: attachmentUrl ? String(attachmentUrl).trim() : null,
+      authorId: author.id,
+      authorName: author.name,
+      authorRole: author.role,
+      createdAt: new Date().toISOString(),
+    };
+
+    let created = noticeObj;
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      created = await runtimeStorage.getRepositories().communications.createNotice(noticeObj);
+    } else {
+      schoolNotices.unshift(noticeObj);
+      if (schoolNotices.length > 100) {
+        schoolNotices = schoolNotices.slice(0, 100);
+      }
+      saveStateToDisk();
+    }
+
+    if (initialStatus === 'approved') {
+      await notifyNoticeLifecycleEvent(created, 'published');
+    } else {
+      await notifyNoticeLifecycleEvent(created, 'pending_approval');
+    }
+
+    return res.status(201).json({
+      message:
+        initialStatus === 'approved'
+          ? 'Notice published and broadcasted successfully'
+          : 'Faculty notice submitted and awaiting Admin approval.',
+      notice: created,
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
   }
-  const { title, content, category, targetAudience, isPinned, priority } = req.body;
-  const author = req.user;
+});
 
-  if (!title || !content) {
-    return res.status(400).json({ error: 'Title and content are required for notice publication' });
+app.patch('/api/notices/:id', requireAuth, requireRole('teacher', 'superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { title, content, category, targetAudience, priority, status, classId, divisionId, subjectId, expiresAt } = req.body || {};
+
+    let existing: any = null;
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      existing = await (runtimeStorage.getRepositories().communications as any).notices.findById(id);
+    } else {
+      existing = schoolNotices.find((n) => n.id === id) || null;
+    }
+    if (!existing) return res.status(404).json({ error: 'Notice not found' });
+    if (req.user.role === 'teacher' && existing.authorId !== req.user.id) {
+      return res.status(403).json({ error: 'Unauthorized: teachers can only edit notices they authored.' });
+    }
+
+    const patch: any = {
+      ...(title !== undefined ? { title: String(title).trim() } : {}),
+      ...(content !== undefined ? { content: String(content).trim() } : {}),
+      ...(category !== undefined ? { category: String(category).trim() } : {}),
+      ...(targetAudience !== undefined && req.user.role === 'superadmin' ? { targetAudience: String(targetAudience).trim() } : {}),
+      ...(priority !== undefined ? { priority: priority === 'urgent' ? 'urgent' : 'normal' } : {}),
+      ...(status !== undefined && req.user.role === 'superadmin' ? { status } : {}),
+      ...(classId !== undefined ? { classId: classId || null } : {}),
+      ...(divisionId !== undefined ? { divisionId: divisionId || null } : {}),
+      ...(subjectId !== undefined ? { subjectId: subjectId || null } : {}),
+      ...(expiresAt !== undefined ? { expiresAt: expiresAt ? new Date(expiresAt).toISOString() : null } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    let updated: any = null;
+    if (isPostgresMode()) {
+      updated = await (runtimeStorage.getRepositories().communications as any).notices.updateNotice(id, patch);
+    } else {
+      Object.assign(existing, patch);
+      updated = existing;
+      saveStateToDisk();
+    }
+
+    if (updated && (updated.status || 'approved') === 'approved') {
+      await notifyNoticeLifecycleEvent(updated, 'updated');
+    } else if (updated && updated.status === 'withdrawn') {
+      await notifyNoticeLifecycleEvent(updated, 'withdrawn');
+    }
+
+    return res.json({ message: 'Notice updated successfully', notice: updated });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
   }
+});
 
-  const newNotice = {
-    id: `ntc-${Date.now()}`,
-    title: title.trim(),
-    content: content.trim(),
-    category: category || 'General Announcement',
-    targetAudience: targetAudience || 'All',
-    isPinned: Boolean(isPinned),
-    priority: priority || 'normal',
-    authorId: author.id,
-    authorName: author.name,
-    authorRole: author.role,
-    createdAt: new Date().toISOString(),
-  };
+app.patch('/api/notices/:id/review', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { action, reviewNote } = req.body || {};
+    if (action !== 'approve' && action !== 'reject' && action !== 'withdraw') {
+      return res.status(400).json({ error: 'action must be approve, reject, or withdraw.' });
+    }
 
-  schoolNotices.unshift(newNotice);
-  // Retain up to 50 active circulars
-  if (schoolNotices.length > 50) {
-    schoolNotices = schoolNotices.slice(0, 50);
+    const nextStatus = action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'withdrawn';
+    let updated: any = null;
+
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      updated = await (runtimeStorage.getRepositories().communications as any).notices.updateNotice(id, {
+        status: nextStatus,
+        reviewedBy: req.user.id,
+        reviewNote: reviewNote ? String(reviewNote).trim() : null,
+        updatedAt: new Date().toISOString(),
+      });
+    } else {
+      const n = schoolNotices.find((item) => item.id === id);
+      if (n) {
+        n.status = nextStatus;
+        n.reviewedBy = req.user.id;
+        n.reviewNote = reviewNote ? String(reviewNote).trim() : null;
+        n.updatedAt = new Date().toISOString();
+        updated = n;
+        saveStateToDisk();
+      }
+    }
+
+    if (!updated) return res.status(404).json({ error: 'Notice not found' });
+
+    await notifyNoticeLifecycleEvent(
+      updated,
+      action === 'approve' ? 'approved' : action === 'reject' ? 'rejected' : 'withdrawn'
+    );
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: `notice_${action}`,
+      targetType: 'notice',
+      targetId: id,
+      details: { status: nextStatus, reviewNote: reviewNote || null },
+    });
+
+    return res.json({ message: `Notice ${nextStatus} successfully.`, notice: updated });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
   }
+});
 
-  saveStateToDisk();
-  res.status(201).json({ message: 'Notice published and broadcasted successfully', notice: newNotice });
+app.post('/api/notices/:id/read', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      await pool.query(
+        `INSERT INTO notice_reads (notice_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+        [id, req.user.id]
+      );
+    } else {
+      if (!Array.isArray(noticeReadsStore[id])) {
+        noticeReadsStore[id] = [];
+      }
+      if (!noticeReadsStore[id].includes(req.user.id)) {
+        noticeReadsStore[id].push(req.user.id);
+      }
+      saveStateToDisk();
+    }
+    return res.json({ success: true });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
 });
 
 app.delete('/api/notices/:id', requireAuth, requireRole('teacher', 'superadmin'), async (req, res) => {
   if (isPostgresMode()) {
     try {
+      await ensurePhase10Schema();
+      const existing = await (runtimeStorage.getRepositories().communications as any).notices.findById(req.params.id).catch(() => null);
       const removed = await (runtimeStorage.getRepositories().communications as any).notices.deleteNotice(
         req.params.id,
         undefined,
@@ -10800,6 +11491,9 @@ app.delete('/api/notices/:id', requireAuth, requireRole('teacher', 'superadmin')
       );
       if (!removed) {
         return res.status(404).json({ error: 'Notice not found' });
+      }
+      if (existing && (existing.status || 'approved') === 'approved') {
+        await notifyNoticeLifecycleEvent(existing, 'withdrawn');
       }
       return res.json({ message: 'Notice removed' });
     } catch (err) {
@@ -10815,6 +11509,9 @@ app.delete('/api/notices/:id', requireAuth, requireRole('teacher', 'superadmin')
     return res.status(403).json({ error: 'Unauthorized: teachers can only delete notices they authored.' });
   }
   schoolNotices = schoolNotices.filter((n) => n.id !== id);
+  if ((notice.status || 'approved') === 'approved') {
+    await notifyNoticeLifecycleEvent(notice, 'withdrawn');
+  }
   saveStateToDisk();
   res.json({ message: 'Notice removed' });
 });
@@ -12911,6 +13608,7 @@ app.get('/api/admin/reports/school-analytics', requireAuth, requireRole('superad
 // Centralized Notifications API Endpoints
 // ==========================================
 app.get('/api/notifications', requireAuth, async (req, res) => {
+  await emitApproachingExamNotifications();
   if (isPostgresMode()) {
     try {
       const caller = req.user;
@@ -12922,8 +13620,12 @@ app.get('/api/notifications', requireAuth, async (req, res) => {
         { userId: caller.id, role: caller.role, linkedChildIds },
         { page: 1, limit: 1000 }
       );
-      const unreadCount = allVisible.items.filter((n) => !n.read).length;
-      const paged = paginateArray(allVisible.items, { query: { page: String(page), limit: String(limit) } } as any);
+      const normalized = allVisible.items.map((n: any) => ({
+        ...n,
+        timestamp: n.timestamp || n.createdAt || new Date().toISOString(),
+      }));
+      const unreadCount = normalized.filter((n) => !n.read).length;
+      const paged = paginateArray(normalized, { query: { page: String(page), limit: String(limit) } } as any);
       return res.json({
         notifications: paged.items,
         unreadCount,
@@ -12935,16 +13637,13 @@ app.get('/api/notifications', requireAuth, async (req, res) => {
     }
   }
   const caller = req.user;
-  const approachingAdded = emitApproachingExamNotifications();
-  if (approachingAdded > 0) {
-    saveStateToDisk();
-  }
   const linkedChildIds = getParentLinkedChildIds(caller);
 
   const userNotifications = (appNotifications || [])
     .filter((n) => isNotificationVisibleToUser(caller, n, linkedChildIds))
     .map((n) => ({
       ...n,
+      timestamp: n.timestamp || n.createdAt || new Date().toISOString(),
       read: isNotificationReadByUser(n, caller.id),
     }));
 
@@ -12957,6 +13656,174 @@ app.get('/api/notifications', requireAuth, async (req, res) => {
     total: pagination.total,
   });
 });
+
+// Admin: Notification Management Overview (History + Read/Delivery Stats)
+app.get('/api/admin/notifications/overview', requireAuth, requireRole('superadmin'), async (_req, res) => {
+  try {
+    if (isPostgresMode()) {
+      const resRows = await pool.query(
+        `SELECT n.id, n.title, n.message, n.category, n.target_role, n.target_user_id,
+                n.link_tab, n.link_id, n.metadata, n.event_key, n.created_at,
+                COUNT(nr.user_id)::int AS read_count
+         FROM notifications n
+         LEFT JOIN notification_reads nr ON nr.notification_id = n.id
+         GROUP BY n.id
+         ORDER BY n.created_at DESC
+         LIMIT 200`
+      );
+      const notifications = resRows.rows.map((r: any) => ({
+        id: r.id,
+        title: r.title,
+        message: r.message,
+        category: r.category,
+        targetRole: r.target_role,
+        targetUserId: r.target_user_id,
+        linkTab: r.link_tab,
+        linkId: r.link_id,
+        metadata: r.metadata || {},
+        timestamp: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+        readCount: Number(r.read_count || 0),
+      }));
+      return res.json({ notifications, total: notifications.length });
+    }
+    const notifications = (appNotifications || []).slice(0, 200).map((n: any) => ({
+      ...n,
+      timestamp: n.timestamp || n.createdAt || new Date().toISOString(),
+      readCount: Array.isArray(n.readBy) ? n.readBy.length : n.read ? 1 : 0,
+    }));
+    return res.json({ notifications, total: notifications.length });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Broadcast Targeted Announcement / Urgent Notification
+app.post('/api/admin/notifications/broadcast', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { title, message, roles, classId, divisionId, urgent, linkTab } = req.body || {};
+    if (!title || !message) {
+      return res.status(400).json({ error: 'Title and message are required.' });
+    }
+    const targetRoles: string[] =
+      Array.isArray(roles) && roles.length > 0 ? roles.map((r) => String(r).toLowerCase()) : ['all'];
+    const cleanClassId = typeof classId === 'string' && classId.trim() ? classId.trim() : '';
+    const cleanDivId = typeof divisionId === 'string' && divisionId.trim() ? divisionId.trim() : '';
+    const isUrgent = Boolean(urgent);
+    const allUsersList = await loadAllUsersForNotifications();
+    const broadcastId = `bcast-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
+    let deliveredCount = 0;
+
+    for (const u of allUsersList) {
+      if (!u || u.role === 'superadmin') continue;
+      if (u.accountStatus && u.accountStatus !== 'active') continue;
+      const roleMatch = targetRoles.includes('all') || targetRoles.includes(u.role);
+      if (!roleMatch) continue;
+
+      if (cleanClassId) {
+        if (u.role === 'student') {
+          if (u.classId !== cleanClassId) continue;
+          if (cleanDivId && cleanDivId !== 'all' && u.divisionId !== cleanDivId) continue;
+        } else if (u.role === 'teacher') {
+          if (!canTeacherAccessClass(u, cleanClassId)) continue;
+        } else if (u.role === 'parent') {
+          const children = allUsersList.filter(
+            (c) => c.role === 'student' && ((Array.isArray(u.childrenIds) && u.childrenIds.includes(c.id)) || c.parentId === u.id)
+          );
+          const matchChild = children.some(
+            (c) => c.classId === cleanClassId && (!cleanDivId || cleanDivId === 'all' || c.divisionId === cleanDivId)
+          );
+          if (!matchChild) continue;
+        }
+      }
+
+      if (
+        await persistNotification({
+          title: isUrgent ? `URGENT: ${String(title).trim()}` : String(title).trim(),
+          message: String(message).trim(),
+          category: isUrgent ? 'admin' : 'announcement',
+          targetRole: u.role,
+          targetUserId: u.id,
+          linkTab: linkTab || 'notices',
+          linkId: broadcastId,
+          metadata: {
+            broadcastId,
+            urgent: isUrgent,
+            classId: cleanClassId || undefined,
+            divisionId: cleanDivId || undefined,
+            senderId: req.user.id,
+          },
+          eventKey: `admin_bcast:${broadcastId}:${u.id}`,
+        })
+      ) {
+        deliveredCount++;
+      }
+    }
+
+    if (!isPostgresMode() && deliveredCount > 0) saveStateToDisk();
+    await recordPlatformAudit({
+      actorId: req.user.id,
+      actorRole: 'superadmin',
+      action: 'admin_notification_broadcast',
+      targetType: 'notification',
+      targetId: broadcastId,
+      details: { targetRoles, classId: cleanClassId || null, urgent: isUrgent, deliveredCount },
+    });
+
+    return res.status(201).json({
+      success: true,
+      broadcastId,
+      deliveredCount,
+      message: `Broadcast delivered to ${deliveredCount} recipient(s).`,
+    });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Admin: Grant/Revoke Faculty permission to publish school-wide notices
+app.patch('/api/admin/users/:id/notice-permission', requireAuth, requireRole('superadmin'), async (req, res) => {
+  try {
+    const { id } = req.params;
+    const allow = Boolean(req.body?.canPublishSchoolNotices);
+    if (isPostgresMode()) {
+      await ensurePhase10Schema();
+      const upd = await pool.query(
+        `UPDATE users SET can_publish_school_notices = $1 WHERE id = $2 AND role = 'teacher' RETURNING id`,
+        [allow, id]
+      );
+      if (upd.rowCount === 0) return res.status(404).json({ error: 'Faculty account not found.' });
+    } else {
+      const teacher = users.find((u) => u.id === id && u.role === 'teacher');
+      if (!teacher) return res.status(404).json({ error: 'Faculty account not found.' });
+      facultySchoolNoticePermissionStore[id] = allow;
+      saveStateToDisk();
+    }
+    await persistNotification({
+      title: allow ? 'School-Wide Notice Permission Granted' : 'School-Wide Notice Permission Revoked',
+      message: allow
+        ? 'Admin has granted your faculty account permission to publish school-wide notices.'
+        : 'Admin has restricted your notice publishing to assigned classes only.',
+      category: 'admin',
+      targetRole: 'teacher',
+      targetUserId: id,
+      linkTab: 'notices',
+      linkId: id,
+      metadata: { eventType: 'notice_permission_changed', canPublishSchoolNotices: allow },
+      eventKey: `notice_perm:${id}:${Date.now()}`,
+    });
+    return res.json({ success: true, userId: id, canPublishSchoolNotices: allow });
+  } catch (err: any) {
+    return sendPgRouteError(res, err);
+  }
+});
+
+// Background scheduled job for time-based exam reminders (24h, 15m, and Starting Now)
+const examNotificationScheduler = setInterval(() => {
+  void emitApproachingExamNotifications();
+}, 30_000);
+if (typeof examNotificationScheduler.unref === 'function') {
+  examNotificationScheduler.unref();
+}
 
 app.patch('/api/notifications/:id/read', requireAuth, async (req, res) => {
   if (isPostgresMode()) {

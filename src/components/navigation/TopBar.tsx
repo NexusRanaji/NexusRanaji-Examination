@@ -28,6 +28,7 @@ interface TopBarProps {
   onSwitchUser?: (user: UserCredential) => void;
   onOpenLoginModal?: () => void;
   onOpenChangePassword?: () => void;
+  onNavigateTab?: (tab: string, linkId?: string, item?: any) => void;
   allUsers?: UserCredential[];
 }
 
@@ -40,6 +41,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSwitchUser,
   onOpenLoginModal,
   onOpenChangePassword,
+  onNavigateTab,
   allUsers = [],
 }) => {
   const [profileDropdownOpen, setProfileDropdownOpen] = useState(false);
@@ -116,6 +118,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <NotificationCenter
               currentUserId={currentUser.id}
               currentUserRole={currentUser.role}
+              onNavigateTab={onNavigateTab}
             />
           </div>
 

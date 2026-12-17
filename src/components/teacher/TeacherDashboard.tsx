@@ -1388,7 +1388,12 @@ export const TeacherDashboard: React.FC<TeacherDashboardProps> = ({
 
       {/* Tab 8: Institutional Notices & Circulars */}
       {activeTab === 'notices' && (
-        <NoticeBoardWidget targetAudience="Teachers" isFullSection={true} />
+        <NoticeBoardWidget
+          targetAudience="Teachers"
+          isFullSection={true}
+          enableFacultyCreate={true}
+          assignedSubjects={currentUser.assignedSubjects || []}
+        />
       )}
 
       {/* Google Forms-Style Exam Builder Modal */}

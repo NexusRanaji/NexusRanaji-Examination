@@ -18,31 +18,8 @@ import { apiClient } from '../../lib/apiClient';
 interface NotificationCenterProps {
   currentUserId: string;
   currentUserRole: string;
-  onNavigateTab?: (tab: string, linkId?: string) => void;
+  onNavigateTab?: (tab: string, linkId?: string, item?: NotificationItem) => void;
 }
-
-const DEFAULT_FALLBACK_NOTIFICATIONS: NotificationItem[] = [
-  {
-    id: 'notif-default-1',
-    title: 'Institutional Portal Active',
-    message: 'Welcome to the Nexus Exam Management & CBT Portal. System proctoring and grading live.',
-    category: 'announcement',
-    targetRole: 'all',
-    linkTab: 'exams',
-    timestamp: new Date().toISOString(),
-    read: false,
-  },
-  {
-    id: 'notif-default-2',
-    title: 'Assessment Schedules Published',
-    message: 'Check your examination roster for upcoming tests, mock exams, and revision materials.',
-    category: 'deadline',
-    targetRole: 'all',
-    linkTab: 'exams',
-    timestamp: new Date(Date.now() - 3600000).toISOString(),
-    read: true,
-  },
-];
 
 export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   currentUserId,
@@ -50,40 +27,50 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   onNavigateTab,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
-  const [notifications, setNotifications] = useState<NotificationItem[]>(DEFAULT_FALLBACK_NOTIFICATIONS);
-  const [unreadCount, setUnreadCount] = useState(1);
-  const [loading, setLoading] = useState(false);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState('');
   const [activeFilter, setActiveFilter] = useState<'all' | NotificationCategory>('all');
   const panelRef = useRef<HTMLDivElement>(null);
 
   const fetchNotifications = async () => {
     try {
+      setErrorMsg('');
       const res = await apiClient.get('/api/notifications', {
         params: {
-          userId: currentUserId || undefined,
-          role: currentUserRole || undefined,
+          limit: 30,
         },
       });
       if (res && res.ok && res.data) {
-        if (Array.isArray(res.data.notifications) && res.data.notifications.length > 0) {
+        if (Array.isArray(res.data.notifications)) {
           setNotifications(res.data.notifications);
         }
         if (typeof res.data.unreadCount === 'number') {
           setUnreadCount(res.data.unreadCount);
         }
+      } else {
+        setErrorMsg(res?.data?.error || 'Unable to load notifications.');
       }
     } catch (err) {
-      // Graceful offline/network fallback: preserve existing notifications without raising fatal console errors
+      setErrorMsg('Unable to sync notifications right now.');
       console.warn('Notifications background sync notice:', err);
+    } finally {
+      setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchNotifications();
-    // Poll every 45s for fresh notifications
-    const interval = setInterval(fetchNotifications, 45000);
+    const interval = setInterval(fetchNotifications, 20000);
     return () => clearInterval(interval);
   }, [currentUserId, currentUserRole]);
+
+  useEffect(() => {
+    if (isOpen) {
+      fetchNotifications();
+    }
+  }, [isOpen]);
 
   // Click outside to close panel
   useEffect(() => {
@@ -135,7 +122,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
     }
     setIsOpen(false);
     if (onNavigateTab && item.linkTab) {
-      onNavigateTab(item.linkTab, item.linkId);
+      onNavigateTab(item.linkTab, item.linkId, item);
     }
   };
 
@@ -357,15 +344,23 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                           {item.message}
                         </p>
 
-                        {/* Action link */}
-                        {item.linkTab && (
-                          <div className="flex items-center justify-between mt-2 pt-1 border-t border-slate-100 dark:border-slate-800/60 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
-                            <span>
-                              {item.category === 'result' ? 'View Answer Sheet & Performance' :
-                               item.category === 'deadline' ? 'Go to Examination' :
-                               item.category === 'announcement' && item.linkTab === 'materials' ? 'Open Study Notes' :
-                               'View Notice & Circular'}
-                            </span>
+                        {/* Action link / Start Test */}
+                        {(item.linkTab || (currentUserRole === 'student' && item.metadata?.action === 'start_test')) && (
+                          <div className="flex items-center justify-between mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800/60 text-[10px] font-semibold text-amber-600 dark:text-amber-400">
+                            {currentUserRole === 'student' && item.metadata?.action === 'start_test' ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold">
+                                Start Test
+                              </span>
+                            ) : (
+                              <span>
+                                {item.category === 'result' ? 'View Result & Performance' :
+                                 item.category === 'deadline' ? 'Go to Examination' :
+                                 item.linkTab === 'accounts' ? 'Open Account Approvals' :
+                                 item.linkTab === 'submissions' ? 'Open Submissions' :
+                                 item.linkTab === 'notices' ? 'Open Notice Board' :
+                                 'Open Record'}
+                              </span>
+                            )}
                             <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
                           </div>
                         )}
@@ -382,10 +377,26 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
             )}
           </div>
 
+          {errorMsg && (
+            <div className="px-3 py-1.5 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-[10px] border-t border-rose-500/20">
+              {errorMsg}
+            </div>
+          )}
+
           {/* Footer */}
           <div className="p-2.5 bg-slate-50 dark:bg-slate-950/80 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[11px] text-slate-500 px-3">
-            <span>Nexus Ranaji Examination Guard</span>
-            <span className="font-mono text-[10px]">Real-time Sync Active</span>
+            <button
+              type="button"
+              onClick={() => {
+                setIsOpen(false);
+                if (onNavigateTab) onNavigateTab('notifications');
+              }}
+              className="font-bold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer flex items-center gap-1"
+            >
+              <span>View All Notifications</span>
+              <ChevronRight className="w-3 h-3" />
+            </button>
+            <span className="font-mono text-[10px]">Live Sync</span>
           </div>
         </div>
       )}
