@@ -89,6 +89,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [materials, setMaterials] = useState<StudyMaterial[]>([]);
   const [studentProfile, setStudentProfile] = useState<any | null>(null);
   const [honors, setHonors] = useState<HonorsPayload | null>(null);
+  const [homeNotifications, setHomeNotifications] = useState<any[]>([]);
+  const [homeUnreadCount, setHomeUnreadCount] = useState(0);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -147,6 +149,18 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     }
   };
 
+  const fetchHomeNotifications = async () => {
+    try {
+      const res = await apiClient.get('/api/notifications', { params: { limit: 5 } });
+      if (res.ok && res.data) {
+        setHomeNotifications(Array.isArray(res.data.notifications) ? res.data.notifications : []);
+        setHomeUnreadCount(typeof res.data.unreadCount === 'number' ? res.data.unreadCount : 0);
+      }
+    } catch {
+      // ignore background notification sync errors
+    }
+  };
+
   useEffect(() => {
     setTakingExamId(null);
     setReviewExamId(null);
@@ -154,6 +168,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     setExams([]);
     setStudentProfile(null);
     fetchStudentData();
+    fetchHomeNotifications();
+    const timer = setInterval(fetchHomeNotifications, 20000);
+    return () => clearInterval(timer);
   }, [currentUser.id]);
 
   useEffect(() => {
@@ -543,6 +560,112 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 </div>
               </button>
             </div>
+          </div>
+
+          {/* Student Home Screen Live Notifications & Exam Alerts */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-3 shadow-2xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <Bell className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-serif font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <span>My Notifications</span>
+                    {homeUnreadCount > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-bold">
+                        {homeUnreadCount} New
+                      </span>
+                    )}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Live exam schedules, start reminders, results, and school notices.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {homeUnreadCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setHomeNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+                      setHomeUnreadCount(0);
+                      await apiClient.post('/api/notifications/read-all', {}).catch(() => undefined);
+                    }}
+                    className="text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                  >
+                    Mark All Read
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => (onTabChange ? onTabChange('notifications' as any) : setActiveTab('notices'))}
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                >
+                  View All
+                </button>
+              </div>
+            </div>
+
+            {homeNotifications.length === 0 ? (
+              <div className="py-5 text-center text-xs text-slate-400 bg-slate-50 dark:bg-slate-950/40 rounded-xl border border-slate-100 dark:border-slate-800/80">
+                No notifications yet. You will see exam alerts, results, and school notices here.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {homeNotifications.map((n) => {
+                  const isStartTest = n.metadata?.action === 'start_test';
+                  return (
+                    <div
+                      key={n.id}
+                      onClick={async () => {
+                        if (!n.read) {
+                          setHomeNotifications((prev) => prev.map((item) => (item.id === n.id ? { ...item, read: true } : item)));
+                          setHomeUnreadCount((prev) => Math.max(0, prev - 1));
+                          await apiClient.request(`/api/notifications/${n.id}/read`, { method: 'PATCH' }).catch(() => undefined);
+                        }
+                        if (n.linkTab === 'notices') {
+                          setActiveTab('notices');
+                        } else if (n.linkTab === 'exams') {
+                          setActiveTab('exams');
+                          if (n.linkId) {
+                            const found = exams.find((ex) => ex.id === n.linkId && ex.status === 'published');
+                            if (found) setBriefingExam(found);
+                          }
+                        } else if (n.linkTab === 'results') {
+                          setActiveTab('exams');
+                        }
+                      }}
+                      className={`py-2.5 px-2.5 rounded-xl flex items-center justify-between gap-3 cursor-pointer transition-colors ${
+                        !n.read ? 'bg-amber-500/5 hover:bg-amber-500/10' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          {!n.read && <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />}
+                          <span className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                            {n.title}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                            {new Date(n.timestamp || n.createdAt || Date.now()).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                          {n.message}
+                        </p>
+                      </div>
+                      {isStartTest ? (
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-bold shrink-0 flex items-center gap-1">
+                          <Play className="w-3 h-3" /> Start Test
+                        </span>
+                      ) : (
+                        <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
