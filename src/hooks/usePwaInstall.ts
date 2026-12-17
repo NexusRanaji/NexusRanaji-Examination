@@ -9,7 +9,7 @@ export function usePwaInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIos, setIsIos] = useState(false);
-  const [showIosGuide, setShowIosGuide] = useState(false);
+  const [showInstallGuide, setShowInstallGuide] = useState(false);
 
   useEffect(() => {
     const standalone =
@@ -24,6 +24,10 @@ export function usePwaInstall() {
     const iosDevice = /iphone|ipad|ipod/.test(ua) && !(window as any).MSStream;
     setIsIos(iosDevice);
 
+    if (typeof window !== 'undefined' && window.location.search.includes('install=1')) {
+      setShowInstallGuide(true);
+    }
+
     const onBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
       setDeferredPrompt(e as BeforeInstallPromptEvent);
@@ -32,7 +36,7 @@ export function usePwaInstall() {
     const onAppInstalled = () => {
       setIsInstalled(true);
       setDeferredPrompt(null);
-      setShowIosGuide(false);
+      setShowInstallGuide(false);
     };
 
     window.addEventListener('beforeinstallprompt', onBeforeInstallPrompt);
@@ -44,7 +48,7 @@ export function usePwaInstall() {
     };
   }, []);
 
-  const canInstall = !isInstalled && (Boolean(deferredPrompt) || isIos);
+  const canInstall = !isInstalled;
 
   const triggerInstall = async () => {
     if (deferredPrompt) {
@@ -52,20 +56,20 @@ export function usePwaInstall() {
       const choice = await deferredPrompt.userChoice;
       if (choice.outcome === 'accepted') {
         setDeferredPrompt(null);
+        setShowInstallGuide(false);
       }
       return;
     }
-    if (isIos) {
-      setShowIosGuide((prev) => !prev);
-    }
+    setShowInstallGuide((prev) => !prev);
   };
 
   return {
     canInstall,
+    hasNativePrompt: Boolean(deferredPrompt),
     isInstalled,
     isIos,
-    showIosGuide,
-    setShowIosGuide,
+    showIosGuide: showInstallGuide,
+    setShowIosGuide: setShowInstallGuide,
     triggerInstall,
   };
 }
