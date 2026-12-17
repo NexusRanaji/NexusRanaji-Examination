@@ -16716,7 +16716,7 @@ app.post("/api/notices", requireAuth, requireRole("teacher", "superadmin"), asyn
         });
       }
     }
-    const initialStatus = author.role === "superadmin" ? "approved" : "pending_approval";
+    const initialStatus = "approved";
     const noticeObj = {
       id: `ntc-${Date.now()}-${crypto4.randomBytes(2).toString("hex")}`,
       title: String(title).trim(),

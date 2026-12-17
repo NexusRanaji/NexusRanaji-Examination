@@ -42,7 +42,7 @@ test('Phase 10 E2E: Shared Notifications, Automatic Exam Triggers, and Faculty N
     });
     assert.equal(badFacNotice.status, 403);
 
-    // 3. Faculty creates permitted class-specific notice -> pending_approval -> Admin approves -> Student & Parent notified
+    // 3. Faculty creates permitted class-specific notice -> immediately approved & published -> Student & Parent notified
     const facNoticeRes = await srv.request('/api/notices', {
       method: 'POST',
       headers: srv.authHeaders(teacher.token),
@@ -56,23 +56,10 @@ test('Phase 10 E2E: Shared Notifications, Automatic Exam Triggers, and Faculty N
       }),
     });
     assert.equal(facNoticeRes.status, 201);
-    assert.equal(facNoticeRes.body.notice.status, 'pending_approval');
+    assert.equal(facNoticeRes.body.notice.status, 'approved');
     const facNoticeId = facNoticeRes.body.notice.id;
 
-    // Before approval, student does not see pending faculty notice
-    const stuNoticesBefore = await srv.request('/api/notices', { headers: srv.authHeaders(student.token) });
-    assert.equal(stuNoticesBefore.body.notices.some((n: any) => n.id === facNoticeId), false);
-
-    // Admin approves faculty notice
-    const approveNotice = await srv.request(`/api/notices/${facNoticeId}/review`, {
-      method: 'PATCH',
-      headers: srv.authHeaders(admin.token),
-      body: JSON.stringify({ action: 'approve', reviewNote: 'Approved for Class 10A' }),
-    });
-    assert.equal(approveNotice.status, 200);
-    assert.equal(approveNotice.body.notice.status, 'approved');
-
-    // Now Student and Parent see the approved faculty notice
+    // Student and Parent immediately see the published faculty notice
     const stuNoticesAfter = await srv.request('/api/notices', { headers: srv.authHeaders(student.token) });
     assert.ok(stuNoticesAfter.body.notices.some((n: any) => n.id === facNoticeId));
     const parNoticesAfter = await srv.request('/api/notices', { headers: srv.authHeaders(parent.token) });

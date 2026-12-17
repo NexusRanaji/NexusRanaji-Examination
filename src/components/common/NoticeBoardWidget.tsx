@@ -241,7 +241,7 @@ export const NoticeBoardWidget: React.FC<NoticeBoardWidgetProps> = ({
         <form onSubmit={handleCreateFacultyNotice} className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/70 border border-amber-500/30 space-y-3">
           <div className="flex items-center justify-between">
             <h4 className="text-xs font-bold uppercase tracking-wider text-amber-600 dark:text-amber-400">
-              Publish Class / Division Notice (Requires Admin Approval)
+              Publish Class / Division Notice
             </h4>
           </div>
           {fMsg && (
@@ -329,7 +329,7 @@ export const NoticeBoardWidget: React.FC<NoticeBoardWidgetProps> = ({
               disabled={fSubmitting}
               className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
             >
-              {fSubmitting ? 'Submitting...' : 'Submit Notice for Approval'}
+              {fSubmitting ? 'Publishing...' : 'Publish Class Notice'}
             </button>
           </div>
         </form>
