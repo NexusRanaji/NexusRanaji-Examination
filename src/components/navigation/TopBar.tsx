@@ -80,8 +80,8 @@ export const TopBar: React.FC<TopBarProps> = ({
             <Menu className="w-5 h-5 flex-shrink-0 shrink-0" />
           </button>
 
-          <div className="md:hidden w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-purple-800 to-indigo-900 border border-amber-500/40 text-amber-400 flex items-center justify-center flex-shrink-0 shrink-0 shadow-2xs">
-            <GraduationCap className="w-3.5 h-3.5 sm:w-4 sm:h-4 flex-shrink-0 shrink-0" />
+          <div className="md:hidden w-7 h-7 sm:w-8 sm:h-8 rounded-full overflow-hidden border border-amber-500/50 bg-white flex items-center justify-center flex-shrink-0 shrink-0 shadow-2xs">
+            <img src="/school-logo.jpg" alt="Ranaji Public School Logo" className="w-full h-full object-cover" />
           </div>
 
           <div className="min-w-0 flex-1 overflow-hidden flex-shrink-0">

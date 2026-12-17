@@ -497,8 +497,8 @@ export default function App() {
           <footer className="bg-white/80 dark:bg-slate-900/80 border-t border-slate-200 dark:border-slate-800 py-4 sm:py-6 px-4 sm:px-6 lg:px-8 mt-auto mb-16 md:mb-0 text-xs text-slate-500 dark:text-slate-400">
             <div className="max-w-7xl mx-auto flex flex-col md:flex-row items-center justify-between gap-3 text-center md:text-left">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-amber-500/20 text-amber-500 dark:text-amber-400 flex items-center justify-center shrink-0">
-                  <GraduationCap className="w-3.5 h-3.5" aria-hidden="true" />
+                <div className="w-7 h-7 rounded-full overflow-hidden border border-amber-500/40 bg-white flex items-center justify-center shrink-0">
+                  <img src="/school-logo.jpg" alt="Ranaji Public School Logo" className="w-full h-full object-cover" />
                 </div>
                 <div>
                   <p className="font-serif font-bold text-slate-800 dark:text-slate-200 text-xs">

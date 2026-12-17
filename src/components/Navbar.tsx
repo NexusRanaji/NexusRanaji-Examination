@@ -113,12 +113,12 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 id="school-hat-menu-btn"
                 onClick={() => setHatMenuOpen((prev) => !prev)}
-                className="group relative w-8 h-8 sm:w-10 sm:h-10 rounded-xl nres-crest-gradient border border-amber-400/40 flex items-center justify-center shadow-md shadow-purple-950/20 text-amber-300 shrink-0 transition-all hover:scale-105 active:scale-95 hover:ring-2 hover:ring-amber-400/50 cursor-pointer"
+                className="group relative w-8 h-8 sm:w-10 sm:h-10 rounded-full border border-amber-400/50 bg-white flex items-center justify-center shadow-md shrink-0 transition-all hover:scale-105 active:scale-95 hover:ring-2 hover:ring-amber-400/50 cursor-pointer"
                 title="School Menu: View Account Details, Settings & Log Out"
                 aria-label="School Menu: View Account Details, Settings & Log Out"
                 aria-expanded={hatMenuOpen}
               >
-                <GraduationCap className="w-4 h-4 sm:w-5 sm:h-5 stroke-[2] group-hover:rotate-6 transition-transform text-amber-300" />
+                <img src="/school-logo.jpg" alt="Ranaji Public School Logo" className="w-full h-full object-cover rounded-full" />
                 <span className="absolute -bottom-1 -right-1 w-3.5 h-3.5 rounded-full bg-slate-900 dark:bg-slate-100 border border-white dark:border-slate-900 flex items-center justify-center shadow-xs">
                   <ChevronDown className="w-2.5 h-2.5 text-amber-400 dark:text-purple-950" />
                 </span>

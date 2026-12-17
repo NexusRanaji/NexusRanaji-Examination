@@ -125,8 +125,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       {/* Institutional Top Brand Bar */}
       <header className="w-full max-w-full border-b border-slate-200 bg-white/90 dark:border-slate-800 dark:bg-slate-950/80 backdrop-blur-md px-3 sm:px-8 py-2.5 sm:py-3.5 flex items-center justify-between gap-2 z-20 shadow-xs transition-colors overflow-hidden">
         <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1">
-          <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-purple-800 to-indigo-900 border border-amber-500/40 text-amber-400 flex items-center justify-center shadow-md shadow-purple-900/30 shrink-0">
-            <GraduationCap className="w-4 h-4 sm:w-5 sm:h-5" />
+          <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-full overflow-hidden border border-amber-500/50 bg-white flex items-center justify-center shadow-md shrink-0">
+            <img src="/school-logo.jpg" alt="Ranaji Public School Logo" className="w-full h-full object-cover" />
           </div>
           <div className="min-w-0 flex-1 overflow-hidden">
             <h1 className="font-serif font-black text-xs xs:text-sm sm:text-base text-slate-900 dark:text-slate-100 tracking-wide uppercase truncate leading-tight">
@@ -173,8 +173,8 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             
             {/* Centered Institutional School Branding */}
             <div className="text-center space-y-1">
-              <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-purple-800 to-indigo-900 border border-amber-500/40 text-amber-400 flex items-center justify-center shadow-lg shadow-purple-900/30 mx-auto">
-                <GraduationCap className="w-7 h-7" />
+              <div className="w-16 h-16 rounded-full overflow-hidden border-2 border-amber-500/50 bg-white flex items-center justify-center shadow-lg mx-auto">
+                <img src="/school-logo.jpg" alt="Ranaji Public School Logo" className="w-full h-full object-cover" />
               </div>
               <div className="pt-1.5">
                 <h2 className="font-serif font-black text-xl sm:text-2xl text-slate-900 dark:text-slate-100 tracking-wider uppercase leading-tight">
