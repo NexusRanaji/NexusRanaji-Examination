@@ -261,26 +261,36 @@ export const StudentStandingsConfig: React.FC<StudentStandingsConfigProps> = ({ 
                       </td>
 
                       <td className="px-5 py-4">
-                        <div className="flex flex-wrap items-center gap-1.5 max-w-xs">
-                          {stud.earnedOverallBadges?.map((b: any) => (
-                            <span
-                              key={b.id}
-                              title={b.description}
-                              className="px-2 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30 text-[10px] font-semibold"
-                            >
-                              ⭐ {b.name}
+                        {(!stud.earnedOverallBadges || stud.earnedOverallBadges.length === 0) &&
+                        (!stud.earnedTestBadges || stud.earnedTestBadges.length === 0) ? (
+                          <span className="inline-flex items-center px-2.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold">
+                            Not Earned
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5 max-w-xs">
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                              Earned
                             </span>
-                          ))}
-                          {stud.earnedTestBadges?.slice(0, 2).map((tb: any, i: number) => (
-                            <span
-                              key={i}
-                              title={`${tb.examTitle} (${tb.percentage}%)`}
-                              className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 text-[10px] font-semibold"
-                            >
-                              🏅 {tb.name}
-                            </span>
-                          ))}
-                        </div>
+                            {stud.earnedOverallBadges?.map((b: any) => (
+                              <span
+                                key={b.id}
+                                title={b.description}
+                                className="px-2 py-0.5 rounded bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-500/30 text-[10px] font-semibold"
+                              >
+                                ⭐ {b.name}
+                              </span>
+                            ))}
+                            {stud.earnedTestBadges?.slice(0, 2).map((tb: any, i: number) => (
+                              <span
+                                key={i}
+                                title={`${tb.examTitle} (${tb.percentage}%)`}
+                                className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30 text-[10px] font-semibold"
+                              >
+                                🏅 {tb.name}
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

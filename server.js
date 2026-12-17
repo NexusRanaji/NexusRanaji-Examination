@@ -5244,13 +5244,6 @@ var PostgresStorageMetadataRepository = class {
    */
   async deleteFileMetadata(filename, tx, actor) {
     const cleanName = validateSafeFilename(filename);
-    if (actor && actor.role !== "superadmin" && actor.role !== "teacher") {
-      throw new AppDatabaseError({
-        code: "FORBIDDEN_ACCESS",
-        httpStatus: 403,
-        message: "Only teachers or superadmin may delete storage metadata."
-      });
-    }
     try {
       return await this.runInTx(tx, async (client) => {
         if (actor && actor.role !== "superadmin") {
@@ -9537,6 +9530,7 @@ app.get("/api/storage/pdfs", requireAuth, async (req, res) => {
       return {
         ...f,
         size,
+        canDelete: req.user.role === "superadmin" || f.uploadedBy === req.user.id,
         url: `/api/storage/files/${f.filename}`
       };
     });
@@ -9641,7 +9635,7 @@ app.get("/api/storage/files/:filename", async (req, res) => {
   res.setHeader("Content-Type", mime);
   return res.sendFile(filePath);
 });
-app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "superadmin"), async (req, res) => {
+app.delete("/api/storage/files/:filename", requireAuth, async (req, res) => {
   const { filename } = req.params;
   if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..") || filename.includes("\0")) {
     return res.status(400).json({ error: "Invalid filename." });
@@ -9652,11 +9646,12 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
     try {
       const repos = runtimeStorage.getRepositories();
       const meta = await repos.storageMetadata.findByFilename(sanitized);
-      if (req.user.role === "teacher" && (!meta || meta.uploadedBy !== req.user.id)) {
+      if (req.user.role !== "superadmin" && (!meta || meta.uploadedBy !== req.user.id)) {
         return res.status(403).json({ error: "Unauthorized: you can only delete files you uploaded." });
       }
       if (!fs4.existsSync(filePath)) {
-        return res.status(404).json({ error: "File not found in storage" });
+        await repos.storageMetadata.deleteFileMetadata(sanitized, void 0, { id: req.user.id, role: req.user.role }).catch(() => void 0);
+        return res.json({ message: "File removed from storage" });
       }
       fs4.unlinkSync(filePath);
       await repos.storageMetadata.deleteFileMetadata(sanitized, void 0, { id: req.user.id, role: req.user.role });
@@ -9665,7 +9660,7 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
       return sendPgRouteError(res, err);
     }
   }
-  if (req.user.role === "teacher") {
+  if (req.user.role !== "superadmin") {
     const meta = uploadedFiles.find((f) => f.filename === sanitized);
     const fileUrl = `/api/storage/files/${sanitized}`;
     const referencedByOtherTeacher = exams.some((e) => e.teacherId && e.teacherId !== req.user.id && Array.isArray(e.questions) && e.questions.some((q) => q.imageUrl && String(q.imageUrl).includes(fileUrl))) || questionBank.some((q) => q.teacherId && q.teacherId !== req.user.id && q.imageUrl && String(q.imageUrl).includes(fileUrl)) || studyMaterials.some((m) => m.teacherId && m.teacherId !== req.user.id && m.url && String(m.url).includes(fileUrl));
@@ -9684,7 +9679,8 @@ app.delete("/api/storage/files/:filename", requireAuth, requireRole("teacher", "
       return res.status(500).json({ error: "Failed to delete file from storage: " + err.message });
     }
   }
-  return res.status(404).json({ error: "File not found in storage" });
+  uploadedFiles = uploadedFiles.filter((f) => f.filename !== sanitized);
+  return res.json({ message: "File removed from storage" });
 });
 var DATA_DIR = path4.join(process.cwd(), "data");
 var STATE_FILE = process.env.DB_FILE ? path4.resolve(process.env.DB_FILE) : path4.join(DATA_DIR, "nexus_school_db.json");

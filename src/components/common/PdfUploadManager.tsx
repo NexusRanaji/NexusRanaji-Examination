@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Upload, FileText, AlertCircle, CheckCircle2, RefreshCw, ExternalLink } from 'lucide-react';
+import { Upload, FileText, AlertCircle, CheckCircle2, RefreshCw, ExternalLink, Trash2 } from 'lucide-react';
 import { apiClient } from '../../lib/apiClient';
 import {
   formatFileSizeMb,
@@ -73,9 +73,26 @@ export const PdfUploadManager: React.FC<PdfUploadManagerProps> = ({
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setSelectedFile(file);
     startUpload(file);
+  };
+
+  const handleDeletePdf = async (filename: string) => {
+    if (!window.confirm(`Delete "${filename}"? You can upload another PDF afterward.`)) return;
+    setError(null);
+    setSuccessMsg(null);
+    try {
+      const res = await apiClient.delete(`/api/storage/files/${encodeURIComponent(filename)}`);
+      if (!res.ok) {
+        throw new Error(res.data?.error || 'Failed to delete PDF.');
+      }
+      setSuccessMsg(`Deleted "${filename}". You can now upload another PDF.`);
+      await loadPdfs();
+    } catch (err: any) {
+      setError(err?.message || 'Unable to delete PDF.');
+    }
   };
 
   return (
@@ -165,15 +182,28 @@ export const PdfUploadManager: React.FC<PdfUploadManagerProps> = ({
                     {p.size ? formatFileSizeMb(p.size) : 'Stored'} &bull; {p.isPrivate ? 'Private' : 'Public'}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    openAuthorizedPdf(p.url, p.filename).catch((err) => setError(err?.message || 'Failed to open PDF'))
-                  }
-                  className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-amber-500 text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  <ExternalLink className="w-3 h-3" /> Open PDF
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openAuthorizedPdf(p.url, p.filename).catch((err) => setError(err?.message || 'Failed to open PDF'))
+                    }
+                    className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-amber-500 text-slate-700 dark:text-slate-200 font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" /> Open PDF
+                  </button>
+                  {p.canDelete !== false && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePdf(p.filename)}
+                      title={`Delete ${p.filename}`}
+                      aria-label={`Delete ${p.filename}`}
+                      className="px-2.5 py-1 rounded-lg border border-rose-500/40 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" /> Delete
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

@@ -220,13 +220,6 @@ export class PostgresStorageMetadataRepository implements StorageMetadataRepo {
     actor?: AttemptScopeActor
   ): Promise<boolean> {
     const cleanName = validateSafeFilename(filename);
-    if (actor && actor.role !== 'superadmin' && actor.role !== 'teacher') {
-      throw new AppDatabaseError({
-        code: 'FORBIDDEN_ACCESS',
-        httpStatus: 403,
-        message: 'Only teachers or superadmin may delete storage metadata.',
-      });
-    }
 
     try {
       return await this.runInTx(tx, async (client) => {
